@@ -1,6 +1,6 @@
 # 9Router study for DuskRouter (slice 03)
 
-**Repo:** https://github.com/decolua/9router at commit [`e6214d7`](https://github.com/decolua/9router/commit/e6214d7) (2026-12-22), `package.json` v`0.6.5`, Node `>=20.18.1`. Shallow clone at `C:/Users/MattS/AppData/Local/Temp/opencode/9router-research`. GitHub "latest release" lagged at `v0.5.35`, so HEAD and `CHANGELOG.md` v0.6.1–v0.6.5 are authoritative here.
+**Repo:** https://github.com/decolua/9router at commit [`e6214d7`](https://github.com/decolua/9router/commit/e6214d7) (2026-12-22), `package.json` v`0.6.5`, Node `>=20.18.1`. Shallow clone at `C:/Users/<user>/AppData/Local/Temp/opencode/9router-research`. GitHub "latest release" lagged at `v0.5.35`, so HEAD and `CHANGELOG.md` v0.6.1–v0.6.5 are authoritative here.
 **Method:** source-only read on 2026-12-23 (nothing built, run, or load-tested) plus live GitHub issue/advisory API queries that day. **Paths** below are relative to `https://github.com/decolua/9router/blob/e6214d7/`.
 **Tracker noise:** ~1,649 open issues, ~827 closed, ~1,472 open PRs, and **19 published security advisories**. Several open issues are already fixed at HEAD (flagged inline), so issue state is a weak signal.
 **Sibling slices:** `03a-9router-ui.md`, `03b-9router-routing.md`, `03c-9router-auth.md`. This report covers all nine assigned areas independently and cross-checks against them.

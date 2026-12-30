@@ -26,8 +26,8 @@
 ### Task 1: Implement project identity and catalog validation
 
 **Files:**
-- Create: `C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.mjs`
-- Create: `C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs`
+- Create: `C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.mjs`
+- Create: `C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs`
 
 **Interfaces:**
 - Produces `canonicalWorkspace(workspace, { realpath, platform }) -> string`.
@@ -52,7 +52,7 @@ test("catalog from another workspace is rejected", () => {
 
 - [ ] **Step 2: Run the core tests to verify they fail**
 
-Run: `node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
+Run: `node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
 
 Expected: FAIL because `project-plan-memory-core.mjs` does not exist.
 
@@ -91,8 +91,8 @@ Add tests for Windows case normalization, `../` escapes, absolute paths, duplica
 ### Task 2: Add the single-project Codebase Memory client
 
 **Files:**
-- Modify: `C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.mjs`
-- Modify: `C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs`
+- Modify: `C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.mjs`
+- Modify: `C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs`
 
 **Interfaces:**
 - Produces `graphProjectName(workspaceId) -> "plan-memory-" + workspaceId`. (Live-CLI note: the Codebase Memory CLI normalizes the originally-planned colon to a hyphen at index time; a colon trace returns `project not found`, so the verified convention is the hyphenated form.)
@@ -116,7 +116,7 @@ test("refresh indexes only the active workspace without cross-project arguments"
 
 - [ ] **Step 2: Run the core tests to verify the new behavior fails**
 
-Run: `node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
+Run: `node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
 
 Expected: FAIL because `createCodebaseMemoryClient` is not exported.
 
@@ -138,18 +138,18 @@ Create catalogs for two fake repositories named `service` with distinct IDs. Ass
 
 - [ ] **Step 5: Run the expanded core test suite**
 
-Run: `node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
+Run: `node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
 
 Expected: PASS with no call containing `--target-projects` or `cross-repo-intelligence`.
 
 ### Task 3: Expose the global OpenCode plan-memory plugin
 
 **Files:**
-- Create: `C:\Users\MattS\.config\opencode\plugins\project-plan-memory.ts`
-- Create: `C:\Users\MattS\.config\opencode\plugins\project-plan-memory.test.mjs`
-- Modify: `C:\Users\MattS\.config\opencode\opencode.jsonc`
-- Modify: `C:\Users\MattS\.config\opencode\AGENTS.md`
-- Modify: `C:\Users\MattS\.config\opencode\agents\build.md`
+- Create: `C:\Users\<user>\.config\opencode\plugins\project-plan-memory.ts`
+- Create: `C:\Users\<user>\.config\opencode\plugins\project-plan-memory.test.mjs`
+- Modify: `C:\Users\<user>\.config\opencode\opencode.jsonc`
+- Modify: `C:\Users\<user>\.config\opencode\AGENTS.md`
+- Modify: `C:\Users\<user>\.config\opencode\agents\build.md`
 
 **Interfaces:**
 - Plugin options: `{ codebaseMemoryCommand: string, timeoutMs?: number }`.
@@ -173,7 +173,7 @@ test("a second repository with the same basename cannot receive repo A records",
 
 - [ ] **Step 2: Run the plugin tests to verify they fail**
 
-Run: `node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory.test.mjs"`
+Run: `node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory.test.mjs"`
 
 Expected: FAIL because `project-plan-memory.ts` does not exist.
 
@@ -201,7 +201,7 @@ Add the plan-memory workflow to global `AGENTS.md` and `agents/build.md`: invent
 
 - [ ] **Step 6: Run plugin tests**
 
-Run: `node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory.test.mjs"`
+Run: `node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory.test.mjs"`
 
 Expected: PASS, including same-basename isolation and stale-event isolation.
 
@@ -213,7 +213,7 @@ Expected: PASS, including same-basename isolation and stale-event isolation.
 
 **Interfaces:**
 - Catalog conforms to schema version 1 and contains this repository's derived `workspaceId`.
-- Catalog records use only paths relative to `C:\Users\MattS\OneDrive\Documents\Dynamic Model Selection`.
+- Catalog records use only paths relative to `C:\Users\<user>\OneDrive\Documents\Dynamic Model Selection`.
 
 - [ ] **Step 1: Write a failing catalog validation test fixture**
 
@@ -229,7 +229,7 @@ Assert that validation fails before `plan-catalog.json` exists.
 
 - [ ] **Step 2: Run the targeted fixture test**
 
-Run: `node --test --test-name-pattern "repository plan catalog" "C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
+Run: `node --test --test-name-pattern "repository plan catalog" "C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
 
 Expected: FAIL with `catalogState` equal to `missing`.
 
@@ -245,7 +245,7 @@ Do not add the global plugin path to `affectedAnchors`. It is outside this repos
 
 - [ ] **Step 4: Validate the real catalog**
 
-Run: `node --test --test-name-pattern "repository plan catalog" "C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
+Run: `node --test --test-name-pattern "repository plan catalog" "C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs"`
 
 Expected: PASS with three records and no external anchor accepted.
 
@@ -268,8 +268,8 @@ Change only `project-plan-memory.status` from `in-progress` to `implemented` aft
 Run:
 
 ```powershell
-node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory-core.test.mjs"
-node --test "C:\Users\MattS\.config\opencode\plugins\project-plan-memory.test.mjs"
+node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory-core.test.mjs"
+node --test "C:\Users\<user>\.config\opencode\plugins\project-plan-memory.test.mjs"
 node --test ".opencode/plugins/model-selection-router/context-packet-provider.test.mjs" ".opencode/plugins/model-selection-router/context-budget.test.mjs" ".opencode/plugins/model-selection-router/coordination.test.mjs" ".opencode/plugins/model-selection-router/plugin-integration.test.mjs"
 ```
 

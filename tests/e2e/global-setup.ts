@@ -22,10 +22,10 @@ import { join } from "node:path";
  */
 
 const REPO = join(__dirname, "..", "..");
-const FALLBACK_REPO = "C:\\Users\\MattS\\Project-Duskrouter";
+const FALLBACK_REPO = "C:\\Users\\<user>\\Project-Duskrouter";
 const DATA_DIR =
   process.env.DUSKROUTER_DATA_DIR ??
-  "C:\\Users\\MattS\\AppData\\Local\\Temp\\opencode\\duskrouter-e2e-data";
+  "C:\\Users\\<user>\\AppData\\Local\\Temp\\opencode\\duskrouter-e2e-data";
 const BASE_URL = process.env.DUSKROUTER_BASE_URL ?? "http://127.0.0.1:14141";
 const USERNAME = process.env.DUSKROUTER_E2E_USERNAME ?? "admin";
 const PASSWORD = process.env.DUSKROUTER_E2E_PASSWORD ?? "duskrouter-e2e-admin-1";

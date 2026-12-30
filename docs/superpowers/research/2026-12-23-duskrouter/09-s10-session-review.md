@@ -1,6 +1,6 @@
 # 09 — S10 session review: what the partial fold-in missed
 
-**Source session:** `ses_d5cfc3fbcffeRf23MvCAGYwCU9` (“Auto-router classification criteria”, directory `C:/Users/MattS/OneDrive/Documents/LocalAI`, 67 assistant texts openchamber-visible, 17 courier children + 3 adversarial `subagent` seats in `session_v2`, user messages spread 8:07–10:40 AM EST 2026-12-23; note: the session DB timestamps I sampled are UTC-in-metadata — all EST times below are the session's own EST labels or converted). **Date reviewed:** 2026-12-23. **Status of this report:** read-only inspection; only this file was written. No commits/branches/worktrees. No secrets printed (no key-bearing config was opened; `.env.local` was never displayed).
+**Source session:** `ses_d5cfc3fbcffeRf23MvCAGYwCU9` (“Auto-router classification criteria”, directory `C:/Users/<user>/OneDrive/Documents/LocalAI`, 67 assistant texts openchamber-visible, 17 courier children + 3 adversarial `subagent` seats in `session_v2`, user messages spread 8:07–10:40 AM EST 2026-12-23; note: the session DB timestamps I sampled are UTC-in-metadata — all EST times below are the session's own EST labels or converted). **Date reviewed:** 2026-12-23. **Status of this report:** read-only inspection; only this file was written. No commits/branches/worktrees. No secrets printed (no key-bearing config was opened; `.env.local` was never displayed).
 
 **What the partial fold-in already did (baseline for §1 “Already in fold-in?”):** at 10:33 AM EST the source session sent a `session.send` to DuskRouter parent `ses_d5ca8d154ffeWO1GT1jTKCEEx0` with a 2.4k-char S10 summary (verbatim in the DB: `session_part` in the source session). DuskRouter decisions §15 + spec R10/R19/§20 + plan Tasks 13/14/27 already carry: S10 wording as default, expanded-prior forwarding, rejected cue promotion, hashes `809d6758…`/`c23adbc5…`, deterministic-torchcast note, gold100+synthetic48+gold50 reuse. This report lists **everything else that matters** and the **exact** texts/numbers/references DuskRouter still needs. “yes/partial/no” below is measured against the *sent payload* + DuskRouter §15/spec/plan text I re-read today.
 
@@ -31,7 +31,7 @@
 | Promotion simulation numbers (v3/s10 exact) | **yes** (rejected noted) + exact numbers missing | v3: 40/48→40/48 COMPLEX, promoted 11 all gold MEDIUM/SIMPLE (0 gains), SIMPLE 22→19/23, M→C 12→20/74. s10: 46→46, SIMPLE 23→19, M→C 29→37. | decisions §15.4: add numbers; keep “do not re-propose promotion without new evidence”. |
 | Wording-change outside `_conversation_parts` (Task-1) vs lock-in scope | **partial** | S10 touch = `CLASSIFIER_INSTRUCTIONS` + SIMPLE/MEDIUM/COMPLEX only (+ profile/YAML mirrors + pins). Task-1 touch = `_conversation_parts_full/_state/REFERENTIAL_*` + 2 header-shape test pins updated deliberately. | plan Task 13/14 file lists: keep split; note profile file `agentic-lead.json` sha (see §5). |
 | Tests: 50 hook tests; 917 mig+dictation (+305 subtests); 976 combined; 1 flaky dictation chunk-merge (3/3 rerun PASS) | **partial** (976 in payload) | Parent: hook 50 pass, `PLUGIN_DEFINITIONS_SHA256==809d6758…` reprinted; combined 976 incl. 58 hook-suite tests (49+4+5) + 917 +305 subtests; flake `test_chunk_merge` unrelated (stdlib-only, parallel-ordering), rerun 3/3. | plan final gates: cite 50/917/976 + flake note (do not treat as regression). |
-| Rollback artifacts real paths + host `.bak-s10-20261223` copies + MCP/docker_restart specifics | **partial** (ROLLOUT named; details absent) | `C:/Users/MattS/OneDrive/Documents/LocalAI/LocalAI-Rollbacks/jev-escalation-20261223/` (+ `.before`×2, `model_info.redacted.before.json`, `s10-probes-v1/v2.json`). Host backups `agentic_lead_tier_classifier.py.bak-s10-20261223`, `litellm_config.yaml.bak-s10-20261223` in `hooks\`/appdata. Restart via Unraid MCP `docker_restart` on `/LiteLLM` 10:19:44 EST, healthy 10:20:55 (~71s). | decisions §15: correct path (it currently says “not found under Documents/LocalAI — verify” — it **is** there). |
+| Rollback artifacts real paths + host `.bak-s10-20261223` copies + MCP/docker_restart specifics | **partial** (ROLLOUT named; details absent) | `C:/Users/<user>/OneDrive/Documents/LocalAI/LocalAI-Rollbacks/jev-escalation-20261223/` (+ `.before`×2, `model_info.redacted.before.json`, `s10-probes-v1/v2.json`). Host backups `agentic_lead_tier_classifier.py.bak-s10-20261223`, `litellm_config.yaml.bak-s10-20261223` in `hooks\`/appdata. Restart via Unraid MCP `docker_restart` on `/LiteLLM` 10:19:44 EST, healthy 10:20:55 (~71s). | decisions §15: correct path (it currently says “not found under Documents/LocalAI — verify” — it **is** there). |
 | `struggle` wording unchanged (`jev.mjs:51-55` verbatim) | **yes** | Mechanical struggle escalation stays in core (`struggle.rs`); S10 never touched struggle strings. DuskRouter keeps `type:"noul"` struggle question. | spec R10 already says this — keep verbatim check in Task 13. |
 | RoutingContext live-shape unverified; harness synthesizes user turns | **yes** (honest-limits row) | Repeated in every measurement report: “live RoutingContext message shape still synthesized in harness (gold context + prompt as user turns), not observed from live captures.” Live probes passed via spend-log `routing_decision` instead. | spec §15.4: keep verbatim warning; Task 27 acceptance must not claim live-context parity. |
 | Multi-turn probe case 1 was gateway-cache replay (not fresh) | **no** | Repro case-1 control tier was inherited from slice-B same response/call ids; probe file + spend file saved under `%TEMP%/opencode/repro-multiturn-20261223*`. | plan Task 27: note “cache: identical response ids ⇒ replay, not fresh verdict” as acceptance caveat template. |
@@ -42,7 +42,7 @@
 
 ## §2 Verbatim S10 wording + SHA-256 verification
 
-Source of truth (read today, byte-compared): `C:/Users/MattS/OneDrive/Documents/LocalAI/benchmarks/classification-baseline/jev-escalation-20261223/candidate_stat_s10_medv1_simplev4.json` (2496 B) == live plugin constants == DuskRouter plan Task 13 `TIER_INSTRUCTIONS`/`TIER_CRITERIA` (lengths 555 / 487/423/498/408).
+Source of truth (read today, byte-compared): `C:/Users/<user>/OneDrive/Documents/LocalAI/benchmarks/classification-baseline/jev-escalation-20261223/candidate_stat_s10_medv1_simplev4.json` (2496 B) == live plugin constants == DuskRouter plan Task 13 `TIER_INSTRUCTIONS`/`TIER_CRITERIA` (lengths 555 / 487/423/498/408).
 
 **Instructions (555 chars, SHA-256 `c23adbc54f5022e16eafdf9462d42330aa8a840c58029709a31158e79379a69b`):**
 
@@ -258,7 +258,7 @@ Full s2/s5–s9 rows exist in `SUMMARY.md:124-131` (all rejected on recall or gu
 
 ## §5 Non-classifier routing / infra changes (LocalAI, this session only)
 
-**Committed vs uncommitted: `C:/Users/MattS/OneDrive/Documents/LocalAI` is NOT a git repository** (`.git` absent at LocalAI, `Documents`, `OneDrive`, and user root — verified today). Every change below is therefore *working-tree only, uncommitted*, proven by file timestamps + SHA-256 + parent/child report artifacts. (Cross-check: re-reviewer also hit “workspace is not a git repo; git status/diff unavailable”.) The only git repo in scope is DuskRouter itself.
+**Committed vs uncommitted: `C:/Users/<user>/OneDrive/Documents/LocalAI` is NOT a git repository** (`.git` absent at LocalAI, `Documents`, `OneDrive`, and user root — verified today). Every change below is therefore *working-tree only, uncommitted*, proven by file timestamps + SHA-256 + parent/child report artifacts. (Cross-check: re-reviewer also hit “workspace is not a git repo; git status/diff unavailable”.) The only git repo in scope is DuskRouter itself.
 
 | File (LocalAI-relative) | Changed what | When (LastWriteTime local) | Hash / size today |
 |---|---|---|---|
@@ -303,7 +303,7 @@ DuskRouter’s engine already mirrors the plugin’s *shape*: `jev.mjs` (built-i
 
 ## §7 Golden case files: exact paths + formats
 
-All under `C:/Users/MattS/OneDrive/Documents/LocalAI/benchmarks/classification-baseline/`.
+All under `C:/Users/<user>/OneDrive/Documents/LocalAI/benchmarks/classification-baseline/`.
 
 **gold100 (search member — tuned on, judgeA):**
 - Cases: `real-traffic-gold-20261013/gold100_unlabeled.json` (188744 B, 100 cases). Per-case keys: `id` (`q001`…), `cid`, `session_id`, `session_title`, `stratum`, `enriched`, `is_subagent`, `chars`, `truncated`, `in_prior_gold50`, `context[]` (`{cid,text}` — prior user turns as given), `prompt` (newest ask text). **Gold label lives outside the cases file.**
@@ -325,7 +325,7 @@ All under `C:/Users/MattS/OneDrive/Documents/LocalAI/benchmarks/classification-b
 
 | # | File | Exact edit |
 |---|---|---|
-| 1 | `specs/duskrouter-decisions.md` §15 | Fix rollout path to `C:/Users/MattS/OneDrive/Documents/LocalAI/LocalAI-Rollbacks/jev-escalation-20261223/ROLLOUT.md` (delete “not found … verify”); add graft sentence (v3+MEDIUMv1+SIMPLEv4; COMPLEX:=v3; REASONING byte-equal pre-S10); add predC chain 44→32(v3)→54(s10) + search predC 76/148 caveat; add promotion numbers; add q015/q066 mechanisms; add file hashes (§5). |
+| 1 | `specs/duskrouter-decisions.md` §15 | Fix rollout path to `C:/Users/<user>/OneDrive/Documents/LocalAI/LocalAI-Rollbacks/jev-escalation-20261223/ROLLOUT.md` (delete “not found … verify”); add graft sentence (v3+MEDIUMv1+SIMPLEv4; COMPLEX:=v3; REASONING byte-equal pre-S10); add predC chain 44→32(v3)→54(s10) + search predC 76/148 caveat; add promotion numbers; add q015/q066 mechanisms; add file hashes (§5). |
 | 2 | `specs/2026-12-23-duskrouter-design.md` §15.4/§20.2 | Header verbatim `context for the message to classify`; pre-join budget sentence; determinism scoped to torchcast r1==r2; “MORE QUESTIONS := more eval cases + search, not runtime multi-question” ban; row-id churn note. |
 | 3 | `plans/2026-12-23-duskrouter.md` Tasks 13/14/27 | Task 13: add COMPLEX==v3-string test. Task 14: add tail algorithm + no-tail-for-101-300 + pre-join/separator budget test + code-point length note. Task 27: add BOM/`utf-8-sig` note, gold100/gold50/synthetic exact paths+formats (§7), cache-replay caveat, test_routing-unusable fallback (chat+spend). |
 | 4 | `specs/duskrouter-ui/mockup.html` + `ui-spec.md` | JEV card badge stays `S10` + short sha `809d6758…`; remove any “cheapest tier / LOWER” or “context only, do not classify” copy if present; savings baseline label unchanged (`vs priciest COMPLEX`). |

@@ -10,7 +10,7 @@
 //!   cargo run -p duskrouter-server --example s10-acceptance
 //!
 //! Optional overrides (no key values in argv/output):
-//!   DUSKROUTER_S10_BASE_URL   default http://192.168.2.11:8013
+//!   DUSKROUTER_S10_BASE_URL   default http://192.168.1.10:8013
 //!   DUSKROUTER_S10_KEY_ENV    name of env var holding the key
 //!                               (default DUSKROUTER_S10_API_KEY)
 //!   DUSKROUTER_S10_LIMIT      cap cases per set (default: all)
@@ -39,7 +39,7 @@ use std::time::Duration;
 
 const FINGERPRINT: &str = "c4e38957-94ac-4c34-a4e7-0a6f9b2a3397";
 const MODEL: &str = "typesafe/torchcast-decision-4b-v1.3";
-const DEFAULT_BASE: &str = "http://192.168.2.11:8013";
+const DEFAULT_BASE: &str = "http://192.168.1.10:8013";
 
 fn floored(tier: Tier, probs: [f64; 4], from_server: bool) -> Tier {
     if tier == Tier::Complex && from_server && probs[2].max(probs[3]) < 0.40 {
@@ -302,7 +302,7 @@ async fn main() -> ExitCode {
             }
             None => "Classify this message:\nprobe".to_string(),
         };
-        let r = ask_judge(&http, "http://192.168.2.11:8013", &key, &probe_state).await;
+        let r = ask_judge(&http, "http://192.168.1.10:8013", &key, &probe_state).await;
         eprintln!(
             ":8013 direct probe (report-only): http_ok={} schema_ok={} parsed={:?} ({})",
             r.http_ok,

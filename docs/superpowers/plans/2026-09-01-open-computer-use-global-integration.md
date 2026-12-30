@@ -136,11 +136,11 @@ Expected: PASS. Every generated router agent has the exact nine permissions; pro
 ### Task 2: Install the CLI, global MCP server, and vendor skill
 
 **Files:**
-- Modify: `C:/Users/MattS/.config/opencode/opencode.jsonc:4-40`
-- Create: `C:/Users/MattS/.config/opencode/skills/open-computer-use/SKILL.md`
-- Create: `C:/Users/MattS/.config/opencode/skills/open-computer-use/references/installation.md`
-- Create: `C:/Users/MattS/.config/opencode/skills/open-computer-use/references/usage.md`
-- Create: `C:/Users/MattS/.config/opencode/skills/open-computer-use/references/troubleshooting.md`
+- Modify: `C:/Users/<user>/.config/opencode/opencode.jsonc:4-40`
+- Create: `C:/Users/<user>/.config/opencode/skills/open-computer-use/SKILL.md`
+- Create: `C:/Users/<user>/.config/opencode/skills/open-computer-use/references/installation.md`
+- Create: `C:/Users/<user>/.config/opencode/skills/open-computer-use/references/usage.md`
+- Create: `C:/Users/<user>/.config/opencode/skills/open-computer-use/references/troubleshooting.md`
 
 **Interfaces:**
 - Consumes: the npm `open-computer-use` executable.
@@ -176,13 +176,13 @@ Fetch these exact raw files from the pinned revision and create the matching tar
 
 ```text
 https://raw.githubusercontent.com/iFurySt/open-codex-computer-use/41c5294cfe4735baca03f9c82b4de99d191a0b49/skills/open-computer-use/SKILL.md
-  -> C:/Users/MattS/.config/opencode/skills/open-computer-use/SKILL.md
+  -> C:/Users/<user>/.config/opencode/skills/open-computer-use/SKILL.md
 https://raw.githubusercontent.com/iFurySt/open-codex-computer-use/41c5294cfe4735baca03f9c82b4de99d191a0b49/skills/open-computer-use/references/installation.md
-  -> C:/Users/MattS/.config/opencode/skills/open-computer-use/references/installation.md
+  -> C:/Users/<user>/.config/opencode/skills/open-computer-use/references/installation.md
 https://raw.githubusercontent.com/iFurySt/open-codex-computer-use/41c5294cfe4735baca03f9c82b4de99d191a0b49/skills/open-computer-use/references/usage.md
-  -> C:/Users/MattS/.config/opencode/skills/open-computer-use/references/usage.md
+  -> C:/Users/<user>/.config/opencode/skills/open-computer-use/references/usage.md
 https://raw.githubusercontent.com/iFurySt/open-codex-computer-use/41c5294cfe4735baca03f9c82b4de99d191a0b49/skills/open-computer-use/references/troubleshooting.md
-  -> C:/Users/MattS/.config/opencode/skills/open-computer-use/references/troubleshooting.md
+  -> C:/Users/<user>/.config/opencode/skills/open-computer-use/references/troubleshooting.md
 ```
 
 Preserve the vendor skill's frontmatter name `open-computer-use`. Do not copy agent definitions from the external repository; OpenCode's global `AGENTS.md` and router plugin are the local source of authority.
@@ -200,10 +200,10 @@ Expected: MCP-style JSON lists apps visible in the current logged-in desktop ses
 ### Task 3: Add durable Computer Use instructions to all global profiles
 
 **Files:**
-- Modify: `C:/Users/MattS/.config/opencode/AGENTS.md:52-55`
-- Modify: `C:/Users/MattS/.config/opencode/agents/codebase-memory-scout.md:4-16`
-- Modify: `C:/Users/MattS/.config/opencode/agents/codebase-memory.md:4-20`
-- Modify: `C:/Users/MattS/.config/opencode/agents/codebase-memory-auditor.md:4-20`
+- Modify: `C:/Users/<user>/.config/opencode/AGENTS.md:52-55`
+- Modify: `C:/Users/<user>/.config/opencode/agents/codebase-memory-scout.md:4-16`
+- Modify: `C:/Users/<user>/.config/opencode/agents/codebase-memory.md:4-20`
+- Modify: `C:/Users/<user>/.config/opencode/agents/codebase-memory-auditor.md:4-20`
 
 **Interfaces:**
 - Consumes: the global MCP entry from Task 2 and the exact nine tool names from Task 1.
@@ -246,7 +246,7 @@ Keep `"*": deny` and every existing CBM permission. Add one sentence to each bod
 Run:
 
 ```powershell
-rg -n "open-computer-use_(list_apps|get_app_state|click|perform_secondary_action|scroll|drag|type_text|press_key|set_value)" "C:\Users\MattS\.config\opencode\agents\codebase-memory-*.md"
+rg -n "open-computer-use_(list_apps|get_app_state|click|perform_secondary_action|scroll|drag|type_text|press_key|set_value)" "C:\Users\<user>\.config\opencode\agents\codebase-memory-*.md"
 ```
 
 Expected: each of the three profile files contains all nine namespaced Computer Use permissions, and their original deny-by-default graph policy remains visible.
@@ -254,9 +254,9 @@ Expected: each of the three profile files contains all nine namespaced Computer 
 ### Task 4: Restart and verify the effective all-agent integration
 
 **Files:**
-- Verify only: `C:/Users/MattS/.config/opencode/opencode.jsonc`
-- Verify only: `C:/Users/MattS/.config/opencode/AGENTS.md`
-- Verify only: `C:/Users/MattS/.config/opencode/skills/open-computer-use/SKILL.md`
+- Verify only: `C:/Users/<user>/.config/opencode/opencode.jsonc`
+- Verify only: `C:/Users/<user>/.config/opencode/AGENTS.md`
+- Verify only: `C:/Users/<user>/.config/opencode/skills/open-computer-use/SKILL.md`
 - Verify only: `.opencode/plugins/model-selection-router/plugin-integration.test.mjs`
 
 **Interfaces:**

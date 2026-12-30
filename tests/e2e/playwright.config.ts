@@ -7,7 +7,7 @@ function serverBinary(): string {
   if (process.env.DUSKROUTER_BIN) return process.env.DUSKROUTER_BIN;
   const local = join(__dirname, "..", "..", "target", "release", "duskrouter.exe");
   if (existsSync(local)) return local;
-  return "C:\\Users\\MattS\\Project-Duskrouter\\target\\release\\duskrouter.exe";
+  return "C:\\Users\\<user>\\Project-Duskrouter\\target\\release\\duskrouter.exe";
 }
 
 /**
@@ -96,7 +96,7 @@ export default defineConfig({
           env: {
             DUSKROUTER_DATA_DIR:
               process.env.DUSKROUTER_DATA_DIR ??
-              "C:\\Users\\MattS\\AppData\\Local\\Temp\\opencode\\duskrouter-e2e-data",
+              "C:\\Users\\<user>\\AppData\\Local\\Temp\\opencode\\duskrouter-e2e-data",
           },
         },
       }),

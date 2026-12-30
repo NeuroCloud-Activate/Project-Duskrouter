@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- No commits, branches, worktrees, pushes, or deploys. Shared workspace `C:\Users\MattS\Project-Duskrouter`; native edit tool only; never rewrite source via PowerShell or Node.
+- No commits, branches, worktrees, pushes, or deploys. Shared workspace `C:\Users\<user>\Project-Duskrouter`; native edit tool only; never rewrite source via PowerShell or Node.
 - Shell timeout at most 300,000 ms; never print secrets.
 - New config fields live under `duskrouter.*` only (PUT `/api/config` allowlist at `api.rs:6099`), and must not contain `secret`, `token`, or `apiKey` in their names (`gate_config_write` strips those).
 - `MODEL_SORT_COLUMNS` and `models_columns_are_grid_contract_with_deepswe` stay exact: no new Models column and no server-rendered detail row.

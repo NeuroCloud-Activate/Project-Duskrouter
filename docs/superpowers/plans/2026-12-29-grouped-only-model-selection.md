@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- No commits, branches, worktrees, pushes, or live config mutation. Shared workspace `C:\Users\MattS\Project-Duskrouter`; native edit tool only; never rewrite source via PowerShell/Node.
+- No commits, branches, worktrees, pushes, or live config mutation. Shared workspace `C:\Users\<user>\Project-Duskrouter`; native edit tool only; never rewrite source via PowerShell/Node.
 - Shell timeout ≤300000 ms; never print secrets.
 - Canonical exception: `/v1/models` keeps grouped entries with `groupMembers` plus provider-qualified entries for unticked/force-allowed models; no change to its output.
 - Pinned copy bans: no "shop" in `savings.html` or `gui.rs` user strings (`grid_savings.rs:504-517`); no "model ref", "server-side", `opencode-go/`, ` lan ` in rendered savings/routers text (`gui.rs:22575-22650`). Preserve all exact strings in `#savings-how` (`grid_savings.rs:172-189`) and all router `data-tier`/`data-row-open`/`name="mode"` ordering (`gui.rs:26063-26085`).
@@ -75,7 +75,7 @@ In `gui.rs` tests: (a) `routers_picker_options_are_grouped_only` — options fro
 
 - [ ] **Step 3: Verify**
 
-Focused tests + `cargo test -p duskrouter-server --lib --release gui::tests` + `node --test crates/server/assets/*.test.cjs` with `NODE_PATH=C:\Users\MattS\AppData\Local\Temp\opencode\grid-harness\node_modules`.
+Focused tests + `cargo test -p duskrouter-server --lib --release gui::tests` + `node --test crates/server/assets/*.test.cjs` with `NODE_PATH=C:\Users\<user>\AppData\Local\Temp\opencode\grid-harness\node_modules`.
 
 ### Task 3: Conditional saved-tier migration + warm-pin exhaustion re-check
 

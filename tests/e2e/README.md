@@ -5,7 +5,7 @@ Dev-only suite. Not part of the Docker image.
 ## Run
 
 ```powershell
-cd C:\Users\MattS\Project-Duskrouter\tests\e2e
+cd C:\Users\<user>\Project-Duskrouter\tests\e2e
 npm.cmd install
 npx.cmd playwright install chromium
 cargo build --release --bin duskrouter   # from repo root, once

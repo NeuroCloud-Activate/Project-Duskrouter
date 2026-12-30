@@ -110,7 +110,7 @@ Build: two-stage with cargo-chef 0.1.79 for layer caching (cook deps once, build
 
 | Topic | Fact | Action |
 |---|---|---|
-| Reaching LAN hosts from the container (classifier 192.168.2.12:8081, LiteLLM on Unraid 192.168.2.11) | Default bridge NAT allows outbound to LAN IPs; `host.docker.internal` resolves to the host gateway (Docker docs) | Use LAN IPs directly; don't rely on `.local` mDNS names inside the container (WSL2 DNS generally doesn't resolve them — **unverified** on the user's exact setup) |
+| Reaching LAN hosts from the container (classifier 192.168.2.12:8081, LiteLLM on Unraid 192.168.1.10) | Default bridge NAT allows outbound to LAN IPs; `host.docker.internal` resolves to the host gateway (Docker docs) | Use LAN IPs directly; don't rely on `.local` mDNS names inside the container (WSL2 DNS generally doesn't resolve them — **unverified** on the user's exact setup) |
 | Reaching the container from the phone | Published ports are bound on the host; Docker Desktop's internal publishing has changed across versions | Don't trust defaults: pin the bind explicitly in compose to the LAN IP (or 127.0.0.1 for loopback-only mode) and verify from the phone once |
 | Host networking | Supported on Docker Desktop ≥4.34, opt-in (Settings → Resources → Network), Linux containers only, layer-4 only, incompatible with Enhanced Container Isolation (https://docs.docker.com/engine/network/drivers/host/) | Not needed for DuskRouter; publishing ports is simpler |
 | File events | inotify events do not cross from the Windows filesystem (Docker WSL best-practices docs) | Named volume for data + polling config reload (§3) |

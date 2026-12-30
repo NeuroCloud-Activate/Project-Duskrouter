@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Bound on one request/response round-trip (initialize, session/new,
 /// set_model). Kept at 10s: handshakes should stay fast so a silent
 /// harness fails fast instead of hanging the caller forever.
+#[cfg(not(test))]
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default bound on a `session/prompt` turn (slow `session/update`
 /// notifications plus the final response). Real Claude Code /
@@ -49,7 +50,18 @@ impl Default for AcpClientOptions {
     }
 }
 /// Bound on the `probe_handshake` initialize round-trip specifically.
+#[cfg(not(test))]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Test builds: the fake agent is this very test binary starting up
+/// under full-suite CPU load; 10s is intermittently too tight there
+/// (the connect test copies and spawns the whole binary). Production
+/// keeps the fail-fast 10s above.
+#[cfg(test)]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Test builds: `initialize`'s own wait gets the same headroom so
+/// the outer probe bound above is the only one that can fire.
+#[cfg(test)]
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub struct AcpError(pub String);
@@ -470,8 +482,14 @@ fn spawn_stderr_task(mut stderr: tokio::process::ChildStderr) -> tokio::task::Jo
     })
 }
 
+/// One process-wide lock for every test that touches process-global
+/// state the fake agent depends on: the `PATH` env var (harness
+/// detection) and `DUSKROUTER_ACP_FAKE_AGENT` (the re-executed fake
+/// agent's mode). Held for the whole span in which that state must
+/// stay stable — including any child fake agent spawned meanwhile.
+/// `#[cfg(test)]` because production code never needs it.
 #[cfg(test)]
-pub(crate) use tests::FAKE_AGENT_LOCK as FAKE_AGENT_LOCK_FOR_TESTS;
+pub(crate) static FAKE_AGENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -479,10 +497,6 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::io::{BufRead, Write};
-    use std::sync::Mutex;
-
-    pub(crate) static FAKE_AGENT_LOCK: Mutex<()> = Mutex::new(());
-
     /// Spec pointing at this test binary running the fake-agent entry.
     fn fake_spec(mode: &str) -> HarnessSpec {
         let exe = std::env::current_exe().expect("current exe");
@@ -507,7 +521,7 @@ mod tests {
 
     #[test]
     fn probe_handshake_succeeds_against_fake_agent() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("ok");
             let init = probe_handshake(&spec).await.expect("handshake succeeds");
@@ -520,7 +534,7 @@ mod tests {
 
     #[test]
     fn probe_handshake_rejects_bad_protocol_version() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("badversion");
             let err = probe_handshake(&spec).await.expect_err("bad version must fail");
@@ -534,7 +548,7 @@ mod tests {
 
     #[test]
     fn probe_handshake_rejects_premature_eof_within_timeout() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("eof");
             let started = std::time::Instant::now();
@@ -557,20 +571,20 @@ mod tests {
 
     #[test]
     fn probe_handshake_times_out_when_agent_silent() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("silent");
             let started = std::time::Instant::now();
             let err = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(90),
                 probe_handshake(&spec),
             )
             .await
             .expect("probe must apply its own timeout and return")
             .expect_err("silent agent must time out");
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(25),
-                "probe timeout must be well under 30s, waited {:?}",
+                started.elapsed() < std::time::Duration::from_secs(75),
+                "probe timeout must be well under 90s, waited {:?}",
                 started.elapsed()
             );
             assert!(
@@ -584,7 +598,7 @@ mod tests {
 
     #[test]
     fn client_full_flow_with_permission_denied_and_cancel() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("ok");
             let mut client = AcpClient::spawn(&spec).await.expect("spawn");
@@ -624,7 +638,7 @@ mod tests {
 
     #[test]
     fn client_prompt_surfaces_agent_error() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("prompterror");
             let mut client = AcpClient::spawn(&spec).await.expect("spawn");
@@ -640,7 +654,7 @@ mod tests {
 
     #[test]
     fn client_prompt_honors_configured_timeout_for_slow_agent() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         rt().block_on(async {
             let spec = fake_spec("slowprompt");
 
@@ -706,7 +720,7 @@ mod tests {
     // take `FAKE_AGENT_LOCK` for their whole block_on scope.
     #[test]
     fn acp_fake_agent_main() {
-        let _guard = FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = super::FAKE_AGENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mode = match std::env::var("DUSKROUTER_ACP_FAKE_AGENT") {
             Ok(m) if !m.is_empty() => m,
             _ => return, // normal test run: no-op

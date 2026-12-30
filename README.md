@@ -83,7 +83,7 @@ DuskRouter proxies two OpenAI-compatible audio endpoints (`apiKey` bearer, same 
 {
   "duskrouter": {
     "connections": {
-      "dictation-local":      { "type": "custom",                  "baseUrl": "http://192.168.2.11:8765/v1" },
+      "dictation-local":      { "type": "custom",                  "baseUrl": "http://192.168.1.10:8765/v1" },
       "elevenlabs":           { "type": "elevenlabs",              "baseUrl": "https://api.elevenlabs.io/v1" },
       "openrouter-transcribe": { "type": "openrouter",             "baseUrl": "https://openrouter.ai/api/v1" }
     },

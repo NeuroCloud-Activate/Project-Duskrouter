@@ -1,6 +1,6 @@
 # 9router UI research — for DuskRouter planning
 
-Source: local clone at `C:/Users/MattS/AppData/Local/Temp/opencode/9router-research` (github.com/decolua/9router, `package.json` v0.6.5). Code read only; nothing was run, so visual claims are from class/token inspection, not screenshots. Licence: **MIT** (`LICENSE`, © 2024–2026 decolua and contributors) — copying UI patterns is fine; copy code only with the notice kept. For DuskRouter, treat this as pattern evidence, not a dependency.
+Source: local clone at `C:/Users/<user>/AppData/Local/Temp/opencode/9router-research` (github.com/decolua/9router, `package.json` v0.6.5). Code read only; nothing was run, so visual claims are from class/token inspection, not screenshots. Licence: **MIT** (`LICENSE`, © 2024–2026 decolua and contributors) — copying UI patterns is fine; copy code only with the notice kept. For DuskRouter, treat this as pattern evidence, not a dependency.
 
 ## 1. Screen map
 

@@ -2173,6 +2173,12 @@ mod tests {
         )]))));
         let cfg = json!({
             "duskrouter": {
+                // Explicit loopback judge URL: the mock answers this
+                // listing fetch instantly (404), so discovery never
+                // waits on the default local-judge endpoint (which is
+                // connection-refused here and would stall the shared
+                // 900 ms listing budget, discarding every row).
+                "jevUrl": format!("{}/v1/systemone", mock.uri()),
                 "connections": {
                     "orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())},
                 },
@@ -2256,6 +2262,11 @@ mod tests {
         )]))));
         let cfg = json!({
             "duskrouter": {
+                // Explicit loopback judge URL (mock answers instantly):
+                // keeps the local listing fetch off the default endpoint,
+                // whose refused connect would stall the shared listing
+                // budget and discard the recovered rows.
+                "jevUrl": format!("{}/v1/systemone", mock.uri()),
                 "connections": {
                     "orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())},
                 },
@@ -2323,6 +2334,10 @@ mod tests {
         )]))));
         let cfg = json!({
             "duskrouter": {
+                // Explicit loopback judge URL (the mock): keeps the local
+                // listing fetch answering instantly instead of stalling
+                // the shared listing budget on the default endpoint.
+                "jevUrl": format!("{}/v1/systemone", mock.uri()),
                 "connections": {
                     "zenconn": {"type": "opencode-zen", "baseUrl": format!("{}/inference", mock.uri())},
                 },
@@ -2567,8 +2582,8 @@ mod tests {
             "https://opencode.ai/inference/go/systemone/v1/systemone"
         );
         assert_eq!(
-            judge_url_for("custom", "http://192.168.2.11:8013/v1/systemone"),
-            "http://192.168.2.11:8013/v1/systemone"
+            judge_url_for("custom", "http://192.168.1.10:8013/v1/systemone"),
+            "http://192.168.1.10:8013/v1/systemone"
         );
     }
 
@@ -2672,7 +2687,7 @@ mod tests {
                 "allowRemoteJev": false,
                 "routers": {"lan-judge": {"kind": "decision",
                     "judge": {"provider": "custom", "model": "lan-model",
-                              "url": "http://192.168.2.11:8013/v1/systemone"}}}
+                              "url": "http://192.168.1.10:8013/v1/systemone"}}}
             }
         });
         let lan = named_decision_routers(&lan_cfg);
@@ -2811,7 +2826,11 @@ mod tests {
             ("a1".to_string(), "sk-a1".to_string()),
             ("a2".to_string(), "sk-a2".to_string()),
         ]))));
-        let cfg = json!({"duskrouter": {"connections": {
+        let cfg = json!({"duskrouter": {
+            // Explicit loopback judge URL (m1 answers instantly): keeps
+            // the local listing fetch off the default endpoint.
+            "jevUrl": format!("{}/v1/systemone", m1.uri()),
+            "connections": {
             "a1": {"type": "openrouter", "baseUrl": format!("{}/api/v1", m1.uri())},
             "a2": {"type": "openrouter", "baseUrl": format!("{}/api/v1", m2.uri())},
         }}});
@@ -2851,7 +2870,11 @@ mod tests {
         rt.upstream_keys = Some(Arc::new(StaticUpstreamKeys(BTreeMap::from([
             ("myor".to_string(), "sk-myor-secret".to_string()),
         ]))));
-        let cfg = json!({"duskrouter": {"connections": {
+        let cfg = json!({"duskrouter": {
+            // Explicit loopback judge URL (the mock): keeps the local
+            // listing fetch answering instantly.
+            "jevUrl": format!("{}/v1/systemone", mock.uri()),
+            "connections": {
             "myor": {"type": "openrouter", "baseUrl": format!("{}/myor", mock.uri())},
         }}});
         let state = state_for(cfg, rt);
@@ -2905,7 +2928,11 @@ mod tests {
             ("acct1".to_string(), "sk-one".to_string()),
             ("acct2".to_string(), "sk-two".to_string()),
         ]))));
-        let cfg = json!({"duskrouter": {"connections": {
+        let cfg = json!({"duskrouter": {
+            // Explicit loopback judge URL (m1 answers instantly): keeps
+            // the local listing fetch off the default endpoint.
+            "jevUrl": format!("{}/v1/systemone", m1.uri()),
+            "connections": {
             "acct1": {"type": "openrouter", "baseUrl": m1.uri()},
             "acct2": {"type": "openrouter", "baseUrl": m2.uri()},
         }}});
@@ -2960,7 +2987,9 @@ mod tests {
         // Benchmark-priced OpenRouter judge (typesafe/jev-1.16 has a
         // snapshot figure); listing carries token prices but the spend
         // basis is the per-decision benchmark, never prompt/1000.
-        let cfg = json!({"duskrouter": {"connections": {"orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())}}}});
+        // Explicit loopback judge URL (the mock): keeps the local listing
+        // fetch answering instantly instead of stalling on the default.
+        let cfg = json!({"duskrouter": {"jevUrl": format!("{}/v1/systemone", mock.uri()), "connections": {"orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())}}}});
         let state = crate::AppState::new().with_config_value(cfg);
         state.set_proxy_runtime(rt);
         let (base, handle) = spawn(state).await;
@@ -3012,7 +3041,9 @@ mod tests {
             grant: crate::pipeline::KeyGrant::unrestricted(Some(rec.id.clone()), true),
         }]));
         rt.csrf_tokens.push("csrf-test-token".to_string());
-        let cfg = json!({"duskrouter": {"connections": {"orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())}}}});
+        // Explicit loopback judge URL (the mock): keeps the local listing
+        // fetch answering instantly instead of stalling on the default.
+        let cfg = json!({"duskrouter": {"jevUrl": format!("{}/v1/systemone", mock.uri()), "connections": {"orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())}}}});
         let state = crate::AppState::new().with_config_value(cfg);
         state.set_proxy_runtime(rt);
         let (base, handle) = spawn(state).await;
@@ -3264,7 +3295,11 @@ mod tests {
             ("acct1".to_string(), "sk-a1".to_string()),
             ("acct2".to_string(), "sk-a2".to_string()),
         ]))));
-        let cfg = json!({"duskrouter": {"connections": {
+        let cfg = json!({"duskrouter": {
+            // Explicit loopback judge URL (m1 answers instantly): keeps
+            // the local listing fetch off the default endpoint.
+            "jevUrl": format!("{}/v1/systemone", m1.uri()),
+            "connections": {
             "acct1": {"type": "openrouter", "baseUrl": format!("{}/api/v1", m1.uri())},
             "acct2": {"type": "openrouter", "baseUrl": format!("{}/api/v1", m2.uri())},
         }}});

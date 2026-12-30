@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(a.provider, "shim");
         assert_eq!(a.model, "torchcast-decision-4b-v1.3");
         assert_eq!(a.friendly_name, "torchcast-decision-4b-v1.3");
-        assert_eq!(a.endpoint_url, "http://192.168.2.11:8013/v1/systemone");
+        assert_eq!(a.endpoint_url, crate::jev::DEFAULT_JEV_URL);
 
         let mut s = settings();
         s.jev_name = "Lab judge".to_string();
@@ -1005,7 +1005,7 @@ mod tests {
         let s = settings();
         assert_eq!(
             local_judge_endpoint_url(&s).as_deref(),
-            Some("http://192.168.2.11:8013/v1/systemone")
+            Some(crate::jev::DEFAULT_JEV_URL)
         );
         let mut s = settings();
         s.jev_provider = "openrouter".to_string();
@@ -1027,7 +1027,13 @@ mod tests {
         let s = settings();
         assert_eq!(
             local_judge_listing_url(&s).as_deref(),
-            Some("http://192.168.2.11:8013/v1/models")
+            Some(
+                crate::jev::DEFAULT_JEV_URL
+                    .trim_end_matches("/v1/systemone")
+                    .to_string()
+                    + "/v1/models"
+            )
+            .as_deref()
         );
         let mut s = settings();
         s.jev_provider = "custom".to_string();
@@ -1046,7 +1052,13 @@ mod tests {
             .iter()
             .find(|x| x.provider == "local-judge")
             .expect("local-judge source with stored openrouter provider");
-        assert_eq!(local.listing_url, "http://192.168.2.11:8013/v1/models");
+        assert_eq!(
+            local.listing_url,
+            crate::jev::DEFAULT_JEV_URL
+                .trim_end_matches("/v1/systemone")
+                .to_string()
+                + "/v1/models"
+        );
     }
 
     #[test]

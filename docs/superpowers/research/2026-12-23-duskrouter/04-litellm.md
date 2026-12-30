@@ -1,6 +1,6 @@
 # DR4: LiteLLM reliability machinery for DuskRouter
 
-Date: 2026-12-23. Source: `BerriAI/litellm@fd0948a8e6` (main; `pyproject.toml` version `1.116.0`), docs.litellm.ai, GitHub issues, Datadog Security Labs. Local LiteLLM at `192.168.2.11:4000` reports `1.116.0.dev1` (`openapi.json`) and is healthy. No secrets read.
+Date: 2026-12-23. Source: `BerriAI/litellm@fd0948a8e6` (main; `pyproject.toml` version `1.116.0`), docs.litellm.ai, GitHub issues, Datadog Security Labs. Local LiteLLM at `192.168.1.10:4000` reports `1.116.0.dev1` (`openapi.json`) and is healthy. No secrets read.
 
 **Key fact:** LiteLLM's routing engine is now Rust (`litellm/rust/crates/router-core`); `Router` is a facade over `RustCore` (`router_core.py:51-55`). Shipped in `v1.116.0-rc.1` (2026-12-22); the installed proxy already runs it. Prior DR memory covers the auto-routing classifiers; this report extends with reliability, metadata, overhead, pitfalls, chaining.
 
@@ -54,7 +54,7 @@ A lone deployment (no fallback) with a policy entry for the error class never co
 | **lowest-cost** | No | Cheapest per token (`lowest_cost.py:281`). | No. |
 | **latency-based-routing** | No | TTFT with timeout penalty (1000 ms) (`lowest_latency.py:380`). | No. |
 
-**Rust core picks only `simple-shuffle` and `Unset`** (`strategy.rs:12-15`); all others go through Python's `RouterHost::select`. The installed proxy on `192.168.2.11` uses `simple-shuffle` with `enable_pre_call_checks: true` and `cooldown_time: 5` (read from `litellm_config.yaml`, secrets filtered).
+**Rust core picks only `simple-shuffle` and `Unset`** (`strategy.rs:12-15`); all others go through Python's `RouterHost::select`. The installed proxy on `192.168.1.10` uses `simple-shuffle` with `enable_pre_call_checks: true` and `cooldown_time: 5` (read from `litellm_config.yaml`, secrets filtered).
 
 ### Fallbacks (`router-core/src/fallback.rs`, `call/stream.rs`)
 
@@ -156,7 +156,7 @@ Ranked by value (high → low):
 
 ## 6. Chaining to LiteLLM upstream safely
 
-DuskRouter chains to `192.168.2.11:4000` (LiteLLM) as an upstream. Safely:
+DuskRouter chains to `192.168.1.10:4000` (LiteLLM) as an upstream. Safely:
 
 ### Endpoints
 
@@ -172,7 +172,7 @@ DuskRouter chains to `192.168.2.11:4000` (LiteLLM) as an upstream. Safely:
 
 | Header | Purpose | DuskRouter behavior |
 |---|---|---|
-| **`Authorization: Bearer <litellm-key>`** | Authenticate to LiteLLM. | Use DuskRouter's stored key for `192.168.2.11`. |
+| **`Authorization: Bearer <litellm-key>`** | Authenticate to LiteLLM. | Use DuskRouter's stored key for `192.168.1.10`. |
 | **`x-litellm-trace-id: <uuid>`** | Session affinity. Highest priority. | Generate once per OpenChamber session, forward. |
 | **`x-litellm-session-id: <uuid>`** | Fallback if no trace-id. | Same as trace-id. |
 | **`x-litellm-num-retries: <int>`** | Override retry count for this request. Highest precedence. | Optional: set to 0 if DuskRouter handles retries itself. |
@@ -208,7 +208,7 @@ DuskRouter chains to `192.168.2.11:4000` (LiteLLM) as an upstream. Safely:
 
 ## Uncertainty
 
-- **Rust gateway mode on 192.168.2.11:** unknown whether `LITELLM_RUST_FIRST=true` (standalone Rust) or Python+Rust core; env not read. The `x-litellm-gateway` response header would tell; not probed with a key.
+- **Rust gateway mode on 192.168.1.10:** unknown whether `LITELLM_RUST_FIRST=true` (standalone Rust) or Python+Rust core; env not read. The `x-litellm-gateway` response header would tell; not probed with a key.
 - **OpenChamber session → `x-litellm-session-id` mapping:** not researched here.
 - **Effective fallback depth on the live proxy:** config may override the default 5.
 

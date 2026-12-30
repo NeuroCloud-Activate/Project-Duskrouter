@@ -5571,7 +5571,7 @@ pub fn default_url_for_kind(kind: &str) -> &'static str {
         "elevenlabs" => "https://api.elevenlabs.io/v1",
         "command-code" | "commandcode" => "https://api.commandcode.ai/provider/v1",
         "open-design" | "opendesign" => "https://amr-link.open-design.ai/v1",
-        "ninfer" | "ninfer-live" => "http://192.168.2.11:8013/v1",
+        "ninfer" | "ninfer-live" => "http://192.168.1.10:8013/v1",
         // Unknown/generic kinds get no prefill: pre-filling a wrong
         // localhost URL silently mis-routes the first connection.
         _ => "",
@@ -8847,7 +8847,7 @@ async fn build_home(
 
     let dr = config.get("duskrouter").cloned().unwrap_or_else(|| json!({}));
     let jev_model = dr.get("jevModel").and_then(Value::as_str).unwrap_or("torchcast-decision-4b-v1.3").to_string();
-    let jev_url = dr.get("jevUrl").and_then(Value::as_str).unwrap_or("http://192.168.2.11:8013/v1/systemone").to_string();
+    let jev_url = dr.get("jevUrl").and_then(Value::as_str).unwrap_or("http://192.168.1.10:8013/v1/systemone").to_string();
     let jev_fallback_tier = dr.get("jevFallbackTier").and_then(Value::as_str).unwrap_or("Medium").to_string();
     let jev_p50 = percentile(&jev_lat, 0.50).map(|x| format!("{x:.0} ms")).unwrap_or_else(|| "—".to_string());
     let jev_p95 = percentile(&jev_lat, 0.95).map(|x| format!("{x:.0} ms")).unwrap_or_else(|| "—".to_string());
@@ -9538,8 +9538,8 @@ pub const KIND_URL_DEFAULTS: &[(&str, &str)] = &[
     ("commandcode", "https://api.commandcode.ai/provider/v1"),
     ("open-design", "https://amr-link.open-design.ai/v1"),
     ("opendesign", "https://amr-link.open-design.ai/v1"),
-    ("ninfer", "http://192.168.2.11:8013/v1"),
-    ("ninfer-live", "http://192.168.2.11:8013/v1"),
+    ("ninfer", "http://192.168.1.10:8013/v1"),
+    ("ninfer-live", "http://192.168.1.10:8013/v1"),
 ];
 
 /// Never depend on JS to fill the address (live-bug requirement 1):
@@ -19008,7 +19008,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
         }
         {
             let mut cfg = fake.config.lock().unwrap().clone();
-            cfg["duskrouter"]["connections"]["local"] = json!({"type": "custom", "name": "Local", "baseUrl": "http://192.168.2.11:8005/v1"});
+            cfg["duskrouter"]["connections"]["local"] = json!({"type": "custom", "name": "Local", "baseUrl": "http://192.168.1.10:8005/v1"});
             cfg["duskrouter"]["embeddings"] = json!(["embeddinggemma-2", "saved-gweit-zzz"]);
             *fake.config.lock().unwrap() = cfg;
         }
@@ -19048,7 +19048,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(parse_declared_models("a\nb,, c ,"), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
         assert!(parse_declared_models(" , \n ").is_empty());
         let cards = build_provider_cards(
-            &[json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.2.11:8765/v1", "declaredModels": ["swift-qwen4-35b"]})],
+            &[json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.1.10:8765/v1", "declaredModels": ["swift-qwen4-35b"]})],
             &BTreeMap::new(),
             None,
         );
@@ -19059,7 +19059,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_update_saves_declared_models_without_touching_connection() {
         let (_dir, state) = authed_state();
-        let doc = json!({"version": 1, "duskrouter": {"connections": {"local": {"type": "custom", "name": "Local", "baseUrl": "http://192.168.2.11:8765/v1", "plan": "keep-plan"}}}});
+        let doc = json!({"version": 1, "duskrouter": {"connections": {"local": {"type": "custom", "name": "Local", "baseUrl": "http://192.168.1.10:8765/v1", "plan": "keep-plan"}}}});
         persist_doc(&state, &doc).map_err(|e| e.message).expect("seed custom config");
         let base = spawn_gui(state).await;
         let client = test_client();
@@ -19067,19 +19067,19 @@ async fn decision_tab_renders_active_judge_and_questions() {
         let cookie = session_header(&sid, &csrf);
         let resp = client.post(format!("{base}/gui/providers/update")).header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("_csrf={csrf}&id=local&name=Local&type=custom&baseUrl={}&declared_models={}", url_encode("http://192.168.2.11:8765/v1"), url_encode("swift-qwen4-35b, embeddinggemma-2")))
+            .body(format!("_csrf={csrf}&id=local&name=Local&type=custom&baseUrl={}&declared_models={}", url_encode("http://192.168.1.10:8765/v1"), url_encode("swift-qwen4-35b, embeddinggemma-2")))
             .send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 303, "update redirects: {}", resp.status());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(_dir.path().join("config.json")).unwrap()).unwrap();
         let conn = &saved["duskrouter"]["connections"]["local"];
         assert_eq!(conn.get("models").cloned(), Some(json!(["swift-qwen4-35b", "embeddinggemma-2"])), "declared models saved array: {conn}");
-        assert_eq!(conn.get("baseUrl").and_then(Value::as_str), Some("http://192.168.2.11:8765/v1"), "baseUrl untouched");
+        assert_eq!(conn.get("baseUrl").and_then(Value::as_str), Some("http://192.168.1.10:8765/v1"), "baseUrl untouched");
         assert_eq!(conn.get("type").and_then(Value::as_str), Some("custom"), "type untouched");
         assert_eq!(conn.get("plan").and_then(Value::as_str), Some("keep-plan"), "plan untouched");
         // Autosave path also persists (no apiKey in body).
         let resp = client.post(format!("{base}/gui/providers/update")).header("cookie", &cookie).header("x-autosave", "1")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("_csrf={csrf}&id=local&name=Local&type=custom&baseUrl={}&declared_models=phi-4", url_encode("http://192.168.2.11:8765/v1"))).send().await.unwrap();
+            .body(format!("_csrf={csrf}&id=local&name=Local&type=custom&baseUrl={}&declared_models=phi-4", url_encode("http://192.168.1.10:8765/v1"))).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 200, "autosave ok: {}", resp.text().await.unwrap_or_default());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(_dir.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(saved["duskrouter"]["connections"]["local"]["models"].clone(), json!(["phi-4"]), "autosave declarations");
@@ -20229,7 +20229,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(hsts.contains("max-age=31536000"), "HSTS on public-Host GUI response: {hsts:?}");
         let resp = cli
             .get(format!("{base}/gui/login"))
-            .header("host", "192.168.2.63:4141")
+            .header("host", "192.168.1.20:4141")
             .send()
             .await
             .unwrap();
@@ -20868,9 +20868,9 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(wiz.contains("<span data-test-model-custom>"), "custom test-model visible without JS");
         let pairs = vec![
             ("baseUrl".to_string(), "https://api.openai.com/v1".to_string()),
-            ("baseUrl".to_string(), "http://192.168.2.11:8013/v1".to_string()),
+            ("baseUrl".to_string(), "http://192.168.1.10:8013/v1".to_string()),
         ];
-        assert_eq!(posted_base_url(&pairs, "custom"), "http://192.168.2.11:8013/v1");
+        assert_eq!(posted_base_url(&pairs, "custom"), "http://192.168.1.10:8013/v1");
         let pick_only = vec![("baseUrl".to_string(), "__pick__".to_string())];
         assert_eq!(posted_base_url(&pick_only, "openai"), "https://api.openai.com/v1");
         let js = include_str!("../assets/app.js");

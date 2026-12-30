@@ -8,8 +8,8 @@ installed, no secret values printed). Times are US Eastern (America/New_York).
 ## Host and network (this PC)
 
 - Windows 11 Pro 10.0.26300, micro-PC (`MotherBoard Series`, PCSystemType 1), 61.7 GB RAM, 32 logical CPUs.
-- LAN address **192.168.2.63/22 via DHCP on interface `vEthernet (HA-LAN)`**; network profile = Private, IPv4 Internet connectivity.
-- Peers on the same /22 (ARP + DNS): **192.168.2.11 = "UNRAID"** (MAC 74:56:3c:49:b6:d5), **192.168.2.12 = "Athena.local"** (MAC 74:56:3c:33:0b:08). Both ping true; TCP connect ~5–16 ms.
+- LAN address **192.168.1.20/22 via DHCP on interface `vEthernet (HA-LAN)`**; network profile = Private, IPv4 Internet connectivity.
+- Peers on the same /22 (ARP + DNS): **192.168.1.10 = "UNRAID"** (MAC 74:56:3c:49:b6:d5), **192.168.2.12 = "Athena.local"** (MAC 74:56:3c:33:0b:08). Both ping true; TCP connect ~5–16 ms.
 - Sleep states available: S3 Standby, Hibernate, Fast Startup (no S0 Modern Standby) — the PC can sleep/hibernate, so a local container is not a 24/7 service unless sleep is disabled/power-capped and "keep awake" style settings hold. OpenChamber already sets `desktopKeepAwakeEnabled: true` while it runs.
 - Firewall: inbound Allow rules exist for OpenChamber.exe, cloudflared.exe, Docker Desktop Backend (existing rules; this run did not add any). Profile is Private, so LAN exposure is the intended posture; `OpenChamber Server.exe` has Block rules for the Public profile.
 
@@ -37,9 +37,9 @@ installed, no secret values printed). Times are US Eastern (America/New_York).
 ## OpenChamber and OpenCode (how the GUI is reached today)
 
 - **OpenChamber 2.11.2** (Electron desktop app, `<LOCALAPPDATA>\Programs\@openchamberelectron\OpenChamber.exe`, ProductVersion 2.11.2.0), auto-launched at logon (`HKCU Run: dev.openchamber.desktop ... --background`).
-- Desktop runtime serving HTTP: **`OpenChamber Server.exe` listening on `0.0.0.0:57123`** (loopback helper ports 127.0.0.1:59044/59045). Env proves it: `OPENCHAMBER_HOST=0.0.0.0`, `OPENCHAMBER_DESKTOP_LAN_ACCESS_ACTIVE=true`, `OPENCHAMBER_RUNTIME=desktop`. `GET http://192.168.2.63:57123/health` → 200 `{"status":"ok","openchamberVersion":"2.11.2","runtime":"desktop",...}` — i.e. the GUI is already LAN-reachable at the PC's LAN IP on port 57123, with a **UI password set** (`OPENCHAMBER_UI_PASSWORD` present; `desktopUiPassword` key in settings — values never read).
+- Desktop runtime serving HTTP: **`OpenChamber Server.exe` listening on `0.0.0.0:57123`** (loopback helper ports 127.0.0.1:59044/59045). Env proves it: `OPENCHAMBER_HOST=0.0.0.0`, `OPENCHAMBER_DESKTOP_LAN_ACCESS_ACTIVE=true`, `OPENCHAMBER_RUNTIME=desktop`. `GET http://192.168.1.20:57123/health` → 200 `{"status":"ok","openchamberVersion":"2.11.2","runtime":"desktop",...}` — i.e. the GUI is already LAN-reachable at the PC's LAN IP on port 57123, with a **UI password set** (`OPENCHAMBER_UI_PASSWORD` present; `desktopUiPassword` key in settings — values never read).
 - Remote/tunnel access: **`tunnelMode: managed-remote`**, Cloudflare tunnel **service** `Cloudflared` (Running, Automatic) version **2026.10.7**, token-file based (`tunnel run --token-file ...\cloudflared\token`), metrics port 127.0.0.1:20241. Relay identity present; **APNS tokens registered for 30 sessions** (iPhone/iPad push is already wired through OpenChamber). Remote clients file shows **5 paired clients** (fields tokenHash/lastUsedAt/devicePlatform/deviceModel exist — values not read). **No Tailscale** (no exe, no service, no `C:\Program Files\Tailscale`).
-- OpenChamber's own classifier is configured to a JEV model: `classifier-endpoint.json` → `http://192.168.2.11:4000/v1/systemone`, model `jev-decider` (key field present, hidden) — i.e. today the router's judge traffic flows through LiteLLM, not directly to a JEV box.
+- OpenChamber's own classifier is configured to a JEV model: `classifier-endpoint.json` → `http://192.168.1.10:4000/v1/systemone`, model `jev-decider` (key field present, hidden) — i.e. today the router's judge traffic flows through LiteLLM, not directly to a JEV box.
 - **OpenCode is bundled inside OpenChamber** (no standalone `opencode` CLI on PATH; system prompt note: "OpenChamber's built-in OpenCode only runs the server"). Built-in server version = **`2.6.6`** (from `serve.mjs` version constant), launched as `OpenCode.exe ... serve --stdio --hostname 127.0.0.1 --port 55168`; also bound 127.0.0.1:4747 (another OpenChamber-managed instance). Its HTTP APIs require auth from a bare loopback call (401 on `/global/health` etc.), consistent with the managed `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD` env presence.
 - OpenCode data dir `~/.local/share/opencode/` holds `auth.json`, `opencode.db` (SQLite), log dir, and `auth.json.openchamber.backup`.
 
@@ -55,10 +55,10 @@ File: 523 lines, modified 2026-12-23 06:34:42 ET. Top-level keys: `$schema, disa
 
 | Provider id | npm/package | baseURL | auth shape (names only) | timeout |
 | --- | --- | --- | --- | --- |
-| `litellm-gateway` | `aisdk:@ai-sdk/openai-compatible` | `http://192.168.2.11:4000/v1` | `settings.apiKey` | 300000 ms |
+| `litellm-gateway` | `aisdk:@ai-sdk/openai-compatible` | `http://192.168.1.10:4000/v1` | `settings.apiKey` | 300000 ms |
 | `inkling` | (same package line 318) | `http://192.168.2.12:8090/v1` | none shown | 600000 ms |
 | `Ninfer-Live` | `aisdk:@ai-sdk/openai-compatible` | `http://192.168.2.12:8090/v1` | `settings.apiKey` | 600000 ms |
-| `autorouter` | `@opencode/ai/providers/openai-compatible` | `http://192.168.2.11:4000/v1` | (uses env/gateway) | 300000 ms |
+| `autorouter` | `@opencode/ai/providers/openai-compatible` | `http://192.168.1.10:4000/v1` | (uses env/gateway) | 300000 ms |
 | `opencode-go-a2` | (canonical alias) | — | `canonical: "opencode-go"`, `env: ["OPENCODE_GO_A2_API_KEY"]` (name only) | — |
 
 - Models defined (ids as keys; `modelID` where present is the wire name):
@@ -110,15 +110,15 @@ Test body sent 5× to each (harmless): state "User asks: what is 2+2?", 3 questi
 
 | Endpoint | Up? | /health | /v1/models | Median client latency (5 calls) | Server `latency_ms` (5) | First response shape |
 | --- | --- | --- | --- | --- | --- | --- |
-| `http://192.168.2.11:8013/v1/systemone` (Unraid) | **Yes** | 200 `{"status":"ok","model":"torchcast-decision-4b-v1.3","upstream":"ok"}` | `torchcast-decision-4b-v1.3` owned_by `jev-systemone` | **206.2 ms** (194–235) | 204, 180, 210, 204, 177 | 200 with all three answer types; `usage.input_tokens=216`, `model="torchcast-decision-4b-v1.3"` |
+| `http://192.168.1.10:8013/v1/systemone` (Unraid) | **Yes** | 200 `{"status":"ok","model":"torchcast-decision-4b-v1.3","upstream":"ok"}` | `torchcast-decision-4b-v1.3` owned_by `jev-systemone` | **206.2 ms** (194–235) | 204, 180, 210, 204, 177 | 200 with all three answer types; `usage.input_tokens=216`, `model="torchcast-decision-4b-v1.3"` |
 | `http://192.168.2.12:8081/v1/systemone` (model glide) | **No — port closed/filtered** | TCP connect times out (3 s and 10 s tries); ping OK; HTTP never connects | — | n/a (all 5 calls timed out at ~21 s) | — | — |
 
 - 192.168.2.12 port scan (2 s timeouts): **open: 22, 8090, 11434**; closed/filtered: 80, 443, 8000, 8080, 8081, 8082, 8091, 8100, 9000, 5000, 7000, 1234, 3389. So "Athena" is alive but nothing is listening on 8081 today — the glide endpoint is down/not started (or firewalled), it is not a wrong-path problem. OpenChamber's configured classifier does not use it (it uses LiteLLM, above).
 - The 8013 endpoint is a Python stdlib shim (`BaseHTTP/0.6 Python/3.12.3`) in front of a llama.cpp backend; `/health` probes the upstream each call. Median judge latency ≈ **0.2 s** for a 3-question tiny request — cheap enough to call on every routing decision, but note the global lock: concurrent judges serialize.
 
-**Implication:** DuskRouter should default its JEV wiring to `192.168.2.11:8013` (torchcast) with LiteLLM `jev-decider` as the documented fallback, and treat `192.168.2.12:8081` glide as currently-unavailable (needs the service started on Athena before it can be configured). Judge calls must tolerate 503 `busy` (single-flight backend) with a short retry/backoff, and must not block the chat path.
+**Implication:** DuskRouter should default its JEV wiring to `192.168.1.10:8013` (torchcast) with LiteLLM `jev-decider` as the documented fallback, and treat `192.168.2.12:8081` glide as currently-unavailable (needs the service started on Athena before it can be configured). Judge calls must tolerate 503 `busy` (single-flight backend) with a short retry/backoff, and must not block the chat path.
 
-## LiteLLM (`http://192.168.2.11:4000`)
+## LiteLLM (`http://192.168.1.10:4000`)
 
 - Reachable: TCP open (~16 ms), ping OK. `GET /health/liveliness` → 200 `"I'm alive!"`; `GET /health` → 401 `{"error":{"message":"Authentication Error, No api key passed in."...}}`; `GET /v1/models` → 401 (no key sent — correct behaviour, keys not printed).
 - Version from unauthenticated `/openapi.json`: **`info.version = 1.116.0.dev1`** ("LiteLLM API", 832 paths). No `x-litellm-version` header returned on the probed routes.
@@ -147,6 +147,6 @@ Full loopback listener list (for collision avoidance): 135, 139(SMBN), 445(SMB),
 ## Validation / evidence log
 
 Read-only commands run (no installs, no service/container state changes; `docker version/info/ps/system df/buildx ls` only observe):
-docker version/info/stats/ps -a/buildx/context, wsl -l -v/status, rustc/cargo/rustup (full path), node/npm.cmd/pnpm/bun --version, processes/services/firewall rules, Test-Connection, TCP connect probes, ARP, port scans, GET /health /v1/models /openapi.json (LiteLLM, no key), POST /v1/systemone ×5 per JEV endpoint, OpenChamber health via 192.168.2.63:57123, OpenCode DB read-only SQLite counts (mode=ro), line-wise config extraction for `opencode.jsonc` (secret lines excluded), auth.json name/type extraction, `tools.openchamber_usage` read.
+docker version/info/stats/ps -a/buildx/context, wsl -l -v/status, rustc/cargo/rustup (full path), node/npm.cmd/pnpm/bun --version, processes/services/firewall rules, Test-Connection, TCP connect probes, ARP, port scans, GET /health /v1/models /openapi.json (LiteLLM, no key), POST /v1/systemone ×5 per JEV endpoint, OpenChamber health via 192.168.1.20:57123, OpenCode DB read-only SQLite counts (mode=ro), line-wise config extraction for `opencode.jsonc` (secret lines excluded), auth.json name/type extraction, `tools.openchamber_usage` read.
 
 Known limits: `.11` Unraid was **not** SSH'd into (no ssh config on this PC; known_hosts has 6 entries) — Unraid host facts are from DNS/ARP/ping/HTTP probes only. The glide endpoint on .12 could not be distinguished as "service stopped" vs "firewalled" (both present as timeout); either way it is not usable today. Docker Desktop resource settings beyond the few exposed keys were not enumerated (no GUI/settings dump attempted).

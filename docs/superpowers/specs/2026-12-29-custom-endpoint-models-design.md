@@ -4,7 +4,7 @@
 Local models are custom endpoints on their own inference engine. The endpoint URL can stay fixed while the model it serves changes, so the user must be able to name the served model directly in DuskRouter and have it searchable/selectable like every other grouped model.
 
 ## What exists now
-- `local` connection: `type=custom`, `baseUrl=http://192.168.2.11:8765/v1`, no model field.
+- `local` connection: `type=custom`, `baseUrl=http://192.168.1.10:8765/v1`, no model field.
 - `catalog.rs` refresh calls `{baseUrl}/models`; that backend returns `/health` 200 (cohere-transcribe) but `/models` 404 → zero `local` rows in `catalog_models` → `grouped_catalog_rows` (strict + singleton pass) emits nothing → Routers combobox shows "No matches" for "Swift".
 - Saved ref `local/swift-qwen4-35b#xhigh` is preserved verbatim by tier migration (non-groupable/dead refs kept), so serving config survives, but the model cannot be chosen from the picker.
 - Providers settings form (`templates/providers.html:119-138`) persists `name`, `baseUrl`, `type`, `plan`; no model field.

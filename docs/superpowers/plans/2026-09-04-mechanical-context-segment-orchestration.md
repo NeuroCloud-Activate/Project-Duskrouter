@@ -687,7 +687,7 @@ symbol, pattern, source, or result text.
 - Modify: `.opencode/skills/model-selection/SKILL.md`
 - Modify: `README.md`
 - Modify: `docs/superpowers/plan-catalog.json`
-- Modify: `C:\Users\MattS\.config\opencode\AGENTS.md`
+- Modify: `C:\Users\<user>\.config\opencode\AGENTS.md`
 - Test: `.opencode/plugins/model-selection-router/*.test.mjs`
 
 **Interfaces:**

@@ -584,9 +584,9 @@ Run the Task 9 test command. Expected: all broker and MCP-client tests pass.
 - Modify: `.opencode/plugins/model-selection-router/coordination.test.mjs`
 - Modify: `.opencode/plugins/model-selection-router/index.ts`
 - Modify: `.opencode/plugins/model-selection-router/plugin-integration.test.mjs`
-- Modify: `C:\Users\MattS\.config\opencode\open-codebase-index-windows.ts`
-- Modify: `C:\Users\MattS\.config\opencode\codebase-index.json`
-- Modify: `C:\Users\MattS\.config\opencode\opencode.jsonc`
+- Modify: `C:\Users\<user>\.config\opencode\open-codebase-index-windows.ts`
+- Modify: `C:\Users\<user>\.config\opencode\codebase-index.json`
+- Modify: `C:\Users\<user>\.config\opencode\opencode.jsonc`
 
 **Interfaces:**
 - Consumes: Task 9 broker/MCP client, existing packet attestation WeakMap,
@@ -704,7 +704,7 @@ plugin integration tests pass.
 **Files:**
 - Modify: `AGENTS.md`
 - Modify: `.opencode/skills/model-selection/SKILL.md`
-- Modify: `C:\Users\MattS\.config\opencode\AGENTS.md`
+- Modify: `C:\Users\<user>\.config\opencode\AGENTS.md`
 - Modify: `README.md`
 - Modify: `docs/superpowers/plan-catalog.json`
 - Test: `.opencode/plugins/model-selection-router/*.test.mjs`
@@ -740,7 +740,7 @@ contains the preserved safety and budget requirements.
 Run:
 
 ```powershell
-rg -n "compact|focused|full_context_justification|proposal-only|--proposal|profileForTask|segmentedCandidates|PACKET_FIRST_PROMPT|HYBRID_DISCOVERY_PROMPT|cbm-augment|CODEBASE_MEMORY_READ_ONLY_TOOL_PERMISSIONS|codebase-memory-mcp\"" ".opencode/plugins/model-selection-router" ".opencode/skills/model-selection" "AGENTS.md" "README.md" "C:\Users\MattS\.config\opencode\opencode.jsonc"
+rg -n "compact|focused|full_context_justification|proposal-only|--proposal|profileForTask|segmentedCandidates|PACKET_FIRST_PROMPT|HYBRID_DISCOVERY_PROMPT|cbm-augment|CODEBASE_MEMORY_READ_ONLY_TOOL_PERMISSIONS|codebase-memory-mcp\"" ".opencode/plugins/model-selection-router" ".opencode/skills/model-selection" "AGENTS.md" "README.md" "C:\Users\<user>\.config\opencode\opencode.jsonc"
 ```
 
 Expected: profile terms exist only in migration tests and explicit historical

@@ -1,13 +1,13 @@
 # DuskRouter — Complete Design Specification
 
 > **Status:** Design only; nothing is built by this document. **Date:** 2026-12-23. **Target:** one Rust workspace (`crates/core` + `crates/server`) in one Docker container on the Windows PC (Docker Desktop/WSL2), serving OpenCode HTTP traffic and its GUI on port `4141`.
-> **Hard boundary:** LiteLLM on Unraid (`http://192.168.2.11:4000`) is never reconfigured. GUI visual truth lives in linked companions, never edited here.
+> **Hard boundary:** LiteLLM on Unraid (`http://192.168.1.10:4000`) is never reconfigured. GUI visual truth lives in linked companions, never edited here.
 
 **Conventions.** Times are US Eastern (`America/New_York`, `EST`/`EDT`). DuskRouter prices are **USD per 1M tokens** (`inputPerM`); brain `cost_per_1k = inputPerM/1000`, one conversion site (§8.2). Refs are `connectionId/modelId[#variant]` (first `/`, last `#`); `connectionId` = ref `provider`. Open-decision markers appear only in §19 body cells.
 
 ### Sources
 
-From `docs/superpowers/specs/duskrouter-decisions.md` (esp. **§14** DR7 amendments, **§15** S10, and **§18–§24** at end — keys/permission profiles, reliability, Go-plan balancing, multi-threading, simplicity, two prices, admin-created keys — overriding earlier text) and `docs/superpowers/research/2026-12-23-duskrouter/`: `01-session-history.md`, `02-current-router-code.md`, `02a-rust-core.md`, `02b-glue-panel.md`, `03-9router.md`, `03a-9router-ui.md`, `03b-9router-routing.md`, `03c-9router-auth.md`, `04-litellm.md`, `05-environment.md` (hosts: LiteLLM `.11:4000`, JEV `.11:8013`, Athena `.12:8090`, PC `4141`/`192.168.2.63`), `06-provider-auth.md`, `07-opencode-integration.md` (DR7 OpenCode 2.6.6 capture), `08-rust-stack.md`, `09-s10-session-review.md`. Also: live core `Dynamic-Auto-Router/autorouter-dev-disabled/rust/core/src/*.rs`, `index.ts` (`attachShareFields`), hook `C:/Users/MattS/OneDrive/Documents/LocalAI/deploy/litellm/hooks/agentic_lead_tier_classifier.py` (S10 sha256 `83b9498b89acda85a6910886e9f63084a2e8a17c140ddfc96ec42be24b2d48ef`), `jev.mjs` (sha256 `b52357ca04c63eb160d5d68ffca815dc089c5f775de95d65547400988660e718`).
+From `docs/superpowers/specs/duskrouter-decisions.md` (esp. **§14** DR7 amendments, **§15** S10, and **§18–§24** at end — keys/permission profiles, reliability, Go-plan balancing, multi-threading, simplicity, two prices, admin-created keys — overriding earlier text) and `docs/superpowers/research/2026-12-23-duskrouter/`: `01-session-history.md`, `02-current-router-code.md`, `02a-rust-core.md`, `02b-glue-panel.md`, `03-9router.md`, `03a-9router-ui.md`, `03b-9router-routing.md`, `03c-9router-auth.md`, `04-litellm.md`, `05-environment.md` (hosts: LiteLLM `.11:4000`, JEV `.11:8013`, Athena `.12:8090`, PC `4141`/`192.168.1.20`), `06-provider-auth.md`, `07-opencode-integration.md` (DR7 OpenCode 2.6.6 capture), `08-rust-stack.md`, `09-s10-session-review.md`. Also: live core `Dynamic-Auto-Router/autorouter-dev-disabled/rust/core/src/*.rs`, `index.ts` (`attachShareFields`), hook `C:/Users/<user>/OneDrive/Documents/LocalAI/deploy/litellm/hooks/agentic_lead_tier_classifier.py` (S10 sha256 `83b9498b89acda85a6910886e9f63084a2e8a17c140ddfc96ec42be24b2d48ef`), `jev.mjs` (sha256 `b52357ca04c63eb160d5d68ffca815dc089c5f775de95d65547400988660e718`).
 
 **GUI companions (authoritative; read before Phase 6):**
 - `docs/superpowers/specs/duskrouter-ui/ui-spec.md`
@@ -145,7 +145,7 @@ A **connection** = one named upstream (`id` = ref `provider`). v1 uses **API key
 |---|---|---|---|
 | `opencode-go` | `https://opencode.ai/inference/go` (models `…/go/v1/models`) | Bearer `oc_sk_…`; mandatory stable `x-opencode-session` (`400 MissingSessionID` without); `User-Agent: duskrouter/1.0` | `GET …/go/v1/usage` 5h/weekly/monthly via `parse_go_usage` |
 | `opencode-zen` | `https://opencode.ai/inference` | Bearer key | `/usage` `404` verified → meter from `usage.cost`/`opencode.billing_source`; free chat `403` outside OpenCode → `opencode_only`, never auto-tiered |
-| `litellm` | `http://192.168.2.11:4000/v1` (never reconfigure) | virtual key; `x-litellm-num-retries: 0`; `x-litellm-trace-id` = stable hash of `session_id` | `/key/info` spend/limits |
+| `litellm` | `http://192.168.1.10:4000/v1` (never reconfigure) | virtual key; `x-litellm-num-retries: 0`; `x-litellm-trace-id` = stable hash of `session_id` | `/key/info` spend/limits |
 | `openrouter` | `https://openrouter.ai/api/v1` | API key | `/key` credits; excluded from auto-group default |
 | `openai` | `https://api.openai.com/v1` | API key | none (Responses passthrough §7.9) |
 | `anthropic` | `https://api.anthropic.com/v1/messages` | `x-api-key` | none — native Messages |
@@ -272,7 +272,7 @@ pub trait JevClient {
 pub enum Tier { Simple, Medium, Complex, Reasoning } // [SIMPLE,MEDIUM,COMPLEX,REASONING]
 ```
 
-Default `http://192.168.2.11:8013/v1/systemone`, `torchcast-decision-4b-v1.3`, optional key. Never read `classifier-endpoint.json`. **One deadline:** `timeout(jevTimeoutMs, join!(tier,struggle))`. Bodies only `{model,state,questions}` + JSON content-type: tier `choice` S10 (§20.1); struggle `noul` `jev.mjs` (§20.1) iff sanitised evidence non-blank, `state`=last 8,000 UTF-16 units of `sanitize(ask)⏎⏎evidence` (drop split surrogate). `jevTimeoutMs` default **2000** (`100..=5000`, R9; median ~206 ms, lock serial). Any failure → `{tier:Medium,probs:None,from_server:false,source:Heuristic,…}` (tier inert: `jev:null` sent). Semaphore `jevMaxInFlight` default **1** (pair=1 slot); 60 s SHA cache (`Coalesced` keeps `from_server`); per-session single-flight; no retry. Parse mirrors `jev.mjs`: `probabilities??scores??marginals`, number/`{probability}`, missing→`0`, any `>0` valid; else exact-uppercase choice valid→one-hot `from_server:false`; else heuristic. `tier`=choice else argmax. `noul` JSON-number only else `0`. Floor stays in core (T7/T35).
+Default `http://192.168.1.10:8013/v1/systemone`, `torchcast-decision-4b-v1.3`, optional key. Never read `classifier-endpoint.json`. **One deadline:** `timeout(jevTimeoutMs, join!(tier,struggle))`. Bodies only `{model,state,questions}` + JSON content-type: tier `choice` S10 (§20.1); struggle `noul` `jev.mjs` (§20.1) iff sanitised evidence non-blank, `state`=last 8,000 UTF-16 units of `sanitize(ask)⏎⏎evidence` (drop split surrogate). `jevTimeoutMs` default **2000** (`100..=5000`, R9; median ~206 ms, lock serial). Any failure → `{tier:Medium,probs:None,from_server:false,source:Heuristic,…}` (tier inert: `jev:null` sent). Semaphore `jevMaxInFlight` default **1** (pair=1 slot); 60 s SHA cache (`Coalesced` keeps `from_server`); per-session single-flight; no retry. Parse mirrors `jev.mjs`: `probabilities??scores??marginals`, number/`{probability}`, missing→`0`, any `>0` valid; else exact-uppercase choice valid→one-hot `from_server:false`; else heuristic. `tier`=choice else argmax. `noul` JSON-number only else `0`. Floor stays in core (T7/T35).
 
 ### 7.6 `CoreAdapter`
 
@@ -491,7 +491,7 @@ Body cap **32 MiB** (`413` pre-auth). POST JSON requires `application/json` else
   "auto": {
     "name": "Auto Router",
     "mode": "shadow",
-    "endpoint": { "url": "http://192.168.2.11:8013/v1/systemone", "model": "torchcast-decision-4b-v1.3" },
+    "endpoint": { "url": "http://192.168.1.10:8013/v1/systemone", "model": "torchcast-decision-4b-v1.3" },
     "tiers": {
       "SIMPLE": [
         { "provider": "opencode-go", "model": "deepseek-v4.1-flash" },
@@ -525,11 +525,11 @@ Body cap **32 MiB** (`413` pre-auth). POST JSON requires `application/json` else
   "duskrouter": {
     "connections": {
       "opencode-go": { "type": "opencode-go", "name": "OpenCode Go", "baseUrl": "https://opencode.ai/inference/go" },
-      "litellm": { "type": "litellm", "name": "LiteLLM", "baseUrl": "http://192.168.2.11:4000/v1" },
+      "litellm": { "type": "litellm", "name": "LiteLLM", "baseUrl": "http://192.168.1.10:4000/v1" },
       "anthropic": { "type": "anthropic", "name": "Anthropic API", "baseUrl": "https://api.anthropic.com/v1" }
     },
     "rolesCooldownMs": null,
-    "jevUrl": "http://192.168.2.11:8013/v1/systemone",
+    "jevUrl": "http://192.168.1.10:8013/v1/systemone",
     "jevModel": "torchcast-decision-4b-v1.3",
     "jevTimeoutMs": 2000,
     "jevMaxInFlight": 1,
@@ -581,7 +581,7 @@ Notes: omit `version` inside `auto` (`parse_config_value` reads only string form
 | `auto.shareGoAccounts` (`false`; bool via `extra`) | Expand Go refs to sibling Go connections. Default `false` (§5.2); forced `false` if `<2` Go connections. |
 | `duskrouter.connections` (`{}`; map id→`{type,name?,baseUrl,meterConfig?}`) | Non-secret connection metadata; keys only in `secrets.json`. Refs' `provider` must resolve here (§9.2). |
 | `duskrouter.rolesCooldownMs` (`null`; `null`\|`1000..=3600000` ms) | Roles cooldown override, else root `cooldownMs`. Set only via `"subagents"`/`duskrouter` merge (never `"chats"` root pin). |
-| `duskrouter.jevUrl/jevModel` (`http://192.168.2.11:8013/v1/systemone` / `torchcast-decision-4b-v1.3`; URL / 1–128 chars) | Judge endpoint/model. Direct shim omits `typesafe/`; LiteLLM `:4000` route uses `typesafe/torchcast-decision-4b-v1.3` if user points `jevUrl` there (§15.4). |
+| `duskrouter.jevUrl/jevModel` (`http://192.168.1.10:8013/v1/systemone` / `torchcast-decision-4b-v1.3`; URL / 1–128 chars) | Judge endpoint/model. Direct shim omits `typesafe/`; LiteLLM `:4000` route uses `typesafe/torchcast-decision-4b-v1.3` if user points `jevUrl` there (§15.4). |
 | `duskrouter.jevTimeoutMs` (`2000`; `100..=5000` ms), `jevMaxInFlight` (`1`; `1..=16`) | Shared deadline; global judge slots. |
 | `duskrouter.allowRemoteJev` (`false`; bool) | Unlock non-LAN JEV only (§6.3). |
 | `duskrouter.jevPrompt` (`null`; `null` \| per-field strings) | Per-field override of S10 (§20.1); custom 10–2,000 chars/field; hashes via `/api/jev/status`. `null`=S10. |
@@ -613,7 +613,7 @@ Layout/copy/breakpoints: `docs/superpowers/specs/duskrouter-ui/ui-spec.md`, `moc
 
 | Page | Must implement | APIs |
 |---|---|---|
-| **First-run (3 steps)** | 1 admin password ≥10 (bootstrap token/`/data/setup-token`); 2 connections (`opencode-go` first, `litellm` pre-filled `http://192.168.2.11:4000/v1`, type→baseUrl defaults, Test & save §5.2, `claude-agent` unsupported notice, Go ToS heads-up); 3 auto-build tiers from **connected** catalog ONLY (free-first, known-class chips, no subscription CLIs), preview + **Try sample prompt** dry-run + snippet link. JS-off forms work (`/gui/*` PRG). | `bootstrap`, `providers*`, `catalog*`, `config`, `dry-run`, `snippet` |
+| **First-run (3 steps)** | 1 admin password ≥10 (bootstrap token/`/data/setup-token`); 2 connections (`opencode-go` first, `litellm` pre-filled `http://192.168.1.10:4000/v1`, type→baseUrl defaults, Test & save §5.2, `claude-agent` unsupported notice, Go ToS heads-up); 3 auto-build tiers from **connected** catalog ONLY (free-first, known-class chips, no subscription CLIs), preview + **Try sample prompt** dry-run + snippet link. JS-off forms work (`/gui/*` PRG). | `bootstrap`, `providers*`, `catalog*`, `config`, `dry-run`, `snippet` |
 | **Home** | Banner (Live/Shadow plain + **Switch to Live** two-step); judge card (reachable/model/latency + **Test judge** + preset/fingerprint); 4 tiles (Requests today, Est. savings + baseline label, Est. cost + priced-count, Model stay/cache-hit %); per-router summary; **latest 8** decisions + *Why?*; quick actions (Copy config, Activity, Backup). | `overview`, `jev/status`, `jev/test`, `config`, `decisions?limit=8` |
 | **Routers** | Tabs Auto + named + `+` (slug-validated inline, delete two-step `{confirm}`); per-router card (Mode radio, collapsible JEV override); 4 tiers `SIMPLE/MEDIUM/COMPLEX/Maximum`, rank lines (§11.2) + add-line/add-model/group; sticky Save bar (Save/Discard/dot); **Advanced rules** (rule text, floor 0.40, cumulative 0.8, struggle 0.35, cap 1, TTL default, context/output limits, baseline picker, effort toggle); **Try it** (prompt→bars/probs/model/plain why). | `routers*`, `config`, `catalog`, `dry-run` |
 | **Roles** | Banner: default leaves subagents to OpenCode `model-selection-router`; DuskRouter roles **opt-in only, never silent**; policy may clamp (§12.3). Cards (`default`, `explorer`, `researcher`, `implementer`, `task-reviewer`, `re-reviewer`, `adversarial-reviewer`, `final-reviewer` + custom), Model-Selector format, click-merge rank lines ≤7; cooldown/error editor (`duskrouter.rolesCooldownMs`, never root pin); **Auto-group all**; helper copies `duskrouter/<role>`. | `roles`, `catalog`, `dry-run` |
@@ -888,7 +888,7 @@ tests/e2e/           (Playwright + axe-core)
 docs/superpowers/{specs,research,plans}/
 ```
 
-Raw golden inputs copied (DR13 formats): `gold100_unlabeled.json` (list of `{id,context,prompt,...}`) + `labels_judgeA.tsv`/`labels_judgeB.tsv` (`id\ttier\talt`) + `prompts_gold50_v1.json` (UTF-8 BOM — read `utf-8-sig` BOM-tolerant) + `synthetic_search48.json` (`{cases:[{id,messages,gold,...}],note}`, gold C21/M9/S16/R2). Prebuilt replay JSONs (`hook_vectors.json` 14 cases, `search148.json` 148 S10 search cases, `heldout50.json` 50 S10 held-out cases) are generated from these + live hook per §20.2 recipe and pinned by SHA-256 in §20.2 — builder copies them from build-machine temp (`C:/Users/MattS/AppData/Local/Temp/opencode/fixtures_build/`, hashes in §20.2) or regenerates with the §20.2 Python recipe (never hand-edits). Server tests resolve fixtures via `concat!(CARGO_MANIFEST_DIR, "/../../test-vectors/jev_s10/...")` (same root-relative rule as brain, R17); Dockerfile `COPY test-vectors` already covers them (§13.1). No push without explicit user approval (O7).
+Raw golden inputs copied (DR13 formats): `gold100_unlabeled.json` (list of `{id,context,prompt,...}`) + `labels_judgeA.tsv`/`labels_judgeB.tsv` (`id\ttier\talt`) + `prompts_gold50_v1.json` (UTF-8 BOM — read `utf-8-sig` BOM-tolerant) + `synthetic_search48.json` (`{cases:[{id,messages,gold,...}],note}`, gold C21/M9/S16/R2). Prebuilt replay JSONs (`hook_vectors.json` 14 cases, `search148.json` 148 S10 search cases, `heldout50.json` 50 S10 held-out cases) are generated from these + live hook per §20.2 recipe and pinned by SHA-256 in §20.2 — builder copies them from build-machine temp (`C:/Users/<user>/AppData/Local/Temp/opencode/fixtures_build/`, hashes in §20.2) or regenerates with the §20.2 Python recipe (never hand-edits). Server tests resolve fixtures via `concat!(CARGO_MANIFEST_DIR, "/../../test-vectors/jev_s10/...")` (same root-relative rule as brain, R17); Dockerfile `COPY test-vectors` already covers them (§13.1). No push without explicit user approval (O7).
 
 ---
 
@@ -974,7 +974,7 @@ Per-string SHA-256: `STRUGGLE_INSTRUCTIONS` `50cf5c1d510cf59285d4877fb450b4bb7b0
 
 Coverage: v01 no-prior/long; v02 long single-prior; v03 ≤100 expanded multi+tail; v04 101 no-cue single; v05 101 cue `try` expanded no-tail; v06 substring traps; v07 300 cue; v08 301 not-expanded; v09 lone oversize head-8000+tail; v10 pre-join drop-oldest 6,000; v11 exact-8,000 join→8,002; v12 >500 boundary tail 501; v13 single-user no-tail; v14 assistant-only tail (`prior_index=-1`).
 
-**Replay fixtures (T35).** `search148.json` (148 cases, sha256 `c3afb42f037692b9027340f40142f868179676a0a9b397411ecfea0c166ad288`, 235,057 bytes) + `heldout50.json` (50 cases, sha256 `dabb9381ac6d66e5c7ee24897de16f17155890ffbeca58328b6697ec4f6ad9b3`, 75,950 bytes): each `{id,source,gold,messages,expected_state_sha256,response_tier:{choice,probabilities},expected_floored_tier}` built as: gold100 `messages=[user(c.text)…context]+[user(prompt)]` (100/100 `ask/prior/tail` lengths match recorded rows where row `prior_chars`=joined `len(prior)`); synthetic48 `messages=case.messages` (48/48); gold50 `[user(prompt)]` prompt-only (50/50). Floor check `MEDIUM iff choice==COMPLEX AND max(Pc,Pr)<0.40 else choice` matches `expected_floored_tier` **198/198**. Builder copies from `C:/Users/MattS/AppData/Local/Temp/opencode/fixtures_build/` or regenerates (verify `http_status==200`, `error is None`, `model_id_hdr==c4e38957-…` for all 198) — never hand-edits JSON strings (would break hashes).
+**Replay fixtures (T35).** `search148.json` (148 cases, sha256 `c3afb42f037692b9027340f40142f868179676a0a9b397411ecfea0c166ad288`, 235,057 bytes) + `heldout50.json` (50 cases, sha256 `dabb9381ac6d66e5c7ee24897de16f17155890ffbeca58328b6697ec4f6ad9b3`, 75,950 bytes): each `{id,source,gold,messages,expected_state_sha256,response_tier:{choice,probabilities},expected_floored_tier}` built as: gold100 `messages=[user(c.text)…context]+[user(prompt)]` (100/100 `ask/prior/tail` lengths match recorded rows where row `prior_chars`=joined `len(prior)`); synthetic48 `messages=case.messages` (48/48); gold50 `[user(prompt)]` prompt-only (50/50). Floor check `MEDIUM iff choice==COMPLEX AND max(Pc,Pr)<0.40 else choice` matches `expected_floored_tier` **198/198**. Builder copies from `C:/Users/<user>/AppData/Local/Temp/opencode/fixtures_build/` or regenerates (verify `http_status==200`, `error is None`, `model_id_hdr==c4e38957-…` for all 198) — never hand-edits JSON strings (would break hashes).
 
 ### 20.3 Struggle state, wire fields, glossary
 

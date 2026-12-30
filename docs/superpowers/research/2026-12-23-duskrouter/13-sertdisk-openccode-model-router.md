@@ -1,7 +1,7 @@
 # R3 — sertdisk/OpenCode-Model-Router: what aspects could improve DuskRouter
 
 Date: 2026-12-23 (Wed, US Eastern). Reviewer: read-only researcher leaf.
-Clone reviewed: `C:\Users\MattS\AppData\Local\Temp\opencode\sertdisk-compat` (shallow `--depth 50`), HEAD `1934ee0b1c9fd843371cb693224b0a0a4374ac96`. Nothing was executed from the clone; no secrets were printed (none found by name-only grep; the code reads only key *names* from `auth.json` — see §4).
+Clone reviewed: `C:\Users\<user>\AppData\Local\Temp\opencode\sertdisk-compat` (shallow `--depth 50`), HEAD `1934ee0b1c9fd843371cb693224b0a0a4374ac96`. Nothing was executed from the clone; no secrets were printed (none found by name-only grep; the code reads only key *names* from `auth.json` — see §4).
 DuskRouter baseline read first: `docs/superpowers/specs/duskrouter-decisions.md` §§19, 25, 28, 33, 34 (plus §§2–18, 20–24, 26–27, 29–32 as needed) and the current `Project-Duskrouter` tree.
 
 **Bottom line up front:** sertdisk's router is a small, actively maintained, single-author **OpenCode in-process plugin** that gives each named agent a static primary→secondary→tertiary model chain, applied into OpenCode/oh-my config and enforced by a retry hook. It owns no routing *brain* (no judge, no tiers, no costs, no cooldowns). DuskRouter already exceeds it on every engine axis. The genuinely transferable items are three small UX/config-editing micro-patterns (visibility-mirrored picker, comment-preserving JSONC edit, variant-preservation precedence) plus one migration-warning detector. Everything else is "we already have equal or better." Details and citations below.

@@ -4,3 +4,8 @@ data-host/
 *.db*
 secrets.json
 .env
+/audio_routing.rs
+/config_store.rs
+bench-results.json
+bench-docker-results.json
+capacity-results.json

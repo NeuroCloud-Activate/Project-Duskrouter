@@ -680,7 +680,7 @@ async function main() {
 
   if (!drBinOk) {
     blocked('duskrouter binary', `not built at ${DR_BIN}`,
-      'cargo build -p duskrouter-server --bin duskrouter  (repo root C:\\Users\\MattS\\Project-Duskrouter, PATH prep: $env:PATH="$env:USERPROFILE\\.cargo\\bin;$env:PATH")');
+      'cargo build -p duskrouter-server --bin duskrouter  (repo root C:\\Users\\<user>\\Project-Duskrouter, PATH prep: $env:PATH="$env:USERPROFILE\\.cargo\\bin;$env:PATH")');
     blocked('S1-S6 (all)', 'DuskRouter binary missing; scenarios cannot run',
       'node crates/server/tests/e2e-opencode/drive.js');
     return finish(1);

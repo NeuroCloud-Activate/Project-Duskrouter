@@ -14,19 +14,19 @@ trap 'rm -rf "$T"' EXIT
 cp "$T/c.jsonc" "$T/orig.jsonc"
 export DUSKROUTER_API_KEY=sk-dkr-SHTEST4242
 echo '--- dry run (expect masked, no write) ---'
-bash /mnt/c/Users/MattS/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc"
+bash /mnt/c/Users/<user>/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc"
 diff "$T/c.jsonc" "$T/orig.jsonc" && echo 'DRY_NO_WRITE_OK'
 echo '--- apply ---'
-bash /mnt/c/Users/MattS/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc" --apply | tee "$T/apply.out"
+bash /mnt/c/Users/<user>/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc" --apply | tee "$T/apply.out"
 grep -q 'Read-back verification OK' "$T/apply.out" && echo 'READBACK_OK_LINE'
 ! grep -q 'SHTEST4242' "$T/apply.out" || { echo 'KEY_LEAK_IN_OUTPUT'; exit 1; }
 echo 'NO_KEY_LEAK_OK'
 grep -q 'sk-dkr-SHTEST4242' "$T/c.jsonc" && echo 'APPLY_KEY_OK'
 ls "$T" | grep -q 'bak-duskrouter-' && echo 'BACKUP_OK'
 echo '--- second apply (expect no-op) ---'
-bash /mnt/c/Users/MattS/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc" --apply
+bash /mnt/c/Users/<user>/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc" --apply
 echo '--- what-if (expect no write out) ---'
-bash /mnt/c/Users/MattS/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc" --apply --what-if || true
+bash /mnt/c/Users/<user>/Project-Duskrouter/scripts/connect-opencode.sh --config "$T/c.jsonc" --apply --what-if || true
 python3 - "$T/c.jsonc" <<'PYEOF'
 import json, re, sys
 t = open(sys.argv[1]).read()

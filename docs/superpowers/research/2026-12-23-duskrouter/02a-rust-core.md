@@ -4,7 +4,7 @@
 
 | Copy | Location | Version | State |
 |---|---|---|---|
-| Live | `C:/Users/MattS/.config/opencode/plugins-local/autorouter-merged/` | package.json `0.8.0` | Loaded by OpenCode; `index.ts` 150076 B, `autorouter-0.8.0.node` 1320960 B (2026-12-22 22:21), also `0.7.0.node` kept as fallback |
+| Live | `C:/Users/<user>/.config/opencode/plugins-local/autorouter-merged/` | package.json `0.8.0` | Loaded by OpenCode; `index.ts` 150076 B, `autorouter-0.8.0.node` 1320960 B (2026-12-22 22:21), also `0.7.0.node` kept as fallback |
 | Source of that binary | sibling worktree `…/1e6422…/Dynamic-Auto-Router/autorouter-dev-disabled/rust/` | crates still stamped `0.5.0`, lib names bumped | **Untracked in git** (`git status` shows the whole `autorouter-dev-disabled/` tree as `??`); newest file `napi/src/lib.rs` 2026-12-22 22:20 |
 | Repo copy | `DuskRouter/.opencode/plugins/autorouter/rust/` | `0.5.0`, single crate mixing napi + core | Committed at `5e6d0e4` "autorouter 0.5.0: named routers, tier rules…" — an older snapshot, **not** the build source |
 
@@ -26,7 +26,7 @@ Named routers: top-level `routers` object, each entry overlays the default route
 
 Parsing rules: model refs are `"provider/model[#variant]"` strings (`parse_ref_string`, `config.rs:169-190`, variant taken at LAST `#`, `#default`→None) or objects `{providerID|provider, modelID|model|id, variant, costPer1k|cost_per_1k}` (`parse_ref_value`, `config.rs:206-227`). **Pricing** = optional `costPer1k` on a ref; absent → 0.0. `ttl_for` (`config.rs:527`) per-provider table entry else default, non-positive → 300000. `shareGroups` validated against kept tier rows: dupes keep first, <2 present rows dissolves the group (`config.rs:240-301`).
 
-Delivered defaults (`autorouter-merged/config.mjs:9-38`, used when file missing): `rule:"choice"`, `complexFloor:0.4`, `cumThreshold:0.8`, `mode:"shadow"`, endpoint `http://192.168.2.11:8013/v1/systemone` + `torchcast-decision-4b-v1.3`, the four tier ladders verbatim (SIMPLE 5 refs incl. `Ninfer-Live/swift-qwen4-35b#xhigh`, MEDIUM 4, COMPLEX 3, REASONING 3), `struggleThreshold:0.35`, `escalationCap:1`, `ttlTable:{defaultMs:300000}`, `cooldownMs:240000`. All normalization is in Rust; the JS store only reads/watches (`config.mjs:1-96`, keep-last-good on bad edits).
+Delivered defaults (`autorouter-merged/config.mjs:9-38`, used when file missing): `rule:"choice"`, `complexFloor:0.4`, `cumThreshold:0.8`, `mode:"shadow"`, endpoint `http://192.168.1.10:8013/v1/systemone` + `torchcast-decision-4b-v1.3`, the four tier ladders verbatim (SIMPLE 5 refs incl. `Ninfer-Live/swift-qwen4-35b#xhigh`, MEDIUM 4, COMPLEX 3, REASONING 3), `struggleThreshold:0.35`, `escalationCap:1`, `ttlTable:{defaultMs:300000}`, `cooldownMs:240000`. All normalization is in Rust; the JS store only reads/watches (`config.mjs:1-96`, keep-last-good on bad edits).
 
 ## 3. Live merged document — `~/.config/opencode/model-selector.json` (keys only)
 
@@ -53,7 +53,7 @@ Criteria text, verbatim where short (`jev.mjs:37-55`):
 
 State building (`jev.mjs:showState`, 82-118): sanitized (system-reminders stripped, secrets/emails/keys redacted, `jev.mjs:71-80`), rendered as `[1] <prior user text…>` / `[assistant] <last 500 chars…>` inside "Recent conversation (context only, do not classify these):", then a classify marker + the ask; prior turns truncated from the head so the ask is never cut; hard cap `MAX_STATE_CHARS=8000` keeping the tail. Struggle state = ask + evidence only (`jev.mjs:289-294`).
 
-Call discipline (`jev.mjs:24, 244-317`): tier and struggle POSTs run **in parallel under one shared 5 s deadline** (`AbortSignal.timeout` + controller, `JEV_TIMEOUT_MS=5000`); any failure/timeout/garbage → `null` → heuristic fallback, module never throws, never logs state or keys. Endpoint resolution is LAN-only by design (`jev.mjs:134-180`): URL comes only from config (default `http://192.168.2.11:8013/v1/systemone`); `OPENCHAMBER_JEV_URL`/`_MODEL`/`_API_KEY` env may override; the classifier-endpoint file's URL is **never** used (it points at the LiteLLM group which fails over to cloud), its model/key are used only when origins match.
+Call discipline (`jev.mjs:24, 244-317`): tier and struggle POSTs run **in parallel under one shared 5 s deadline** (`AbortSignal.timeout` + controller, `JEV_TIMEOUT_MS=5000`); any failure/timeout/garbage → `null` → heuristic fallback, module never throws, never logs state or keys. Endpoint resolution is LAN-only by design (`jev.mjs:134-180`): URL comes only from config (default `http://192.168.1.10:8013/v1/systemone`); `OPENCHAMBER_JEV_URL`/`_MODEL`/`_API_KEY` env may override; the classifier-endpoint file's URL is **never** used (it points at the LiteLLM group which fails over to cloud), its model/key are used only when origins match.
 
 Answer parsing (`jev.mjs:182-242`): distribution under `probabilities|scores|marginals`, clamped [0,1]; label under `choice|value|answer|label`; label-only answers synthesize a one-hot flagged `tierProbsFromServer:false` so the complex floor ignores them. Result object: `{tier_probs, tier_choice, tier_probs_from_server, struggle_noul}`.
 

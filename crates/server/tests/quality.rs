@@ -773,7 +773,7 @@ fn fixes9_old_schema_db_migrates_and_old_version_rows_are_ignored_not_deleted() 
 
 #[test]
 fn local_shim_judge_url_guard_rejects_cloud() {
-    assert!(is_local_judge_url("http://192.168.2.11:8013/v1/systemone"));
+    assert!(is_local_judge_url("http://192.168.1.10:8013/v1/systemone"));
     assert!(is_local_judge_url("http://127.0.0.1:8013/v1/systemone"));
     assert!(!is_local_judge_url("https://openrouter.ai/api/v1/decisions"));
     assert!(!is_local_judge_url("https://api.anthropic.com/v1"));

@@ -130,7 +130,7 @@ Expected: overlay validation accepts only the safe bounded case.
 **Files:**
 - Modify: `AGENTS.md`
 - Modify: `.opencode/skills/model-selection/SKILL.md`
-- Modify: `C:\Users\MattS\.config\opencode\AGENTS.md`
+- Modify: `C:\Users\<user>\.config\opencode\AGENTS.md`
 - Test: `.opencode/plugins/model-selection-router/plugin-integration.test.mjs`
 
 **Interfaces:**

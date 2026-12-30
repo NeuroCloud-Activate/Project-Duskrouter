@@ -324,7 +324,7 @@ mod tests {
         // Allowed connection URLs (spec T25).
         assert!(validate_connection_url("https://api.anthropic.com").is_ok());
         assert!(validate_connection_url("https://api.anthropic.com/v1").is_ok());
-        assert!(validate_connection_url("http://192.168.2.11:4000/v1").is_ok());
+        assert!(validate_connection_url("http://192.168.1.10:4000/v1").is_ok());
         assert!(validate_connection_url("http://127.0.0.1:11434/v1").is_ok());
         assert!(validate_connection_url("https://opencode.ai/inference/go").is_ok());
 
@@ -346,7 +346,7 @@ mod tests {
         }
 
         // JEV: LAN/loopback allowed without the flag.
-        assert!(validate_jev_url("http://192.168.2.11:8013/v1/systemone", false).is_ok());
+        assert!(validate_jev_url("http://192.168.1.10:8013/v1/systemone", false).is_ok());
         assert!(validate_jev_url("http://127.0.0.1:8013/v1/systemone", false).is_ok());
         assert!(validate_jev_url("http://10.0.0.5:8013/", false).is_ok());
         assert!(validate_jev_url("http://172.16.0.5:8013/", false).is_ok());
@@ -411,18 +411,18 @@ mod tests {
         assert!(err.contains("169.254.169.254"), "err names host: {err}");
         // IPv6 metadata literal blocked.
         assert!(resolve_and_pin_url("http://[fd00:ec2::254]/", true).await.is_err());
-        // LAN host allowed (192.168.2.11 shape); the
+        // LAN host allowed (192.168.1.10 shape); the
         // returned address is the literal, the URL keeps the hostname.
-        let (host, addrs) = resolve_and_pin("http://192.168.2.11:4000/v1", true)
+        let (host, addrs) = resolve_and_pin("http://192.168.1.10:4000/v1", true)
             .await
             .expect("LAN literal must pass resolve-and-pin");
-        assert_eq!(host, "192.168.2.11");
-        assert_eq!(addrs[0].ip().to_string(), "192.168.2.11");
+        assert_eq!(host, "192.168.1.10");
+        assert_eq!(addrs[0].ip().to_string(), "192.168.1.10");
         assert_eq!(addrs[0].port(), 4000);
-        let unchanged = resolve_and_pin_url("http://192.168.2.11:4000/v1", true)
+        let unchanged = resolve_and_pin_url("http://192.168.1.10:4000/v1", true)
             .await
             .expect("LAN literal must pass resolve-and-pin");
-        assert_eq!(unchanged, "http://192.168.2.11:4000/v1");
+        assert_eq!(unchanged, "http://192.168.1.10:4000/v1");
         // Loopback allowed for connections.
         assert!(resolve_and_pin_url("http://127.0.0.1:11434/v1", true).await.is_ok());
         // Unresolvable / non-existent host fails closed (DNS error).

@@ -13,7 +13,7 @@ One Rust container (`duskrouter`) on port **4141** serving:
 | Admin REST | `/api/*` (providers, catalog, routers, keys, savings, OpenAPI) | GUI session + CSRF, or master key |
 | MCP | `/mcp` (Streamable HTTP) and `duskrouter mcp-stdio` | `/mcp`: same Bearer key. stdio: implicit (local spawn only) |
 
-The JEV judge on `192.168.2.11:8013` is **never reconfigured** by DuskRouter (DÂ§1, DÂ§5). DuskRouter serves providers directly.
+The JEV judge on `192.168.1.10:8013` is **never reconfigured** by DuskRouter (DÂ§1, DÂ§5). DuskRouter serves providers directly.
 
 ## Prerequisites
 
@@ -119,7 +119,7 @@ The judge endpoint is chosen in **Settings â†’ Advanced â†’ Judge prov
 
 | Choice | Meaning |
 |---|---|
-| **Local shim (current)** | The LAN JEV judge (`http://192.168.2.11:8013/v1/systemone`, `torchcast-decision-4b-v1.3`) â€” no API key needed. |
+| **Local shim (current)** | The LAN JEV judge (`http://192.168.1.10:8013/v1/systemone`, `torchcast-decision-4b-v1.3`) â€” no API key needed. |
 | **OpenRouter decision model** | Posts judge requests to OpenRouter using the configured decision model. |
 | **Custom endpoint** | Your own decisions endpoint: set **Judge name**, **Judge endpoint URL**, and **Judge model** below the provider picker (only used when "Custom endpoint" is picked). |
 
@@ -198,7 +198,7 @@ One file: `/data/config.json` (in the container; on the host the named volume `d
 | `duskrouter.loadBalanceProfile` | `balanced` \| `usage-first` \| `capacity-first` â€” how candidates within a tier are weighted against live allowance data (DÂ§34). Bogus values fall back to `balanced`. Note: live usage weights are **Go-account based** (`opencode-go` connections report allowance via `/v1/usage`); custom, bridge (Claude Max), and local connections have **no availability signal** and stay **rank-ordered** within their tier regardless of profile. | `balanced` |
 | `auto.routers` | Per-router tier ladders (Primary + Fallback 1â€“6), mode (`shadow`/`enforce`), rules (`complexFloor`, `cumThreshold`, `struggleThreshold`, `escalationCap`, `defaultTtlMs`). `auto` seeded with `lead-agent-router` on first run (DÂ§33). | seeded tiers (shadow until you flip Live) |
 | `auto.mode` | `shadow` = forward `shadowBaseline` + log hypotheticals; `enforce` = DuskRouter chooses | `shadow` (first-run wizard; flip to Live only after provider tests pass) |
-| `duskrouter.jevUrl` / `jevModel` | JEV judge endpoint/model. Default `http://192.168.2.11:8013/v1/systemone` / `torchcast-decision-4b-v1.3`; LAN/private only unless `allowRemoteJev: true` (DÂ§4, DÂ§5) | as left |
+| `duskrouter.jevUrl` / `jevModel` | JEV judge endpoint/model. Default `http://192.168.1.10:8013/v1/systemone` / `torchcast-decision-4b-v1.3`; LAN/private only unless `allowRemoteJev: true` (DÂ§4, DÂ§5) | as left |
 | `duskrouter.jevTimeoutMs` | Shared deadline for the parallel tier+struggle calls; on timeout the core heuristic decides, never an error to the client (DÂ§5) | `2000` (cap 5000) |
 | `duskrouter.maxFailoverAttempts` | Pre-commit failover walk length (never cools the last alive candidate) | `4` (range 1â€“7) |
 | `duskrouter.shadowBaseline` | Model used in shadow mode for forwarding | first COMPLEX model |
@@ -270,7 +270,7 @@ The image `HEALTHCHECK` and the compose healthcheck both run the binary itself (
 | `401 duskrouter_invalid_key` + `x-should-retry: false` | Missing/wrong Bearer key on `/v1/*` or `/mcp`. Loopback is **not** trusted â€” a keyless curl to 127.0.0.1 still 401s (DÂ§4). | Send `Authorization: Bearer <master-or-virtual-key>`. No `?key=` URLs anywhere. Rotate a leaked key in Settings. |
 | GUI sign-in fails ("invalid username or password") | Wrong username, wrong password, or 5 failures/min hit the login limit. The message never says which. | Check caps lock / username spelling (case-insensitive), wait out the `Retry-After`, or recover with `docker exec duskrouter /duskrouter reset-login` (see "Lost the admin password?" above). |
 | Bridge `429` / limit errors on Claude Max models | The host CLI hit Anthropic's usage limit for your plan/account. DuskRouter cools that candidate and fails over pre-commit to the next line; it never replays after the first byte. | Wait for the bridge's reset window (shown in the Activity trace) or route those tiers to an API-key connection. Planning note: this is your account's allocation, not a DuskRouter bug. |
-| JEV unreachable / judge card red | `jevUrl` wrong, judge down, or timeout (`jevTimeoutMs` exceeded). Routing **degrades to the core heuristic** (keyword-based, MEDIUM default) â€” chats still complete, just judged locally. | `GET /api/jev/status`, then `POST /api/jev/test` from Settings. Confirm the LAN address (`192.168.2.11:8013`) and that `allowRemoteJev` is off for LAN judges. A red judge never blocks serving. |
+| JEV unreachable / judge card red | `jevUrl` wrong, judge down, or timeout (`jevTimeoutMs` exceeded). Routing **degrades to the core heuristic** (keyword-based, MEDIUM default) â€” chats still complete, just judged locally. | `GET /api/jev/status`, then `POST /api/jev/test` from Settings. Confirm the LAN address (`192.168.1.10:8013`) and that `allowRemoteJev` is off for LAN judges. A red judge never blocks serving. |
 | `413` on a chat request | Body over the 32 MiB cap (enforced **before** auth). | Reduce payload (e.g. fewer inline images). DuskRouter counts each image at `imageTokenEstimate` context tokens for fit purposes. |
 | OpenCode picker doesn't show DuskRouter, or keeps using the old provider | Config not reloaded, or the provider block didn't land. | Restart OpenChamber fully (main process + tray). Preview the script (`.\scripts\connect-opencode.ps1` without `-Apply`) to see exactly what would change; confirm only `providers.duskrouter` differs from your backup. |
 | GUI shows wrong served model in picker | By design (Approach A): the picker always shows `duskrouter/<router>`. | Trust the Activity feed + `x-duskrouter-model` header for what actually served (DÂ§2). |

@@ -2209,13 +2209,13 @@ mod tests {
         // FIX1: request-scoped decision — env force wins both ways; unset
         // follows https scheme OR Host == configured publicHost (not mere
         // presence of publicHost).
-        assert!(request_scoped_secure(Some("true"), "http://127.0.0.1:4141/x", Some("192.168.2.63:4141"), Some("tunnel.example.com")));
+        assert!(request_scoped_secure(Some("true"), "http://127.0.0.1:4141/x", Some("192.168.1.20:4141"), Some("tunnel.example.com")));
         assert!(!request_scoped_secure(Some("false"), "https://tunnel.example.com/login", Some("tunnel.example.com"), Some("tunnel.example.com")));
         assert!(!request_scoped_secure(Some("0"), "https://tunnel.example.com/login", Some("tunnel.example.com"), Some("tunnel.example.com")));
-        assert!(!request_scoped_secure(None, "http://192.168.2.63:4141/gui", Some("192.168.2.63:4141"), Some("tunnel.example.com")), "LAN IP Host stays plain HTTP even with publicHost set");
+        assert!(!request_scoped_secure(None, "http://192.168.1.20:4141/gui", Some("192.168.1.20:4141"), Some("tunnel.example.com")), "LAN IP Host stays plain HTTP even with publicHost set");
         assert!(request_scoped_secure(None, "http://tunnel.example.com/gui", Some("tunnel.example.com"), Some("tunnel.example.com")), "tunnel origin (http proto terminated) gets Secure");
         assert!(request_scoped_secure(None, "http://tunnel.example.com:443/gui", Some("tunnel.example.com:443"), Some("tunnel.example.com")));
-        assert!(request_scoped_secure(None, "https://192.168.2.63:4141/gui", Some("192.168.2.63:4141"), None), "URI https gets Secure");
+        assert!(request_scoped_secure(None, "https://192.168.1.20:4141/gui", Some("192.168.1.20:4141"), None), "URI https gets Secure");
         assert!(!request_scoped_secure(None, "http://evil.example.com/gui", Some("evil.example.com"), Some("tunnel.example.com")));
         store.shutdown().unwrap();
     }

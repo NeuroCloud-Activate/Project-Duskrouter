@@ -1,6 +1,6 @@
 # 16 — JEV quality grading feasibility (2026-12-23)
 
-Question: can the local JEV decision model (`torchcast-decision-4b-v1.3`, shim `POST http://192.168.2.11:8013/v1/systemone`)
+Question: can the local JEV decision model (`torchcast-decision-4b-v1.3`, shim `POST http://192.168.1.10:8013/v1/systemone`)
 grade the QUALITY of a finished agent turn accurately and repeatably, the way it grades complexity tier?
 
 Answer in one line:
@@ -99,6 +99,6 @@ Incomplete is A's worst class and B's best — the checklist's `complete` questi
 ## Artifacts & reproducibility
 
 - Cases: `16-cases.json` (36 turns, labels + subtype + task/tools/answer).
-- Probe: `C:\Users\MattS\AppData\Local\Temp\opencode\ef2\probe.py` (`a|b|c|repeat|order|lengthcap` phases), results `results-*.jsonl`, analysis `analyze.py`+`report.json`, `sweep.py`.
+- Probe: `C:\Users\<user>\AppData\Local\Temp\opencode\ef2\probe.py` (`a|b|c|repeat|order|lengthcap` phases), results `results-*.jsonl`, analysis `analyze.py`+`report.json`, `sweep.py`.
 - 199 calls total (1 smoke + 198), sequential, local shim only, 0 errors.
 - Uncertainty: one judge model, one synthetic set, thresholds fitted on the same set (flagged above); no held-out set yet — that is step 1 of any adoption, per the tier-work precedent.

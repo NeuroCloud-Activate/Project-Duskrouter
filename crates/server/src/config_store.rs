@@ -501,7 +501,7 @@ impl Default for DuskRouterSettings {
         Self {
             jev_provider: "shim".to_string(),
             jev_name: String::new(),
-            jev_url: "http://192.168.2.11:8013/v1/systemone".to_string(),
+            jev_url: "http://127.0.0.1:8013/v1/systemone".to_string(),
             jev_model: "torchcast-decision-4b-v1.3".to_string(),
             jev_timeout_ms: 2000,
             jev_max_in_flight: 4,
@@ -3947,7 +3947,7 @@ mod tests {
         json!({
             "duskrouter": {"connections": {
                 "claude-headless": {"type": "claude-token", "baseUrl": "https://api.anthropic.com"},
-                "litellm": {"type": "litellm", "baseUrl": "http://192.168.2.11:4000/v1"},
+                "litellm": {"type": "litellm", "baseUrl": "http://192.168.1.10:4000/v1"},
                 "claude-bridge": {"type": "claude-bridge"},
                 "opencode-go": {"type": "opencode-go"},
             }},
@@ -5196,7 +5196,7 @@ mod tests {
         // Default: shim (local TorchCast), unchanged legacy behavior.
         let def = build_runtime("{}").unwrap();
         assert_eq!(def.duskrouter.jev_provider, "shim");
-        assert_eq!(def.duskrouter.jev_url, "http://192.168.2.11:8013/v1/systemone");
+        assert_eq!(def.duskrouter.jev_url, "http://127.0.0.1:8013/v1/systemone");
         assert_eq!(def.duskrouter.jev_model, "torchcast-decision-4b-v1.3");
         assert_eq!(def.duskrouter.jev_max_in_flight, 4, "default judge concurrency");
         assert!(validate_duskrouter(&def).is_ok());
@@ -5258,17 +5258,17 @@ mod tests {
         let doc = json!({"duskrouter": {
             "jevProvider": "custom",
             "jevName": "lab-judge",
-            "jevUrl": "http://192.168.2.11:9000/v1/systemone",
+            "jevUrl": "http://192.168.1.10:9000/v1/systemone",
             "jevModel": "my-decider-1"
         }});
         let cfg = build_runtime(&doc.to_string()).unwrap();
         assert_eq!(cfg.duskrouter.jev_provider, "custom");
         assert_eq!(cfg.duskrouter.jev_name, "lab-judge");
-        assert_eq!(cfg.duskrouter.jev_url, "http://192.168.2.11:9000/v1/systemone");
+        assert_eq!(cfg.duskrouter.jev_url, "http://192.168.1.10:9000/v1/systemone");
         assert_eq!(cfg.duskrouter.jev_model, "my-decider-1");
         assert_eq!(
             cfg.duskrouter.jev_endpoint_url(),
-            "http://192.168.2.11:9000/v1/systemone",
+            "http://192.168.1.10:9000/v1/systemone",
             "custom jevUrl is the endpoint verbatim"
         );
         assert_eq!(
@@ -5339,25 +5339,25 @@ mod tests {
             .expect_err("metadata jevUrl rejected on write");
         assert!(err.contains("duskrouter.jevUrl"), "names field: {err}");
 
-        // Good LAN literals pass (custom endpoint + JEV on 192.168.2.11).
+        // Good LAN literals pass (custom endpoint + JEV on 192.168.1.10).
         let good = json!({"duskrouter": {
-            "connections": {"custom-gw": {"type": "custom", "baseUrl": "http://192.168.2.11:9000/v1"}},
-            "jevUrl": "http://192.168.2.11:8013/v1/systemone",
+            "connections": {"custom-gw": {"type": "custom", "baseUrl": "http://192.168.1.10:9000/v1"}},
+            "jevUrl": "http://192.168.1.10:8013/v1/systemone",
         }});
         assert!(validate_duskrouter(&build_runtime(&good.to_string()).unwrap()).is_ok());
 
         // Slice A: declared models on custom connections — array or
         // comma/newline string accepted; other shapes rejected by name.
         let declared = json!({"duskrouter": {"connections": {
-            "local": {"type": "custom", "baseUrl": "http://192.168.2.11:8765/v1", "models": ["swift-qwen4-35b", "embeddinggemma-2"]},
+            "local": {"type": "custom", "baseUrl": "http://192.168.1.10:8765/v1", "models": ["swift-qwen4-35b", "embeddinggemma-2"]},
         }}});
         assert!(validate_duskrouter(&build_runtime(&declared.to_string()).unwrap()).is_ok(), "array declared models pass");
         let declared_str = json!({"duskrouter": {"connections": {
-            "local": {"type": "custom", "baseUrl": "http://192.168.2.11:8765/v1", "models": "swift-qwen4-35b, embeddinggemma-2\nllama-3"},
+            "local": {"type": "custom", "baseUrl": "http://192.168.1.10:8765/v1", "models": "swift-qwen4-35b, embeddinggemma-2\nllama-3"},
         }}});
         assert!(validate_duskrouter(&build_runtime(&declared_str.to_string()).unwrap()).is_ok(), "string declared models pass");
         let bad_declared = json!({"duskrouter": {"connections": {
-            "local": {"type": "custom", "baseUrl": "http://192.168.2.11:8765/v1", "models": 42},
+            "local": {"type": "custom", "baseUrl": "http://192.168.1.10:8765/v1", "models": 42},
         }}});
         let err = validate_duskrouter(&build_runtime(&bad_declared.to_string()).unwrap())
             .expect_err("scalar declared models rejected");
@@ -5373,7 +5373,7 @@ mod tests {
         assert_eq!(
             after.duskrouter.connections.get("custom-gw")
                 .and_then(|c| c.get("baseUrl")).and_then(|v| v.as_str()),
-            Some("http://192.168.2.11:9000/v1"),
+            Some("http://192.168.1.10:9000/v1"),
             "last-good survives rejected poll"
         );
     }
@@ -5961,14 +5961,14 @@ mod tests {
                 "jevFallbacks": [{"provider": "openrouter", "model": "stale-fb", "name": ""}],
                 "routers": {"explicit": {"kind": "decision",
                     "judge": {"provider": "custom", "model": "explicit-model",
-                              "url": "http://192.168.2.11:8013/v1/systemone"}}}
+                              "url": "http://192.168.1.10:8013/v1/systemone"}}}
             }
         });
 
 
         materialize_jev_router(&mut doc2, "explicit").unwrap();
         let dr2 = doc2["duskrouter"].as_object().unwrap();
-        assert_eq!(dr2["jevUrl"], json!("http://192.168.2.11:8013/v1/systemone"));
+        assert_eq!(dr2["jevUrl"], json!("http://192.168.1.10:8013/v1/systemone"));
         assert!(dr2.get("jevName").is_none(), "absent name clears stale jevName: {dr2:?}");
         assert!(dr2.get("jevFallbacks").is_none(), "absent fallbacks clear saved list: {dr2:?}");
     }

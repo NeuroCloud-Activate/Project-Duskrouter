@@ -15,7 +15,7 @@
 **Files:**
 - Create: `.opencode/plugins/model-selection-router/context-packet-provider.mjs`
 - Create: `.opencode/plugins/model-selection-router/context-packet-provider.test.mjs`
-- Modify: `C:\Users\MattS\.config\opencode\open-codebase-index-windows.ts`
+- Modify: `C:\Users\<user>\.config\opencode\open-codebase-index-windows.ts`
 
 1. Write failing provider tests for:
    - rejecting execution without router attestation;
@@ -83,7 +83,7 @@
 - Modify: `.opencode/skills/model-selection/SKILL.md`
 - Modify: `AGENTS.md`
 - Modify: `README.md`
-- Modify: `C:\Users\MattS\.config\opencode\agents\build.md`
+- Modify: `C:\Users\<user>\.config\opencode\agents\build.md`
 
 1. Document `codebase_packet` as the preferred first repository tool, role budgets, expansions, shadow/hard/soft modes, primary override requirements, index freshness behavior, aggregate metrics, and the 20-task promotion gate.
 2. Run focused tests:

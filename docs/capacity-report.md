@@ -5,7 +5,7 @@ Companion machine-readable: `capacity-results.json` (repo root).
 
 | Fact | Value |
 |---|---|
-| Host | MATT-MINI (Windows workstation), 32 logical cores |
+| Host | <host> (Windows workstation), 32 logical cores |
 | Toolchain | rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0c 2026-11-05), Node v26.7.0, Docker 29.7.2 (build a7dcaa6) |
 | Release binary | `target\release\duskrouter.exe`, 15,990,272 bytes (this run's build; the 2026-12-23 21:42 benchmark build in `docs/benchmark-report.md` was 15,565,312 bytes) |
 | Upstreams | Two loopback Node mocks (conna/connb), zero artificial latency unless a cell sets one; **no real provider calls, no token spend in any cell** |

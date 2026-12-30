@@ -150,7 +150,7 @@ under §5.5 sampling, scored only after §4's launch rule passes.
 
 ### 3.1 Population (measured 2026-12-23, structure/counts only)
 
-Read-only inspection of `C:\Users\MattS\.local\share\opencode\opencode.db` (no conversation
+Read-only inspection of `C:\Users\<user>\.local\share\opencode\opencode.db` (no conversation
 text read into this document): tables `session_v2` (10,750 sessions; 919 with no parent =
 lead sessions, 9,831 child/sub-agent), `session_message` (485,539 rows; types include
 `user` 20,213 overall / 2,730 in last 14 days ≈ 195/day, matching design §1's ≈200 user
@@ -275,7 +275,7 @@ stay in a local working folder outside the repo.
      for disputed cases only, the reserve judge) — i.e. text reaches the Go inference
      endpoint and the upstream model provider behind it. Nothing else leaves: raw DB rows,
      `cases.map.json`, keys, and all other history stay local. The local 4B scoring pass
-     (§4.3 step 3) never leaves the LAN (shim on 192.168.2.11 per §38).
+     (§4.3 step 3) never leaves the LAN (shim on 192.168.1.10 per §38).
 5. **Mark**: Judge A and Judge B independently (§2.2) → marker verdicts + citations.
    Log per-call usage (`list_cost`/`allowance` when reported, §23) for §5 cost accounting;
    never log payloads beyond case_id + verdicts.
@@ -380,4 +380,4 @@ audit ≈ 30 min if the user wants it (§2.3).
   (artificialanalysis.ai/evaluations/omniscience); Terminal-Bench 4.1 / 4.0
   (artificialanalysis.ai/evaluations/terminalbench-4-1, .../terminalbench-4-0).
 - OpenCode history DB structure/counts: read-only `SELECT` counts on
-  `C:\Users\MattS\.local\share\opencode\opencode.db`, 2026-12-23 (no conversation text used).
+  `C:\Users\<user>\.local\share\opencode\opencode.db`, 2026-12-23 (no conversation text used).

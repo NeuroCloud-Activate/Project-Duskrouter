@@ -3792,7 +3792,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let mut conn = connection_defaults("local", &ConnectionKind::Custom);
-        conn = crate::connections::with_base_url(conn, "http://192.168.2.11:8005/v1");
+        conn = crate::connections::with_base_url(conn, "http://192.168.1.10:8005/v1");
         let svc = service_with(store.clone(), vec![conn]);
         svc.set_declared_models("local", vec!["swift-qwen4-35b".into(), "embeddinggemma-2".into()]);
         // Live-style merge: discovered /models payload is empty (404 shape).

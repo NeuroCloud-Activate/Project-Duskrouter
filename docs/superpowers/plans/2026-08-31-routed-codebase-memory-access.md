@@ -144,7 +144,7 @@ Expected: PASS. The generated configuration grants all eleven approved CBM tools
 ### Task 2: Make the hybrid workflow durable in global and project instructions
 
 **Files:**
-- Modify: `C:/Users/MattS/.config/opencode/AGENTS.md:42-45`
+- Modify: `C:/Users/<user>/.config/opencode/AGENTS.md:42-45`
 - Modify: `AGENTS.md:38-68`
 
 **Interfaces:**
@@ -177,7 +177,7 @@ Under `## Adaptive index context packets` in this repository's `AGENTS.md`, add 
 Run:
 
 ```powershell
-rg -n "Router-managed children have direct read-only Codebase Memory|Hybrid project memory|codebase_packet first" "C:\Users\MattS\.config\opencode\AGENTS.md" AGENTS.md
+rg -n "Router-managed children have direct read-only Codebase Memory|Hybrid project memory|codebase_packet first" "C:\Users\<user>\.config\opencode\AGENTS.md" AGENTS.md
 ```
 
 Expected: both files describe OpenChamber packet-first navigation plus direct read-only CBM refinement, with mutation ownership retained by the primary.
@@ -185,8 +185,8 @@ Expected: both files describe OpenChamber packet-first navigation plus direct re
 ### Task 3: Validate the effective global OpenCode configuration
 
 **Files:**
-- Verify only: `C:/Users/MattS/.config/opencode/opencode.jsonc`
-- Verify only: `C:/Users/MattS/.config/opencode/plugins/cbm-augment.ts`
+- Verify only: `C:/Users/<user>/.config/opencode/opencode.jsonc`
+- Verify only: `C:/Users/<user>/.config/opencode/plugins/cbm-augment.ts`
 - Verify only: `.opencode/plugins/model-selection-router/plugin-integration.test.mjs`
 
 **Interfaces:**

@@ -12,14 +12,14 @@
 
 ## Global Constraints
 
-- Shared workspace `C:\Users\MattS\Project-Duskrouter`; uncommitted work already exists. No commits, branches, worktrees, pushes, PRs, containers, or live config edits during implementation (live validation task uses only a throwaway instance). Never use PowerShell to rewrite source files; use the edit tool. Preserve every other uncommitted change.
+- Shared workspace `C:\Users\<user>\Project-Duskrouter`; uncommitted work already exists. No commits, branches, worktrees, pushes, PRs, containers, or live config edits during implementation (live validation task uses only a throwaway instance). Never use PowerShell to rewrite source files; use the edit tool. Preserve every other uncommitted change.
 - Work is out-of-root for lean-ctx: `ctx_compose` refuses it; use native read/grep/edit/shell and say so. Memory search (`tools.memory`) first for each worker.
 - Judge cooldown and audio cooldown are both 60 seconds, shared across requests in one process. Config/connection-unavailable errors never rest a candidate.
 - Stored secrets/keys never enter config.json, logs, HTML, errors, or activity attempts. Judge state/questions/answers and upstream audio bodies never enter activity rows.
 - Models catalog: grouping is opt-in per user rule (OpenRouter models are not grouped with anything else by default; combined only when the existing grouping rules group them via `grouping::grouped_keys`). Ungrouped rows use exact `(connection, full model id)` identity with their own providers, prices and exact-member usage; grouped rows union providers, take min prices and sum member usage. Rows with no live provider label are dropped; `:batch` model ids are skipped at catalog ingestion, treated as catalog-ineligible, forced ineligible as routing candidates (`catalog::candidate_for_row`, `failover::candidate_eligible` via one shared `is_batch_model`) and filtered from `build_model_list_full`; Providers cells are plain body-font text (no `<code>`/mono wrapper).
 - No `window.location.reload()` in new save paths; autosave saves stay in place and preserve scroll/open sections.
 - Counts/copy rules: active judge is primary; `duskrouter.jevFallbacks` max 8 entries; fallback provider enum `local-judge | openrouter | opencode-zen`; model max 200 chars, no `#`, non-blank; name max 80 chars. Rule codes: `audio-first`, `audio-fallback`, `audio-pinned`, `systemone-active`, `systemone-model`, `systemone-fallback`.
-- Test commands (use a worker-specific `CARGO_TARGET_DIR` under `C:\Users\MattS\AppData\Local\Temp\opencode\`):
+- Test commands (use a worker-specific `CARGO_TARGET_DIR` under `C:\Users\<user>\AppData\Local\Temp\opencode\`):
   - Rust focused: `$env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH; $env:CARGO_TARGET_DIR = "<worker>\target"; cargo test -p duskrouter-server --release --lib <filter>`
   - JS: `node --check crates/server/assets/app.js`; run each `crates/server/assets/*.test.cjs` except pre-existing jsdom `grid-detail-search.test.cjs`.
 - No git commit steps: end every task with its stated verification commands and report results.

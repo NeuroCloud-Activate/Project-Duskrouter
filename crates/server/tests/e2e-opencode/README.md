@@ -18,7 +18,7 @@ no npm install needed.
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"   # cargo first
-# build the unit under test (repo root C:\Users\MattS\Project-Duskrouter)
+# build the unit under test (repo root C:\Users\<user>\Project-Duskrouter)
 cargo build -p duskrouter-server --bin duskrouter
 node crates\server\tests\e2e-opencode\drive.js ommand
 ```
@@ -61,7 +61,7 @@ compact API rather than a tiny-limit model copy).
    key → provider key) and `PUT /api/config` before probing. Once lib.rs
    loads disk config at boot, the PUT becomes redundant-but-harmless.
 2. **Live engine defaults to remote JEV:** with no `jevUrl` configured the
-   default is `192.168.2.11:8013`; the harness always sets a loopback
+   default is `192.168.1.10:8013`; the harness always sets a loopback
    `jevUrl` + `jevEnabled:true` (LAN/loopback passes `validate_jev_url`).
 3. **Production upstream wiring (B26/lib.rs):** `with_upstream_dyn` is only
    called from tests — the live binary never installs a

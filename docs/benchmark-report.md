@@ -8,7 +8,7 @@ A missed budget is reported as a miss; nothing here is softened.
 
 | Fact | Value |
 |---|---|
-| Host | MATT-MINI (Windows workstation) |
+| Host | <host> (Windows workstation) |
 | Logical cores | 32 |
 | Rust | rustc 1.100.1 (20ddd0171 2026-11-25) |
 | Cargo | cargo 1.100.1 (3acc79c0c 2026-11-05) |

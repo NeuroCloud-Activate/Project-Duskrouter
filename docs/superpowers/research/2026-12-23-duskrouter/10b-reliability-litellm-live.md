@@ -1,6 +1,6 @@
 # 10b: Reliability logic in the live LiteLLM deployment
 
-Checked 2026-12-23, read-only. `L/` = `C:\Users\MattS\OneDrive\Documents\LocalAI\deploy\litellm\`; `cfg` = `L/litellm_config.yaml`.
+Checked 2026-12-23, read-only. `L/` = `C:\Users\<user>\OneDrive\Documents\LocalAI\deploy\litellm\`; `cfg` = `L/litellm_config.yaml`.
 
 ## Bottom line
 - LiteLLM has **no active loop or stall detector**. Its stall escalation is configured but off.
@@ -49,7 +49,7 @@ Duration note: `benchmarks\litellm-db-migration\tests\test_free_tier_cooldowns.p
 | **loop-guard** | Busy child, ≥10 read-only tool steps and ≥8 min without an edit, checked every 2 min: abort session | Fires once until an edit; shell commands count as read-only | **Disabled**; reason not found. Proxy can count, not abort |
 | **step-watch** | Step unfinished >10 min (120 if waiting on a person): toast | Never kills | **Live**. Easy for in-flight requests |
 
-Sources, under `C:\Users\MattS\`:
+Sources, under `C:\Users\<user>\`:
 - `.config\opencode\plugins\stall-continue\stall-continue-core.mjs`: thresholds :20-91, retry :94-117, guards :521-570, incident :441-443
 - `.config\opencode\plugins-disabled\loop-guard\loop-guard-core.mjs:4-6`
 - `.local\bin\step-watch.py:29-34`

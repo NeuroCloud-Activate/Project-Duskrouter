@@ -53,7 +53,7 @@ pub const STRUGGLE_INSTRUCTIONS: &str = "The text is a transcript of an AI codin
 pub const STRUGGLE_CRITERIA_TRUE: &str = "Clear struggle: the same fix or command is retried unchanged, errors repeat without new diagnosis, guesses churn, or the agent ignores failing output and cannot move forward.";
 pub const STRUGGLE_CRITERIA_FALSE: &str = "Not struggling: steady progress, a single failure followed by evidence-based diagnosis, deliberate waiting on a job/subagent/user, a finished result, or a genuine question to the user.";
 
-pub const DEFAULT_JEV_URL: &str = "http://192.168.2.11:8013/v1/systemone";
+pub const DEFAULT_JEV_URL: &str = "http://127.0.0.1:8013/v1/systemone";
 pub const DEFAULT_JEV_MODEL: &str = "torchcast-decision-4b-v1.3";
 /// OpenRouter Decisions provider (`duskrouter.jevProvider="openrouter"`):
 /// base URL whose `/decisions` path serves the same System One shape
@@ -2031,7 +2031,7 @@ mod tests {
 
     fn bench_path(file: &str) -> PathBuf {
         PathBuf::from(
-            r"C:\Users\MattS\OneDrive\Documents\LocalAI\benchmarks\classification-baseline\jev-escalation-20261223",
+            r"C:\Users\<user>\OneDrive\Documents\LocalAI\benchmarks\classification-baseline\jev-escalation-20261223",
         )
         .join(file)
     }

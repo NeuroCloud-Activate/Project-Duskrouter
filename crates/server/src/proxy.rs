@@ -605,7 +605,7 @@ pub fn allowed_hosts(config: &Value) -> Vec<String> {
         hosts.push(host_of(h));
     }
     // Extra configured hostnames (e.g. the host LAN computer name
-    // MATT-MINI) join the same exact, case-insensitive allow-list.
+    // <host>) join the same exact, case-insensitive allow-list.
     // Non-strings and blanks are dropped, never widened.
     if let Some(arr) = config
         .get("duskrouter")
@@ -8502,18 +8502,18 @@ mod tests {
         assert!(!allowed("172.32.0.1"), "outside 172.16/12 must 403");
         assert!(!allowed("100.128.0.1"), "outside 100.64/10 must 403");
         // LAN computer name listed in allowedHosts must pass.
-        let kn_config = json!({"duskrouter": {"publicHost": "router.example.com", "allowedHosts": ["MATT-MINI"]}});
+        let kn_config = json!({"duskrouter": {"publicHost": "router.example.com", "allowedHosts": ["my-pc"]}});
         let kn_allowed = |host: &str| {
             let mut h = HeaderMap::new();
             h.insert("host", HeaderValue::from_str(host).unwrap());
             host_allowed(&h, &kn_config)
         };
-        assert!(kn_allowed("matt-mini:4141"), "configured LAN name (lowercase + port) must pass");
-        assert!(kn_allowed("MATT-MINI"), "configured LAN name (uppercase, no port) must pass");
-        assert!(kn_allowed("Matt-Mini"), "configured LAN name (mixed case) must pass");
-        assert!(!kn_allowed("matt-mini.evil.example"), "lookalike suffix host must 403");
-        assert!(!kn_allowed("x-matt-mini"), "prefix lookalike host must 403");
-        assert!(kn_allowed("192.168.2.63:4141"), "private IP literal must still pass");
+        assert!(kn_allowed("my-pc:4141"), "configured LAN name (lowercase + port) must pass");
+        assert!(kn_allowed("MY-PC"), "configured LAN name (uppercase, no port) must pass");
+        assert!(kn_allowed("My-Pc"), "configured LAN name (mixed case) must pass");
+        assert!(!kn_allowed("my-pc.evil.example"), "lookalike suffix host must 403");
+        assert!(!kn_allowed("x-my-pc"), "prefix lookalike host must 403");
+        assert!(kn_allowed("192.168.1.20:4141"), "private IP literal must still pass");
     }
 
     // B59-2: /mcp bodies are capped like /v1.

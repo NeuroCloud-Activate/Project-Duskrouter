@@ -339,6 +339,14 @@ fn forbid_master_only() -> Response {
     )
 }
 
+fn unauthenticated() -> Response {
+    err(
+        StatusCode::UNAUTHORIZED,
+        "invalid_api_key",
+        "missing or invalid API key",
+    )
+}
+
 // ------------------------------------------------------------ config helpers
 
 fn connections_of(config: &Value) -> Map<String, Value> {
@@ -1106,14 +1114,22 @@ fn apply_write_only_usage_refresh_token(state: &crate::AppState, id: &str, body:
 
 /// GET /api/acp/harnesses — local ACP harness detection (wave-2
 /// one-click setup). No secret values: kind/command/args/availability
-/// and a human detail only. Same session auth as `/api/config`.
+/// and a human detail only. Read-only like `/api/config` GET: a
+/// `read`-permission virtual key may list; other virtual keys get
+/// 403, and requests without a recognized identity get 401 (the
+/// shared auth middleware normally rejects those earlier; this is
+/// defense in depth so the handler never serves anonymously).
 pub async fn list_acp_harnesses(
     state: axum::extract::State<crate::AppState>,
     req: Request<Body>,
 ) -> Response {
     let r = cx(req).await;
-    if matches!(r.identity, AuthIdentity::Virtual { .. }) && !r.identity.has_permission(keys::PERM_READ) {
-        return forbid_master_only();
+    if !r.identity.is_master_or_gui() && !r.identity.has_permission(keys::PERM_READ) {
+        return if matches!(r.identity, AuthIdentity::Virtual { .. }) {
+            forbid_master_only()
+        } else {
+            unauthenticated()
+        };
     }
     let _ = state;
     let harnesses: Vec<Value> = crate::acp_client::detect_harnesses()
@@ -1147,7 +1163,11 @@ pub async fn connect_acp_harness(
 ) -> Response {
     let r = cx(req).await;
     if !r.identity.is_master_or_gui() {
-        return forbid_master_only();
+        return if matches!(r.identity, AuthIdentity::Virtual { .. }) {
+            forbid_master_only()
+        } else {
+            unauthenticated()
+        };
     }
     let harness = r
         .body
@@ -6672,7 +6692,7 @@ mod tests {
         state.set_config_value(json!({
             "duskrouter": {
                 "jevProvider": "shim",
-                "jevUrl": "http://192.168.2.11:8013/v1/systemone",
+                "jevUrl": "http://192.168.1.10:8013/v1/systemone",
                 "jevModel": "torchcast-decision-4b-v1.3",
                 "jevFallbacks": [
                     {"provider": "openrouter", "model": "perplexity/pplx-decider-v1.3-20261112"},
@@ -7345,7 +7365,7 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         // plain HTTP must NOT get Secure even with publicHost set.
         let resp = cli
             .post(format!("{base}/api/auth/login"))
-            .header("host", "192.168.2.63:4141")
+            .header("host", "192.168.1.20:4141")
             .json(&json!({"username": "admin", "password": "test-password-123"}))
             .send()
             .await
@@ -10566,7 +10586,7 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
 
     #[test]
     fn sec3_public_host_format_validation() {
-        for ok in ["tunnel.example.com", "router.example.com:4141", "https://router.example.com", "127.0.0.1", "192.168.2.63:4141"] {
+        for ok in ["tunnel.example.com", "router.example.com:4141", "https://router.example.com", "127.0.0.1", "192.168.1.20:4141"] {
             assert!(super::valid_public_host(ok), "should accept {ok}");
         }
         for bad in ["", "pwned.example.com/path", "https://", "http://a b", "exam ple.com", "a/b", "x@y.com", "host:port", "http://user@h", "https://h:4141/x", "http://evil.example", "http://router.example.com"] {
@@ -11567,7 +11587,7 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         let svc = state.auth_service().unwrap();
         let state = state.with_config_value(json!({
             "duskrouter": {
-                "jevUrl": "http://192.168.2.11:8013/v1/systemone",
+                "jevUrl": "http://192.168.1.10:8013/v1/systemone",
                 "allowRemoteJev": false,
             }
         }));
@@ -11863,6 +11883,132 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         handle.abort();
     }
 
+    // ACP endpoint authorization: GET harnesses needs read permission
+    // (master/GUI always pass); POST connect needs master/GUI only.
+    // A Chat-profile virtual key (chat permission only) is denied on
+    // both; a Viewer key (chat+read) may list but not connect; a GUI
+    // admin session may do both; anonymous gets 401/403, never data.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_endpoints_enforce_read_and_master_gui_permissions() {
+        let (_dir, state, master) = authed_state();
+        let (base, handle) = spawn(state.clone()).await;
+        let cli = client();
+        let mk_key = |name: &str, profile: &str| {
+            let name = name.to_string();
+            let profile = profile.to_string();
+            let cli = cli.clone();
+            let base = base.clone();
+            let master = master.clone();
+            async move {
+                let resp = cli
+                    .post(format!("{base}/api/keys"))
+                    .bearer_auth(&master)
+                    .json(&json!({"name": name, "profile": profile}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 201);
+                resp.json::<Value>().await.unwrap()["key"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let chat_key = mk_key("acp-chat", "Chat").await;
+        let viewer_key = mk_key("acp-viewer", "Viewer").await;
+
+        // GET /api/acp/harnesses
+        let resp = cli
+            .get(format!("{base}/api/acp/harnesses"))
+            .bearer_auth(&chat_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "chat-only key may not list harnesses");
+        let resp = cli
+            .get(format!("{base}/api/acp/harnesses"))
+            .bearer_auth(&viewer_key)
+            .send()
+            .await
+            .unwrap();
+        let viewer_status = resp.status();
+        let viewer_body = resp.text().await.unwrap_or_default();
+        assert_eq!(viewer_status, 200, "read-permission key may list harnesses: {viewer_body}");
+        let resp = cli.get(format!("{base}/api/acp/harnesses")).send().await.unwrap();
+        assert!(resp.status() == 401 || resp.status() == 403, "anonymous must not list harnesses: {}", resp.status());
+
+        // POST /api/acp/connect (master/GUI only)
+        for (label, key) in [("chat", &chat_key), ("viewer", &viewer_key)] {
+            let resp = cli
+                .post(format!("{base}/api/acp/connect"))
+                .bearer_auth(key)
+                .json(&json!({"harness": "bogus"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{label} key may not connect a harness");
+        }
+        let resp = cli
+            .post(format!("{base}/api/acp/connect"))
+            .json(&json!({"harness": "bogus"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status() == 401 || resp.status() == 403, "anonymous must not connect: {}", resp.status());
+
+        // GUI admin session: list allowed without CSRF (GET), denied
+        // without CSRF on POST (existing middleware), allowed with
+        // CSRF (400 for the bogus harness proves the master/GUI gate
+        // passed, same as the master-key unknown-harness test).
+        let login = cli
+            .post(format!("{base}/api/auth/login"))
+            .json(&json!({"username": "admin", "password": "test-password-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 200);
+        let cookies: Vec<String> = login
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        let csrf = login.json::<Value>().await.unwrap()["csrfToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cookie_hdr = cookies
+            .iter()
+            .map(|c| c.split(';').next().unwrap_or(c).to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let resp = cli
+            .get(format!("{base}/api/acp/harnesses"))
+            .header("cookie", &cookie_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "GUI session may list harnesses");
+        let resp = cli
+            .post(format!("{base}/api/acp/connect"))
+            .header("cookie", &cookie_hdr)
+            .json(&json!({"harness": "bogus"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "GUI write without CSRF is rejected by middleware");
+        let resp = cli
+            .post(format!("{base}/api/acp/connect"))
+            .header("cookie", &cookie_hdr)
+            .header("x-csrf-token", &csrf)
+            .json(&json!({"harness": "bogus"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "GUI session with CSRF reaches the handler");
+        handle.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_connect_rejects_unknown_harness() {
         let (_dir, state, master) = authed_state();
@@ -11883,6 +12029,14 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
     // Detection is PATH-based; the fake agent is this test binary.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_connect_happy_path_upserts_connection() {
+        // Hold the one shared fake-agent lock BEFORE touching any
+        // process-global state (PATH, DUSKROUTER_ACP_FAKE_AGENT), for
+        // the whole test. Any parallel test that mutates PATH or
+        // spawns the fake agent takes this same lock, so the env and
+        // the spawned child's handshake cannot race.
+        let _fake_lock = crate::acp_client::client::FAKE_AGENT_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let exe = std::env::current_exe().expect("current exe");
         let dir = std::env::temp_dir().join(format!("dr-acp-connect-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -11906,11 +12060,6 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         // SAFETY: serialized by the test process; restored below.
         unsafe { std::env::set_var("PATH", &path_val) };
         unsafe { std::env::set_var("DUSKROUTER_ACP_FAKE_AGENT", "ok") };
-        // Hold the fake-agent lock so a parallel fake-agent test
-        // cannot steal this process-global env/PATH mid-connect.
-        let _fake_lock = crate::acp_client::client::FAKE_AGENT_LOCK_FOR_TESTS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         let (_dir, state, master) = authed_state();
         let state = state.with_config_value(json!({
             "duskrouter": {"connections": {
@@ -11918,26 +12067,18 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
             }}
         }));
         let (base, handle) = spawn(state.clone()).await;
-        // One retry: under full-suite parallelism the spawned fake
-        // agent can still lose the initialize race once.
-        let mut last_status = None;
-        let mut last_body = String::new();
-        for _attempt in 0..2 {
-            let resp = client()
-                .post(format!("{base}/api/acp/connect"))
-                .bearer_auth(&master)
-                .json(&json!({"harness": "claude"}))
-                .send()
-                .await
-                .unwrap();
-            last_status = Some(resp.status());
-            last_body = resp.text().await.unwrap_or_default();
-            if last_status == Some(reqwest::StatusCode::OK) {
-                break;
-            }
-        }
-        let status_ok = last_status == Some(reqwest::StatusCode::OK);
-        let body_text = last_body;
+        // client() caps at 15s; under full-suite load the handshake
+        // (test-binary spawn + initialize) can exceed that. Sized to
+        // the existing slow-KDF pattern in this module.
+        let resp = client_slow_kdf()
+            .post(format!("{base}/api/acp/connect"))
+            .bearer_auth(&master)
+            .json(&json!({"harness": "claude"}))
+            .send()
+            .await
+            .unwrap();
+        let status_ok = resp.status() == reqwest::StatusCode::OK;
+        let body_text = resp.text().await.unwrap_or_default();
         handle.abort();
         match prior_path {
             Some(v) => unsafe { std::env::set_var("PATH", v) },

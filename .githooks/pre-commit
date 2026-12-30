@@ -1,0 +1,28 @@
+#!/bin/sh
+# Block commits containing private keys, API keys/tokens, credentials,
+# or personal identity info. Enable via: git config core.hooksPath .githooks
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+PY=""
+for cand in python3 python py; do
+  if command -v "$cand" >/dev/null 2>&1; then PY="$cand"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "pre-commit: no python3/python/py found on PATH; cannot run secret check." >&2
+  echo "pre-commit: install Python or run: python scripts/check-no-secrets.py --staged" >&2
+  exit 1
+fi
+
+# git-bash on Windows: prefer the pinned interpreter when present.
+if [ -x "/c/Python314/python.exe" ]; then PY="/c/Python314/python.exe"; fi
+
+"$PY" scripts/check-no-secrets.py --staged
+status=$?
+if [ "$status" -ne 0 ]; then
+  echo "" >&2
+  echo "pre-commit: BLOCKED - secret/personal-info check failed (see above)." >&2
+  echo "pre-commit: remove private keys, API keys/tokens, credentials, or personal identity info," >&2
+  echo "pre-commit: or mark test fixtures explicitly test-only. See AGENTS.md." >&2
+  exit 1
+fi
+exit 0

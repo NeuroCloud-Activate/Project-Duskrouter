@@ -190,6 +190,7 @@ pub fn permission_for_route(method: &str, path: &str) -> Option<&'static str> {
             "POST" if seg.get(3).copied() == Some("test") => Some(PERM_RUN_TESTS),
             _ => None, // PUT /api/jev/config admin-only (plan Task 25b)
         },
+        "acp" if m == "GET" => Some(PERM_READ), // POST /api/acp/connect: master/GUI only (handler)
         "openapi.json" if m == "GET" => Some(PERM_CHAT),
         "auth" => match seg.get(3).copied() {
             Some("password") => None, // GUI-admin session / master (handler)
@@ -1001,6 +1002,8 @@ mod tests {
         assert_eq!(permission_for_route("POST", "/api/providers/p1/usage-tokens"), Some(PERM_USAGE_PUSH));
         assert_eq!(permission_for_route("POST", "/api/dry-run"), Some(PERM_RUN_TESTS));
         assert_eq!(permission_for_route("POST", "/api/keys"), Some(PERM_KEY_MANAGEMENT));
+        assert_eq!(permission_for_route("GET", "/api/acp/harnesses"), Some(PERM_READ));
+        assert_eq!(permission_for_route("POST", "/api/acp/connect"), None);
         // Undeclared / master-only routes have no route permission.
         assert_eq!(permission_for_route("GET", "/api/backup"), None);
         assert_eq!(permission_for_route("POST", "/api/restore"), None);

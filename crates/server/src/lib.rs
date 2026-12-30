@@ -1590,7 +1590,7 @@ mod tests {
         let store = Arc::new(store::Store::open(dir.path()).unwrap());
         let svc = Arc::new(auth::AuthService::open(dir.path().to_path_buf(), store).unwrap());
         let with_models = json!({"duskrouter": {"connections": {
-            "local": {"type": "custom", "baseUrl": "http://192.168.2.11:8765/v1",
+            "local": {"type": "custom", "baseUrl": "http://192.168.1.10:8765/v1",
                 "models": ["swift-qwen4-35b", "embeddinggemma-2"]},
         }}});
         let built = build_live_engine(&with_models, &svc).expect("valid config builds");
@@ -1600,7 +1600,7 @@ mod tests {
             "declared models wired at engine build"
         );
         let cleared = json!({"duskrouter": {"connections": {
-            "local": {"type": "custom", "baseUrl": "http://192.168.2.11:8765/v1"},
+            "local": {"type": "custom", "baseUrl": "http://192.168.1.10:8765/v1"},
         }}});
         let rebuilt = build_live_engine(&cleared, &svc).expect("valid config builds");
         assert!(

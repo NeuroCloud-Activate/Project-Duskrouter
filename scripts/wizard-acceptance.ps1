@@ -1,6 +1,6 @@
 param(
     [int]$Port = 14183,
-    [string]$WorkDir = "C:\Users\MattS\AppData\Local\Temp\opencode\dr-simplify\wizard-accept-work"
+    [string]$WorkDir = "C:\Users\<user>\AppData\Local\Temp\opencode\dr-simplify\wizard-accept-work"
 )
 $ErrorActionPreference = "Stop"
 

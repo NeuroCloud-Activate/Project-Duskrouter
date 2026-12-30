@@ -2,7 +2,7 @@
 
 > **Superseded:** DuskRouter has replaced the previous gateway entirely. This historical rehearsal is kept for the record only and is no longer the operating procedure.
 
-(Historical:) a step-by-step cutover from the previous gateway on `192.168.2.11:4000` to DuskRouter on `192.168.2.63:4141`. Do not follow this as a procedure — the previous gateway is retired; see the banner above.
+(Historical:) a step-by-step cutover from the previous gateway on `192.168.1.10:4000` to DuskRouter on `192.168.1.20:4141`. Do not follow this as a procedure — the previous gateway is retired; see the banner above.
 
 > **Superseded:** DuskRouter has replaced the previous gateway entirely. This historical rehearsal is kept for the record only and is no longer the operating procedure.
 
@@ -10,7 +10,7 @@ Times below follow US Eastern (America/New_York, EST/EDT labelled) — DuskRoute
 
 ## Before you start
 
-- [ ] Machine running DuskRouter: this Windows PC (`192.168.2.63`), Docker Desktop up.
+- [ ] Machine running DuskRouter: this Windows PC (`192.168.1.20`), Docker Desktop up.
 - [ ] You have a copy of your real `opencode.jsonc` to rehearse on (the rehearsal edits a **copy** first; the live file only changes at Step 5).
 - [ ] Note your current OpenCode provider/model selection (the picker value you'll roll back to).
 - [ ] **Heads-up (Approach A limits):** after cutover the OpenCode picker shows `DuskRouter / Auto` (or the router name), never the real served model. The GUI Activity feed and `x-duskrouter-model` header show what actually served. Title/compaction requests are forwarded to the current pin without a JEV call. `claude-agent/…` models are not fronted — keep those chats on the native provider (decisions §2, §14).
@@ -65,7 +65,7 @@ Then **restart OpenChamber fully** (desktop main process + tray) so it reloads c
 
 ```powershell
 Invoke-WebRequest http://127.0.0.1:4141/healthz                 # 200
-Invoke-WebRequest http://192.168.2.63:4141/healthz               # 200 (LAN bind, phone path)
+Invoke-WebRequest http://192.168.1.20:4141/healthz               # 200 (LAN bind, phone path)
 # no-key request must be 401 (loopback is NOT trusted):
 try { Invoke-WebRequest -Method Post http://127.0.0.1:4141/v1/chat/completions -Body '{}' -ContentType application/json } catch { $_.Exception.Response.StatusCode.value__ }
 ```
@@ -113,5 +113,5 @@ After rollback, `Invoke-WebRequest http://127.0.0.1:4141/healthz` may still retu
 
 - **Shadow period:** keep routers in Shadow until Step 9's numbers and Step 7's live trace are both green, then flip one router at a time (runbook Operations notes).
 - **Go multi-account:** leave account-grouping off (decisions §3) — manual selection only; grouping your own paid accounts is your call.
-- **Phone access:** plain HTTP on the LAN via `http://192.168.2.63:4141/gui` is intended (decisions §9); no port-forwarding. HTTPS (Tailscale/reverse proxy) is a later upgrade.
+- **Phone access:** plain HTTP on the LAN via `http://192.168.1.20:4141/gui` is intended (decisions §9); no port-forwarding. HTTPS (Tailscale/reverse proxy) is a later upgrade.
 - **Backup before experimenting:** Settings → Backup, or the volume tar in the runbook — restore is one upload away.
