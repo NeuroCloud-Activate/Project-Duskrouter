@@ -44,8 +44,9 @@ _PATTERNS = [
     ("personal-email", re.compile(r"mattseegobin@gmail\.com", re.IGNORECASE)),
     ("personal-email-generic", re.compile(r"[A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|yahoo|icloud|proton)\.com")),
     ("personal-username", re.compile(r"MattS")),
-    ("personal-hostname", re.compile(r"MATT-MINI")),
-    ("home-lan-ip", re.compile(r"\b192\.168\.2\.(?:11|63)\b")),
+    ("personal-hostname", re.compile(r"Matt-Mini", re.IGNORECASE)),
+    ("home-lan-ip", re.compile(r"\b192\.168\.2\.[0-9]+\b")),
+    ("home-mac-prefix", re.compile(r"74:56:3c:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}")),
     ("home-public-ip", re.compile(r"\b174\.112\.244\.78\b")),
 ]
 
@@ -215,7 +216,10 @@ def self_test() -> int:
         ("fake PII email", "contact mattseegobin@gmail.com now", "personal-email"),
         ("fake PII username", r"home = C:\Users\MattS\docs", "personal-username"),
         ("fake PII hostname", "host MATT-MINI ready", "personal-hostname"),
+        ("fake PII hostname mixed-case", "host Matt-Mini ready", "personal-hostname"),
         ("fake PII LAN IP", "judge at http://192.168.2.11:8013", "home-lan-ip"),
+        ("fake PII LAN IP generic subnet", "judge at http://192.168.2.77:8013", "home-lan-ip"),
+        ("fake PII MAC prefix", "peer 74:56:3c:49:b6:d5 ready", "home-mac-prefix"),
         ("dummy test key accepted", "sk-dkr-test-valid-key-0123456789", None),
         ("aws docs example accepted", "AKIAIOSFODNN7EXAMPLE", None),
         ("short fixture accepted", 'CLIENT_KEY = "sk-dkr-audio"', None),

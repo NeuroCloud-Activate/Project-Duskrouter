@@ -74,6 +74,10 @@ sneak it past the check.
 | personal hostname | `<host>` |
 | home LAN IP (server host) | `192.168.1.10` |
 | home LAN IP (this PC) | `192.168.1.20` |
+| home LAN IP (schema/test host) | `192.168.1.30` |
+| home LAN phone host | `192.168.1.50` |
+| home LAN generic (personal /24) | `192.168.1.x` |
+| home MAC address | `<mac-1>` / `<mac-2>` |
 | home public IP | `<public-ip>` |
 
 Apply replacements byte-for-byte across code, tests, and docs together so

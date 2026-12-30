@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 const HOOK_SHA: &str = "77366a44a870da4cf74ae8671e1fa83f37bd58df85286296316e3dc3fae6a480";
-const SEARCH_SHA: &str = "e0aac7af0a3e4bc37c02f79b22320112a8bcdf68c55f0253c6f165ffeeb7b143";
+const SEARCH_SHA: &str = "6a5d65a2469ff8c7eecdd78eac3e2a2c95a0c55d1d15438ab0219ae6a39fc839";
 const HELDOUT_SHA: &str = "96ffd958e1b933a3c1d588a94088769b4f3c287783476fde117b39b2c12479b9";
 
 fn sha256_hex(bytes: &[u8]) -> String {

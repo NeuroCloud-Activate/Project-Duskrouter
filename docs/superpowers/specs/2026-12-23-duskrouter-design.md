@@ -152,7 +152,7 @@ A **connection** = one named upstream (`id` = ref `provider`). v1 uses **API key
 | `gemini` | Gemini OpenAI-compatible base | `x-goog-api-key` | none |
 | `nvidia` | NVIDIA NIM base | `nvapi-…` | none |
 | `cloudflare` | Workers AI / AI Gateway REST | account token | none |
-| `openai-compat` | any user base URL | optional key | none — Athena `http://192.168.2.12:8090/v1`, llama.cpp |
+| `openai-compat` | any user base URL | optional key | none — Athena `http://192.168.1.30:8090/v1`, llama.cpp |
 
 ### 5.1 `claude-agent/*` never fronted; HTTP Claude allowed
 

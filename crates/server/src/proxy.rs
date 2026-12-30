@@ -8487,7 +8487,7 @@ mod tests {
             h.insert("host", HeaderValue::from_str(host).unwrap());
             host_allowed(&h, &config)
         };
-        assert!(allowed("192.168.2.50"), "LAN phone host must pass");
+        assert!(allowed("192.168.1.50"), "LAN phone host must pass");
         assert!(allowed("10.0.0.5:8080"), "10/8 with port must pass");
         assert!(allowed("172.20.1.2"), "172.16/12 must pass");
         assert!(allowed("100.64.0.1"), "100.64/10 must pass");
