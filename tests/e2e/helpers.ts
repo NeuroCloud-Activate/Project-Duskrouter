@@ -6,9 +6,9 @@ import { expect, type Page } from "@playwright/test";
  * Shared helpers for the DuskRouter e2e suite.
  *
  * Auth model (verified against crates/server/src/auth.rs + api.rs):
- *  - Bootstrap: one-time token at `<data>/setup-token` →
- *    `POST /api/auth/bootstrap {token, username, password}` sets the admin
- *    password and returns the master key once.
+ *  - Bootstrap: `POST /api/auth/bootstrap {username, password}` sets
+ *    the admin password (no token; closes once an admin exists) and
+ *    returns the master key once.
  *  - Login: `POST /api/auth/login {username, password}` → sets
  *    `duskrouter_session` + `duskrouter_csrf` cookies; the CSRF
  *    token is also readable from the cookie jar / `GET /api/keys`.

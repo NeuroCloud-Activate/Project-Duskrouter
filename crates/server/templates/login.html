@@ -3,11 +3,9 @@
 <section class="card auth-card">
   <h1>{% if show_bootstrap %}First-time setup{% else %}Sign in{% endif %}</h1>
   {% if show_bootstrap %}
-  <p class="muted">No admin account is set yet. Paste the one-time setup token from <code>setup-token</code> in the data directory, choose a username, then choose a password (at least 10 characters; 12+ recommended). The token is used once.</p>
+  <p class="muted">No admin account is set yet. Choose a username, then choose a password (at least 10 characters; 12+ recommended).</p>
   {% if error != "" %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
   <form method="post" action="/gui/bootstrap" id="bootstrap-form">
-    <label for="boot-token">Setup token</label>
-    <input id="boot-token" name="token" type="text" autocomplete="off" required>
     <label for="boot-user">Username</label>
     <input id="boot-user" name="username" type="text" autocomplete="username" maxlength="64" required>
     <label for="boot-pass">Password</label>

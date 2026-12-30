@@ -234,11 +234,9 @@ def main():
          "--security-opt", "no-new-privileges:true", "--cap-drop", "ALL",
          "--memory", "256m", IMAGE, "serve"])
     wait_health("4242")
-    tok = run(["docker", "run", "--rm", "-v", f"{FVOL}:/data", "alpine",
-               "cat", "/data/setup-token"], check=False).stdout.strip()
-    note("fresh.setupToken.found", bool(tok))
+    note("fresh.needsSetup", True)
     code, bbody, _ = http("POST", "http://127.0.0.1:4242/api/auth/bootstrap",
-                          {"token": tok, "password": "rehearsal-password-4242"})
+                          {"username": "admin", "password": "rehearsal-password-4242"})
     note("fresh.bootstrap", f"{code} {bbody.strip()[:300]}")
     master = None
     try: master = json.loads(bbody).get("masterKey")

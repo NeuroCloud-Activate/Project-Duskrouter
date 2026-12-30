@@ -2181,21 +2181,18 @@ pub async fn bootstrap(
     let Some(s) = svc(&state) else {
         return no_auth();
     };
-    // Per-client throttle like login: without it an internet attacker
-    // could burn the global attempt budget during first-run setup and
-    // lock out the legitimate operator for 60s windows.
+    // Per-client login throttle, same as sign-in.
     let retry = s.login_retry_after_s(&client);
     if retry > 0 {
         let mut resp = err(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
-            "too many bootstrap attempts; try again later",
+            "too many failed attempts; try again later",
         );
         resp.headers_mut()
             .insert("retry-after", HeaderValue::from_str(&retry.to_string()).unwrap());
         return resp;
     }
-    let token = r.body.get("token").and_then(Value::as_str).unwrap_or("");
     let username = r.body.get("username").and_then(Value::as_str).unwrap_or("");
     let password = r.body.get("password").and_then(Value::as_str).unwrap_or("");
     if let Err(e) = crate::auth::validate_username(username) {
@@ -2205,10 +2202,9 @@ pub async fn bootstrap(
         return err(StatusCode::BAD_REQUEST, "invalid_request", "password must be at least 10 characters");
     }
     let s2 = Arc::clone(&s);
-    let token = token.to_string();
     let username = username.to_string();
     let password = password.to_string();
-    let result = tokio::task::spawn_blocking(move || s2.bootstrap(&token, &username, &password)).await;
+    let result = tokio::task::spawn_blocking(move || s2.bootstrap(&username, &password)).await;
     match result {
         Ok(Ok(master)) => {
             let fake_req = {
@@ -2245,27 +2241,6 @@ pub async fn bootstrap(
             resp
         }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "bootstrap task failed"),
-    }
-}
-
-/// C4 recovery: mint a fresh setup token. Master/GUI-admin only (the
-/// `/api` middleware requires master/GUI for undeclared routes, and we
-/// re-check here). Returns the token once in the JSON body; the file
-/// `<data>/setup-token` is the durable copy.
-pub async fn regenerate_setup_token(
-    state: axum::extract::State<crate::AppState>,
-    req: Request<Body>,
-) -> Response {
-    let r = cx(req).await;
-    if !r.identity.is_master_or_gui() {
-        return forbid_master_only();
-    }
-    let Some(s) = svc(&state) else {
-        return no_auth();
-    };
-    match s.regenerate_setup_token() {
-        Ok(token) => ok(json!({"ok": true, "setupToken": token})),
-        Err(e) => err(StatusCode::BAD_REQUEST, "invalid_request", e),
     }
 }
 
@@ -6526,7 +6501,7 @@ add("/api/jev/recal/revert", "post", op("Revert last approved Jev recalibration 
 
     add("/api/auth/login", "post", op("Admin password login -> session cookie", "auth", vec![], true));
     add("/api/auth/logout", "post", op("Destroy GUI session", "auth", vec![], false));
-    add("/api/auth/bootstrap", "post", op("First-run bootstrap with setup token + admin password", "auth", vec![], true));
+    add("/api/auth/bootstrap", "post", op("First-run bootstrap with admin username + password", "auth", vec![], true));
     add("/api/auth/password", "post", op("Change admin password", "auth", vec![], true));
 
     add("/api/backup", "get", op("Export config (+secrets only with includeSecrets and confirmation)", "backup", vec![], false));
@@ -6592,8 +6567,7 @@ pub fn routes() -> Router<crate::AppState> {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/bootstrap", post(bootstrap))
-        .route("/api/auth/setup-token/regenerate", post(regenerate_setup_token))
-        .route("/api/auth/password", post(change_password))
+                .route("/api/auth/password", post(change_password))
         .route("/api/setup/status", get(setup_status))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/rotate-master", post(rotate_master_key))
@@ -6677,8 +6651,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = crate::AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let master = svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         (dir, state, master)
     }
 
@@ -7256,34 +7229,24 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         handle.abort();
     }
 
-    // T27 (plan Task 22): one-time bootstrap token + session cookie.
+    // First-run bootstrap (username + password only) + session cookie;
+    // the removed regenerate route must 404.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bootstrap_one_time_token_and_session_cookie() {
+    async fn bootstrap_without_token_and_session_cookie() {
         let dir = tempfile::TempDir::new().unwrap();
         let state = crate::AppState::new().with_data_dir(dir.path().to_path_buf());
-        let token_path = dir.path().join("setup-token");
-        let token = std::fs::read_to_string(&token_path).unwrap();
-        let token = token.trim().to_string();
-        assert!(token.len() >= 32, ">=128-bit token hex");
         let (base, handle) = spawn(state.clone()).await;
         let cli = client();
 
         let resp = cli.get(format!("{base}/api/setup/status")).send().await.unwrap();
         assert_eq!(resp.json::<Value>().await.unwrap()["needsSetup"], true);
 
-        // Wrong token → 403.
-        let resp = cli
-            .post(format!("{base}/api/auth/bootstrap"))
-            .json(&json!({"token": "wrong-token", "username": "admin", "password": "test-password-123"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 403);
+        // (Regenerate-route absence is asserted below with the master key.)
 
-        // Correct token once → master shown once + session cookie.
+        // Bootstrap with {username, password} only -> master + session cookie.
         let resp = cli
             .post(format!("{base}/api/auth/bootstrap"))
-            .json(&json!({"token": token, "username": "admin", "password": "test-password-123"}))
+            .json(&json!({"username": "admin", "password": "test-password-123"}))
             .send()
             .await
             .unwrap();
@@ -7299,12 +7262,11 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         assert!(master.starts_with("sk-dkr-admin-"));
         assert!(set_cookies.iter().any(|c| c.contains("HttpOnly") && c.contains("SameSite=Lax")), "{set_cookies:?}");
         assert!(set_cookies.iter().all(|c| !c.contains("Secure")), "no Secure on plain HTTP: {set_cookies:?}");
-        assert!(!token_path.exists(), "token file deleted on use");
 
-        // Reuse → 403, even with the right password.
+        // Second bootstrap attempt is refused (already bootstrapped).
         let resp = cli
             .post(format!("{base}/api/auth/bootstrap"))
-            .json(&json!({"token": token, "username": "admin", "password": "test-password-123"}))
+            .json(&json!({"username": "admin", "password": "test-password-123"}))
             .send()
             .await
             .unwrap();
@@ -7321,6 +7283,15 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
+
+        // Removed regenerate route: authenticated request gets 404.
+        let resp = cli
+            .post(format!("{base}/api/auth/setup-token/regenerate"))
+            .bearer_auth(master)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "regenerate route removed");
 
         handle.abort();
     }
@@ -7721,7 +7692,6 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
             "secrets": {
                 "adminPasswordHash": "$argon2id$evil",
                 "masterKeyHash": "evilhash",
-                "setupTokenHash": "eviltoken",
                 "providerKeys": {"np": "sk-provider-restored-1"}
             },
             "keys": [{"id": "k-evil", "name": "evil"}]
@@ -8014,8 +7984,7 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
 
     fn b21_state_with_store(dir: &std::path::Path, store: std::sync::Arc<crate::store::Store>) -> (crate::AppState, String) {
         let svc = AuthService::open(dir.to_path_buf(), store).unwrap();
-        let token = std::fs::read_to_string(dir.join("setup-token")).unwrap();
-        let master = svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         (crate::AppState::new().with_auth_service(svc), master)
     }
 
@@ -10163,7 +10132,6 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         let mut plain: Value = crate::jev::backup_secrets::decrypt_backup_secrets(&bundle["secrets"], "master-export-pw-456").unwrap();
         plain["adminPasswordHash"] = json!("$argon2id$evil-hash");
         plain["masterKeyHash"] = json!("evil-master-hash");
-        plain["setupTokenHash"] = json!("evil-setup-token");
         bundle["secrets"] = crate::jev::backup_secrets::encrypt_backup_secrets(&plain, "master-export-pw-456").unwrap();
         bundle["keys"] = json!([{"id": "k-evil", "key": "sk-dkr-evil"}]);
         bundle["virtualKeys"] = json!([{"id": "k-evil-2"}]);

@@ -57,8 +57,7 @@ try {
     Write-Host "sign-out hidden pre-bootstrap OK"
 
     # --- bootstrap: create master ---
-    $token = (Get-Content (Join-Path $dataDir "setup-token") -Raw).Trim()
-    $master = Invoke-RestMethod -Uri "$base/api/auth/bootstrap" -Method Post -ContentType "application/json" -Body (@{ token = $token; username = "admin"; password = "test-password-123" } | ConvertTo-Json)
+    $master = Invoke-RestMethod -Uri "$base/api/auth/bootstrap" -Method Post -ContentType "application/json" -Body (@{ username = "admin"; password = "test-password-123" } | ConvertTo-Json)
     $masterKey = $master.masterKey
     if (-not $masterKey) { $masterKey = $master.key }
     Write-Host ("bootstrap OK (master …" + ($masterKey.Substring([Math]::Max(0,$masterKey.Length-4))) + ")")

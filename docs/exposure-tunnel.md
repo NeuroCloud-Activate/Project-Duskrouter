@@ -177,9 +177,6 @@ server) is documented only as UI fields — verify once in the UI.
   (`mcp.rs:435-439`), so a `publicHost` change needs
   `docker compose restart` before `/mcp` accepts the new hostname.
   `/gui` and `/v1` read `publicHost` fresh and need no restart.
-- **First-boot setup token:** read it once from `/data/setup-token`
-  (0600) in the data volume (`docker run --rm -v duskrouter-data:/data
-  alpine cat /data/setup-token`); it is never printed to the logs.
 - **Never log** `Authorization` or `CF-Access-Client-Secret` values.
 - **Do not** build an OAuth authorization server or RFC 9728 metadata
   into DuskRouter for this setup — spec-optional; clients run

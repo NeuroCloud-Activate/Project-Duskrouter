@@ -382,8 +382,7 @@ async fn recal_api_status_proposal_approve_revert() {
     let dir = tempfile::TempDir::new().unwrap();
     let state = duskrouter_server::AppState::new().with_data_dir(dir.path().to_path_buf());
     let svc = state.auth_service().unwrap().clone();
-    let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-    let master = svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+    let master = svc.bootstrap("admin", "test-password-123").unwrap();
     for i in 0..40 {
         seed_decision(&svc, i, if i % 5 == 0 { 0 } else { 1 }, i % 5 == 0);
     }

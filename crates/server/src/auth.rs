@@ -10,9 +10,8 @@
 //! - Master admin key `sk-dkr-admin-…`: generated at first-run
 //!   setup, shown once, SHA-256 stored (in `secrets.json`), rotatable
 //!   by the master key or a GUI admin session only.
-//! - Bootstrap: one-time token at `<data>/setup-token` (single-use,
-//!   ≥128-bit random, at most
-//!   5 attempts, deleted on use, generic failure thereafter.
+//! - Bootstrap: first-run setup with username + password only
+//!   (no token). Once an admin exists, bootstrap is closed.
 //! - Sessions: 12 h idle expiry; cookie `HttpOnly; SameSite=Lax`
 //!   (`Secure` only when the request arrived over HTTPS).
 //! - Login rate limit: 5 failures/min per client + `Retry-After`.
@@ -50,7 +49,6 @@ pub const CSRF_COOKIE: &str = "csrf";
 pub const SESSION_IDLE_MS: i64 = 12 * 60 * 60 * 1000;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_MAX_FAILURES: usize = 5;
-const BOOTSTRAP_MAX_ATTEMPTS: i64 = 5;
 const LOGIN_GLOBAL_MAX_FAILURES: usize = 30;
 const BEARER_MAX_FAILURES: usize = 5;
 const BEARER_GLOBAL_MAX_FAILURES: usize = 30;
@@ -59,9 +57,6 @@ const BEARER_GLOBAL_MAX_FAILURES: usize = 30;
 /// `bearer_retry_after_s_capped` so the shared 30/60s guard
 /// (`BEARER_MAX_FAILURES`) stays as the plain helper's default.
 pub const BEARER_SURFACE_MAX_FAILURES: usize = 5;
-/// After BOOTSTRAP_MAX_ATTEMPTS failures the setup token locks for this
-/// long instead of bricking forever (C4). Tests backdate the deadline.
-const BOOTSTRAP_LOCK_MS: i64 = 60_000;
 /// Absolute session lifetime regardless of activity (I3).
 const SESSION_ABSOLUTE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const SECURE_COOKIES_ENV: &str = "DUSKROUTER_SECURE_COOKIES";
@@ -740,10 +735,8 @@ fn save_secrets(dir: &Path, secrets: &Value) -> Result<(), String> {
 
 impl AuthService {
     /// Open over `dir` (secrets) + `store` (keys/profiles/budgets).
-    /// On first run (no admin password) a one-time bootstrap token is
-    /// written to `<dir>/setup-token` (0600); its SHA-256 is stored in
-    /// `secrets.json`. The token is never logged — operators read the
-    /// file itself once at first boot (see the runbook).
+    /// On first run (no admin password) `needs_setup()` is true and
+    /// the GUI/API offer username + password setup directly.
     pub fn open(dir: PathBuf, store: Arc<Store>) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("create data dir: {e}"))?;
         let keys = Arc::new(KeyStore::open(Arc::clone(&store))?);
@@ -761,7 +754,6 @@ impl AuthService {
             bearer_failures: Mutex::new(HashMap::new()),
             inner_csrf: random_hex(32),
         });
-        svc.ensure_bootstrap_token()?;
         Ok(svc)
     }
 
@@ -818,108 +810,16 @@ impl AuthService {
         })
     }
 
-    fn ensure_bootstrap_token(&self) -> Result<(), String> {
-        if !self.needs_setup() {
-            return Ok(());
-        }
-        let existing = self.with_secrets(|s| {
-            s.get("setupTokenHash")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-        if existing.is_some() {
-            return Ok(());
-        }
-        let token = random_hex(32); // 256-bit, ≥128-bit floor
-        let path = self.data_dir.join("setup-token");
-        std::fs::write(&path, format!("{token}\n")).map_err(|e| format!("write setup token: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-                warn_best_effort("chmod setup token", &path, &e);
-            }
-        }
-        self.with_secrets(|s| {
-            s.insert("setupTokenHash".to_string(), json!(hash_token(&token)));
-            s.insert("setupAttempts".to_string(), json!(0));
-        });
-        if let Err(e) = self.persist() {
-            tracing::warn!(path = %path.display(), "setup token persist failed: {e}");
-            return Err(e);
-        }
-        tracing::info!(path = %path.display(), "setup token written (path only; contents never logged)");
-        Ok(())
-    }
-
-    /// One-time bootstrap: correct token (once) + password ≥10 chars
-    /// sets the admin password, generates the master key (returned
-    /// once), and deletes the token. Every failure is the same error.
-    pub fn bootstrap(&self, token: &str, username: &str, password: &str) -> Result<String, String> {
+    /// First-run bootstrap: username + password (>=10 chars) sets the
+    /// admin password and generates the master key (returned once).
+    /// No token is involved; bootstrap closes once an admin exists.
+    pub fn bootstrap(&self, username: &str, password: &str) -> Result<String, String> {
         let username = validate_username(username)?;
         if password.chars().count() < 10 {
             return Err("password must be at least 10 characters".to_string());
         }
         if !self.needs_setup() {
             return Err("already bootstrapped".to_string());
-        }
-        let (stored_hash, attempts, locked_until_ms) = self.with_secrets(|s| {
-            (
-                s.get("setupTokenHash").and_then(Value::as_str).map(str::to_string),
-                s.get("setupAttempts").and_then(Value::as_i64).unwrap_or(0),
-                s.get("setupLockedUntilMs").and_then(Value::as_i64).unwrap_or(0),
-            )
-        });
-        let Some(stored_hash) = stored_hash else {
-            return Err("setup token not available".to_string());
-        };
-        let now_ms = crate::keys::now_ms();
-        if locked_until_ms > now_ms {
-            return Err("bootstrap temporarily locked; try again later".to_string());
-        }
-        // C4: timed backoff, not permanent lockout. Once the lock has
-        // expired the failed-attempt budget resets so the correct token
-        // works again (or a fresh budget of attempts applies).
-        let attempts = if attempts >= BOOTSTRAP_MAX_ATTEMPTS {
-            self.with_secrets(|s| {
-                s.insert("setupAttempts".to_string(), json!(0i64));
-                s.remove("setupLockedUntilMs");
-            });
-            if let Err(e) = self.persist() {
-                let p = self.data_dir.join("secrets.json");
-                tracing::warn!(path = %p.display(), "persist after bootstrap backoff reset failed: {e}");
-            }
-            tracing::warn!("bootstrap backoff expired; setup attempt budget reset");
-            0
-        } else {
-            attempts
-        };
-        if !token_matches_hash(token.trim(), &stored_hash) {
-            let next = attempts + 1;
-            self.with_secrets(|s| {
-                s.insert("setupAttempts".to_string(), json!(next));
-                if next >= BOOTSTRAP_MAX_ATTEMPTS {
-                    s.insert("setupLockedUntilMs".to_string(), json!(now_ms + BOOTSTRAP_LOCK_MS));
-                }
-            });
-            if let Err(e) = self.persist() {
-                let p = self.data_dir.join("secrets.json");
-                tracing::warn!(path = %p.display(), "persist after failed bootstrap attempt failed: {e}");
-            }
-            if next >= BOOTSTRAP_MAX_ATTEMPTS {
-                tracing::error!("bootstrap attempts exhausted; setup token locked for 60s (timed backoff, not permanent)");
-            }
-            return Err("invalid setup token".to_string());
-        }
-        // Consume the token before any other step so reuse fails.
-        self.with_secrets(|s| {
-            s.remove("setupTokenHash");
-            s.remove("setupAttempts");
-            s.remove("setupLockedUntilMs");
-        });
-        if let Err(e) = std::fs::remove_file(self.data_dir.join("setup-token")) {
-            let p = self.data_dir.join("setup-token");
-            warn_best_effort("remove used setup token", &p, &e);
         }
         let phc = hash_password(password)?;
         let master = generate_master_key();
@@ -930,32 +830,6 @@ impl AuthService {
         });
         self.persist()?;
         Ok(master)
-    }
-
-    /// Mint a fresh setup token (C4 recovery path). Callers must gate
-    /// this behind master/GUI-admin auth. Returns the plaintext once.
-    pub fn regenerate_setup_token(&self) -> Result<String, String> {
-        if !self.needs_setup() {
-            return Err("already bootstrapped".to_string());
-        }
-        let token = random_hex(32);
-        let path = self.data_dir.join("setup-token");
-        std::fs::write(&path, format!("{token}\n")).map_err(|e| format!("write setup token: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-                warn_best_effort("chmod regenerated setup token", &path, &e);
-            }
-        }
-        self.with_secrets(|s| {
-            s.insert("setupTokenHash".to_string(), json!(hash_token(&token)));
-            s.insert("setupAttempts".to_string(), json!(0i64));
-            s.remove("setupLockedUntilMs");
-        });
-        self.persist()?;
-        tracing::warn!(path = %path.display(), "setup token regenerated (path only; contents never logged)");
-        Ok(token)
     }
 
     pub fn set_master_hash(&self, hash_hex: &str) -> Result<(), String> {
@@ -1027,38 +901,18 @@ impl AuthService {
     }
 
     /// `reset-login` recovery: drop the admin username + password so
-    /// the next boot re-arms first-run setup, and mint a fresh
-    /// one-time setup token (written to `<data>/setup-token`, path
-    /// only in the log — the caller prints the path, never the token).
+    /// the next boot re-arms first-run setup (no token minted).
     /// Provider keys and the master key hash are kept. All live
-    /// sessions die. Idempotent: safe on an install that never
-    /// completed setup (it just mints a fresh token).
-    pub fn reset_admin_login(&self) -> Result<PathBuf, String> {
+    /// sessions die. Idempotent on an install that never completed setup.
+    pub fn reset_admin_login(&self) -> Result<(), String> {
         self.with_secrets(|s| {
             s.remove("adminUsername");
             s.remove("adminPasswordHash");
-            s.remove("setupTokenHash");
-            s.remove("setupAttempts");
-            s.remove("setupLockedUntilMs");
-        });
-        let token = random_hex(32);
-        let path = self.data_dir.join("setup-token");
-        std::fs::write(&path, format!("{token}\n")).map_err(|e| format!("write setup token: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-                warn_best_effort("chmod reset setup token", &path, &e);
-            }
-        }
-        self.with_secrets(|s| {
-            s.insert("setupTokenHash".to_string(), json!(hash_token(&token)));
-            s.insert("setupAttempts".to_string(), json!(0i64));
         });
         self.persist()?;
         self.sessions.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        tracing::warn!(path = %path.display(), "admin login reset; setup token written (path only; contents never logged)");
-        Ok(path)
+        tracing::warn!("admin login reset; first-run setup re-armed");
+        Ok(())
     }
 
     pub async fn change_admin_login(
@@ -1387,22 +1241,21 @@ impl AuthService {
         self.secrets.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Restore secrets: provider keys merge; admin password, master
-    /// key hash and setup token from the bundle are always dropped.
+    /// Restore secrets: provider keys merge; admin password and master
+    /// key hash from the bundle are always dropped.
     /// Returns the names of dropped identity fields.
     pub fn import_secrets(&self, imported: &Value) -> Vec<&'static str> {
         let mut dropped = Vec::new();
         let Some(obj) = imported.as_object() else {
             return dropped;
         };
-        for field in ["adminUsername", "adminPasswordHash", "masterKeyHash", "setupTokenHash", "setupAttempts"] {
+        for field in ["adminUsername", "adminPasswordHash", "masterKeyHash"] {
             if obj.contains_key(field) {
                 dropped.push(match field {
                     "adminUsername" => "adminUsername",
                     "adminPasswordHash" => "adminPasswordHash",
                     "masterKeyHash" => "masterKeyHash",
-                    "setupTokenHash" => "setupTokenHash",
-                    _ => "setupAttempts",
+                    _ => "adminPasswordHash",
                 });
             }
         }
@@ -1888,12 +1741,22 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
+    async fn bootstrap_without_token_succeeds_and_creates_no_setup_token_file() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
+        let master = svc.bootstrap("admin", "correct horse battery").unwrap();
+        assert!(!master.is_empty());
+        assert!(!svc.needs_setup());
+        assert!(!dir.path().join("setup-token").exists());
+    }
+
+    #[tokio::test]
     async fn username_login_wrong_user_and_wrong_password_same_result() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        svc.bootstrap(token.trim(), "Matt", "correct horse battery").unwrap();
+        svc.bootstrap("Matt", "correct horse battery").unwrap();
         assert_eq!(svc.admin_username().as_deref(), Some("Matt"));
         // Username comparison is case-insensitive, whitespace-trimmed.
         assert!(svc.verify_login("matt", "correct horse battery").await);
@@ -1909,19 +1772,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        svc.bootstrap(token.trim(), "Matt", "correct horse battery").unwrap();
-        let token_path = svc.reset_admin_login().unwrap();
+        svc.bootstrap("Matt", "correct horse battery").unwrap();
+        svc.reset_admin_login().unwrap();
         assert!(svc.needs_setup());
         assert!(svc.admin_username().is_none());
-        let fresh = std::fs::read_to_string(&token_path).unwrap();
-        let fresh = fresh.trim().to_string();
         // Old credentials are dead; the master key hash survives the
         // reset itself (reset only drops username+password), and
         // re-bootstrap then mints a fresh master key as first-run
         // setup always has.
         assert!(!svc.verify_login("Matt", "correct horse battery").await);
-        let master_after = svc.bootstrap(&fresh, "Boss", "a brand new password").unwrap();
+        let master_after = svc.bootstrap("Boss", "a brand new password").unwrap();
         assert!(svc.verify_master_token(&master_after));
         assert!(svc.verify_login("boss", "a brand new password").await);
     }
@@ -2009,88 +1869,6 @@ mod tests {
     }
 
     #[test]
-    fn first_boot_log_line_never_contains_setup_token() {
-        use tracing::Level;
-        use tracing_subscriber::fmt::format::FmtSpan;
-        use tracing_subscriber::fmt::MakeWriter;
-
-        // The global default is installed once for the whole test
-        // binary and the first-boot `info!` callsite's interest is
-        // cached against whichever subscriber runs first, so a
-        // per-test buffer behind a scoped `with_default` captures
-        // nothing whenever another test installs the global first
-        // (the parallel-load flake). Fix: the writer appends to a
-        // process-static buffer shared by BOTH the scoped and the
-        // global subscriber, and this test clears it first — every
-        // subscriber shape then lands in the same place.
-        static CAPTURED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-        #[derive(Clone)]
-        struct BufferWriter;
-        impl std::io::Write for BufferWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                CAPTURED
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> MakeWriter<'a> for BufferWriter {
-            type Writer = BufferWriter;
-            fn make_writer(&'a self) -> Self::Writer {
-                BufferWriter
-            }
-        }
-
-        let dir = TempDir::new().unwrap();
-        let store = Arc::new(Store::open(dir.path()).unwrap());
-        static GLOBAL_INIT: std::sync::Once = std::sync::Once::new();
-        CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(Level::TRACE)
-            .with_span_events(FmtSpan::NONE)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(BufferWriter)
-            .finish();
-        GLOBAL_INIT.call_once(|| {
-            let global = tracing_subscriber::fmt()
-                .with_max_level(Level::TRACE)
-                .with_span_events(FmtSpan::NONE)
-                .with_ansi(false)
-                .without_time()
-                .with_writer(BufferWriter)
-                .finish();
-            let _ = tracing::subscriber::set_global_default(global);
-        });
-        let svc = tracing::subscriber::with_default(subscriber, || {
-            AuthService::open(dir.path().to_path_buf(), Arc::clone(&store)).unwrap()
-        });
-        let log_output = String::from_utf8(
-            CAPTURED.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-        )
-        .unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token"))
-            .unwrap()
-            .trim()
-            .to_string();
-        assert!(
-            log_output.contains(&dir.path().join("setup-token").display().to_string()),
-            "first-boot log must name the setup-token path; log: {log_output}"
-        );
-        assert!(
-            !log_output.contains(&token),
-            "first-boot log must never contain the setup token value; log: {log_output}"
-        );
-        assert!(svc.needs_setup());
-        drop(svc);
-        store.shutdown().unwrap();
-    }
-
-    #[test]
     fn missing_secrets_file_means_first_run_setup() {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
@@ -2152,38 +1930,6 @@ mod tests {
         }
         assert!(svc.session(&id).is_none(), "absolute-cap session evicted");
         store.shutdown().unwrap();
-    }
-
-    #[test]
-    fn sec3_bootstrap_backoff_recovers_and_regenerate_resets_attempts() {
-        let dir = TempDir::new().unwrap();
-        let store = Arc::new(Store::open(dir.path()).unwrap());
-        let svc = AuthService::open(dir.path().to_path_buf(), Arc::clone(&store)).unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let token = token.trim().to_string();
-        for _ in 0..BOOTSTRAP_MAX_ATTEMPTS {
-            assert!(svc.bootstrap("wrong-token-value", "admin", "test-password-123").is_err());
-        }
-        assert!(svc.bootstrap(&token, "admin", "test-password-123").is_err(), "backoff must refuse immediately");
-        svc.with_secrets(|s| {
-            s.insert("setupLockedUntilMs".to_string(), json!(0i64));
-        });
-        let _ = svc.persist();
-        assert!(svc.bootstrap(&token, "admin", "test-password-123").is_ok(), "correct token succeeds after backoff window");
-        store.shutdown().unwrap();
-
-        let dir2 = TempDir::new().unwrap();
-        let store2 = Arc::new(Store::open(dir2.path()).unwrap());
-        let svc2 = AuthService::open(dir2.path().to_path_buf(), Arc::clone(&store2)).unwrap();
-        for _ in 0..BOOTSTRAP_MAX_ATTEMPTS {
-            assert!(svc2.bootstrap("nope-wrong-token", "admin", "test-password-123").is_err());
-        }
-        let fresh = svc2.regenerate_setup_token().unwrap();
-        assert!(!fresh.is_empty());
-        let on_disk = std::fs::read_to_string(dir2.path().join("setup-token")).unwrap();
-        assert_eq!(on_disk.trim(), fresh);
-        assert!(svc2.bootstrap(&fresh, "admin", "test-password-123").is_ok(), "regenerated token bootstraps");
-        store2.shutdown().unwrap();
     }
 
     #[test]
@@ -2332,8 +2078,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+        svc.bootstrap("admin", "test-password-123").unwrap();
         // Two distinct clients behind the same Docker bridge peer,
         // distinguished only by XFF (tunnel/proxy path).
         let bridge: std::net::SocketAddr = "172.17.0.1:5000".parse().unwrap();

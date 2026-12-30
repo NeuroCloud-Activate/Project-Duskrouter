@@ -104,8 +104,7 @@ async fn readyz_reflects_real_setup_state() {
     before.text().await.unwrap();
 
     let svc = state.auth_service().unwrap();
-    let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-    svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+    svc.bootstrap("admin", "test-password-123").unwrap();
 
     let after = client
         .get(format!("http://{addr}/readyz"))

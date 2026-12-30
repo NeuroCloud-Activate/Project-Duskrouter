@@ -714,13 +714,10 @@ async function main() {
   }, { label: 'duskrouter /healthz', timeoutMs: 60000 });
   record('setup: DuskRouter /healthz 200', true, '');
 
-  // bootstrap: first-run setup token -> master key (plaintext shown once)
-  const tokenPath = path.join(DR_DATA, 'setup-token');
-  await poll(async () => fs.existsSync(tokenPath), { label: 'setup-token file', timeoutMs: 30000 });
-  const setupToken = fs.readFileSync(tokenPath, 'utf8').trim();
+  // bootstrap: username + password -> master key (plaintext shown once)
   const boot = await httpReq({
     port: DR_PORT, method: 'POST', path: '/api/auth/bootstrap',
-    body: { token: setupToken, password: 'b29-e2e-admin-pw-1' },
+    body: { username: 'admin', password: 'b29-e2e-admin-pw-1' },
   });
   let masterKey = '';
   try { masterKey = JSON.parse(boot.body).masterKey || ''; } catch {}

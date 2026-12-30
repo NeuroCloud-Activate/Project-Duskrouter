@@ -856,7 +856,7 @@ impl AppState {
     }
 
     /// Open the SQLite store + auth service inside `dir`
-    /// (`secrets.json`, `setup-token`, `config.json` live there).
+    /// (`secrets.json`, `config.json` live there).
     /// On failure the state is returned unchanged in legacy/test
     /// mode — EXCEPT the production binary path: see
     /// [`with_data_dir_required`], which refuses to serve unauthenticated.
@@ -1627,8 +1627,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let _master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let _master = svc.bootstrap("admin", "test-password-123").unwrap();
         let (sid, _csrf) = svc.create_session();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1659,8 +1658,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1734,8 +1732,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         svc.set_provider_key("testconn", Some(SEEDED)).unwrap();
         state.set_config_value(json!({
             "duskrouter": {
@@ -1777,8 +1774,7 @@ mod tests {
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         state.set_config_value(json!({"duskrouter": {"publicHost": "router.example.com"}}));
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1805,8 +1801,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1848,8 +1843,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let _master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let _master = svc.bootstrap("admin", "test-password-123").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1906,8 +1900,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let master = svc.bootstrap("admin", "test-password-123").unwrap();
         state.set_config_value(json!({
             "duskrouter": {
                 "publicHost": "router.example.com",
@@ -1947,8 +1940,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        let _master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+        let _master = svc.bootstrap("admin", "test-password-123").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

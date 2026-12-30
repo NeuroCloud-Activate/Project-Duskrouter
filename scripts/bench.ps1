@@ -479,9 +479,8 @@ try {
   $darkProc.Refresh()
   $rssIdle = $darkProc.WorkingSet64
 
-  # Bootstrap admin (one-time token from data dir -> master key, shown once).
-  $token = (Get-Content (Join-Path $dataDir 'setup-token') -Raw).Trim()
-  $boot = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$darkPort/api/auth/bootstrap" -ContentType 'application/json' -Body (@{ token = $token; username = 'bench-admin'; password = 'bench-password-123' } | ConvertTo-Json) -TimeoutSec 20
+  # Bootstrap admin (username+password -> master key, shown once).
+  $boot = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$darkPort/api/auth/bootstrap" -ContentType 'application/json' -Body (@{ username = 'bench-admin'; password = 'bench-password-123' } | ConvertTo-Json) -TimeoutSec 20
   $master = ($boot.Content | ConvertFrom-Json).masterKey
   if (-not $master) { throw "bootstrap returned no masterKey" }
   # PUT bench config through the API so the in-memory ArcSwap snapshot carries it.

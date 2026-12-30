@@ -935,8 +935,7 @@ async fn startup_loads_custom_prices_and_settles_est_cost() {
 
     let state = duskrouter_server::AppState::new().with_data_dir(dir.path().to_path_buf());
     let svc = state.auth_service().expect("with_data_dir must wire auth + live engine");
-    let setup_token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-    let master = svc.bootstrap(setup_token.trim(), "admin", "test-password-123").unwrap();
+    let master = svc.bootstrap("admin", "test-password-123").unwrap();
     let store = svc.store().clone();
 
     // Startup must load prices by itself (background, non-blocking):

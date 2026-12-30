@@ -448,8 +448,7 @@ try {
   $darkProc.Refresh()
   $rssIdle = $darkProc.WorkingSet64
 
-  $token = (Get-Content (Join-Path $dataDir 'setup-token') -Raw).Trim()
-  $boot = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$darkPort/api/auth/bootstrap" -ContentType 'application/json' -Body (@{ token = $token; password = 'bench-password-123' } | ConvertTo-Json) -TimeoutSec 20
+  $boot = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$darkPort/api/auth/bootstrap" -ContentType 'application/json' -Body (@{ username = 'bench-admin'; password = 'bench-password-123' } | ConvertTo-Json) -TimeoutSec 20
   $master = ($boot.Content | ConvertFrom-Json).masterKey
   if (-not $master) { throw "bootstrap failed" }
   $putBody = $cfg

@@ -175,10 +175,9 @@ fn run_reset_login(data_dir: std::path::PathBuf) -> i32 {
         }
     };
     match svc.reset_admin_login() {
-        Ok(path) => {
+        Ok(()) => {
             println!(
-                "Admin login reset. Restart the server if it is running, then open the GUI sign-in page and complete first-time setup with the one-time setup token in: {}",
-                path.display()
+                "Admin login reset. Restart the server if it is running, then open the GUI sign-in page and complete first-time setup."
             );
             0
         }

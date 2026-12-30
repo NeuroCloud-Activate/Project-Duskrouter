@@ -53,8 +53,7 @@ fn keyed_state(config: Value) -> (tempfile::TempDir, duskrouter_server::AppState
     let dir = tempfile::TempDir::new().unwrap();
     let state = duskrouter_server::AppState::new().with_data_dir(dir.path().to_path_buf());
     let svc = state.auth_service().unwrap();
-    let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-    let master = svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+    let master = svc.bootstrap("admin", "test-password-123").unwrap();
     let ks = svc.keys().clone();
     let (_r, unrestricted) = ks.create_key("open", "Chat", None, None, "daily", "api").unwrap();
     let (_r, router_only) = ks

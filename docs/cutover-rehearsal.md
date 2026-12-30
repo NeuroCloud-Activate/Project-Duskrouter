@@ -36,7 +36,7 @@ The build runs the full workspace test suite inside the image; a red build stops
 
 ### 4. Bootstrap + provider + key (first run only)
 
-1. Open `http://127.0.0.1:4141/gui`. Paste the one-time **setup token** (`docker logs duskrouter` or the `/data/setup-token` file), set the admin password, and store the returned **master key** (`sk-dkr-admin-…`) — shown once.
+1. Open `http://127.0.0.1:4141/gui`. Set the admin username + password, and store the returned **master key** (`sk-dkr-admin-…`) — shown once.
 2. Add your providers (Settings → Models): OpenCode Go / Zen, Anthropic API key, and local ACP harnesses (Claude Code / Antigravity via one-click Connect), etc. (The removed gateway kind is no longer addable; see the banner above.) Test each connection live before trusting it.
 3. Build tier lines per router (Routers screen): `connectionId/model[#variant]` per line, Primary + Fallback 1–6. Leave routers in **shadow** for now.
 4. Create a **virtual key** for OpenCode (shown once; scope it to chat use). Keep the master key for admin/MCP.

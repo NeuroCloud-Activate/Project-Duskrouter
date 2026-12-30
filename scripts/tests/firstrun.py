@@ -80,8 +80,7 @@ try:
                 break
         except Exception:
             pass
-    token = open(os.path.join(WORK, "setup-token")).read().strip()
-    st, body, _ = req("/api/auth/bootstrap", {"token": token, "username": "firstrun", "password": "testpass-firstrun-1"})
+    st, body, _ = req("/api/auth/bootstrap", {"username": "firstrun", "password": "testpass-firstrun-1"})
     master = json.loads(body).get("masterKey") or json.loads(body).get("key")
     print("bootstrap", st, bool(master))
     st, _, url = req("/gui/login", {"username": "firstrun", "password": "testpass-firstrun-1"}, form=True)

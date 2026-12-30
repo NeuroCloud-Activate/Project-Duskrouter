@@ -1,5 +1,5 @@
 //! E2E walk of the first-run flow over HTTP with a temp data dir:
-//! setup-token bootstrap (username + password + confirm) -> API and
+//! username+password bootstrap (username + password + confirm) -> API and
 //! GUI login with username+password -> wrong username rejected with
 //! the same generic error -> `reset-login` re-arms setup -> create
 //! again with a new username. No live container or real data dir.
@@ -48,7 +48,7 @@ async fn first_run_create_login_wrong_user_reset_login_recreate() {
     let base = format!("http://{addr}");
     let http = client();
 
-    // First run: needs setup, token present in the temp data dir.
+    // First run: needs setup; no token file is ever created.
     let resp = http
         .get(format!("{base}/api/setup/status"))
         .send()
@@ -57,15 +57,11 @@ async fn first_run_create_login_wrong_user_reset_login_recreate() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["needsSetup"], true, "fresh install must need setup");
 
-    let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-    let token = token.trim().to_string();
-    assert!(token.len() >= 32, "setup token present");
 
     // Create the admin account over the API: username + password.
     let resp = http
         .post(format!("{base}/api/auth/bootstrap"))
         .json(&serde_json::json!({
-            "token": token,
             "username": "Matt",
             "password": "correct horse battery",
         }))
@@ -174,12 +170,9 @@ async fn first_run_create_login_wrong_user_reset_login_recreate() {
 
     // Recovery: reset-login drops the credentials and re-arms setup.
     let svc = state.auth_service().unwrap();
-    let token_path = svc.reset_admin_login().unwrap();
-    assert!(token_path.exists(), "reset writes a fresh setup token");
+    svc.reset_admin_login().unwrap();
     assert!(svc.needs_setup(), "reset re-arms first-run setup");
     assert!(svc.admin_username().is_none(), "reset drops the username");
-    let fresh_token = std::fs::read_to_string(&token_path).unwrap();
-    let fresh_token = fresh_token.trim().to_string();
 
     // Old credentials no longer work (setup incomplete -> login refused).
     let resp = http
@@ -191,10 +184,9 @@ async fn first_run_create_login_wrong_user_reset_login_recreate() {
     assert_eq!(resp.status().as_u16(), 403, "login refused while setup is pending again");
 
     // Create again with a new username via the GUI bootstrap form
-    // (token + username + password + confirm).
-    let form = format!(
-        "token={fresh_token}&username=Boss&password=new%20pass%20phrase&confirm_password=new%20pass%20phrase"
-    );
+    // (username + password + confirm).
+    let form =
+        "username=Boss&password=new%20pass%20phrase&confirm_password=new%20pass%20phrase";
     let resp = no_redirect
         .post(format!("{base}/gui/bootstrap"))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -236,8 +228,7 @@ async fn legacy_password_only_install_still_logs_in_until_reset() {
     let state = AppState::new().with_data_dir(dir.path().to_path_buf());
     {
         let svc = state.auth_service().unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+        svc.bootstrap("admin", "test-password-123").unwrap();
         // Simulate a legacy install: drop the stored username so only
         // the password hash remains (as written before this change).
         // secrets.json is now an AES-256-GCM envelope, so editing the

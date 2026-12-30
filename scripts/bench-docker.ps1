@@ -471,23 +471,8 @@ try {
   # Idle memory before bootstrap traffic.
   $memIdle = (& docker stats --no-stream --format '{{.MemUsage}}' $ContainerName 2>&1 | Out-String).Trim()
 
-  # ---- bootstrap admin (one-time token in volume -> master key) ----
-  # Token lives at /data/setup-token inside the throwaway volume. The
-  # distroless image has no shell/cat (exec fails rc127), so copy the
-  # file out host-side with `docker cp` (engine-side, no exec) and read
-  # it from disk. Token value is never printed.
-  $tokenFile = Join-Path $work 'setup-token.txt'
-  $token = $null
-  for ($i = 0; $i -lt 20; $i++) {
-    $null = (& docker cp "${ContainerName}:/data/setup-token" $tokenFile 2>&1 | Out-String)
-    if ($LASTEXITCODE -eq 0 -and (Test-Path $tokenFile)) {
-      $t = (Get-Content $tokenFile -Raw).Trim()
-      if ($t) { $token = $t; break }
-    }
-    Start-Sleep -Milliseconds 500
-  }
-  if (-not $token) { throw "could not read setup-token from throwaway container volume (docker cp)" }
-  $bootBody = @{ token = $token; username = 'bench-admin'; password = 'bench-password-123' } | ConvertTo-Json
+  # ---- bootstrap admin (username+password -> master key) ----
+  $bootBody = @{ username = 'bench-admin'; password = 'bench-password-123' } | ConvertTo-Json
   $boot = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$HostPort/api/auth/bootstrap" -ContentType 'application/json' -Body $bootBody -TimeoutSec 20
   $master = ($boot.Content | ConvertFrom-Json).masterKey
   if (-not $master) { throw "bootstrap returned no masterKey" }

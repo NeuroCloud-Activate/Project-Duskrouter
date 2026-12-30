@@ -57,7 +57,7 @@ compact API rather than a tiny-limit model copy).
 
 1. **Boot config load (B26/lib.rs):** `duskrouter serve` does not load
    `config.json` from `DUSKROUTER_DATA_DIR` at startup — proxy config starts
-   empty (`{}`), so the harness bootstraps (setup-token → master key → Chat
+   empty (`{}`), so the harness bootstraps (admin bootstrap -> master key -> Chat
    key → provider key) and `PUT /api/config` before probing. Once lib.rs
    loads disk config at boot, the PUT becomes redundant-but-harmless.
 2. **Live engine defaults to remote JEV:** with no `jevUrl` configured the

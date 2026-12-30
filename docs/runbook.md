@@ -47,7 +47,7 @@ Invoke-WebRequest http://127.0.0.1:4141/healthz
 # {"status":"ok",...}  -> healthy. /readyz additionally reports data-dir/module readiness.
 ```
 
-Container state lives in the named volume `duskrouter-data:/data` (`config.json`, `secrets.json` 0600, `duskrouter.sqlite` + `-wal`/`-shm`, `setup-token` on first run). Named volume, not a bind mount â€” SQLite WAL is unsafe on Windows bind mounts (DÂ§9).
+Container state lives in the named volume `duskrouter-data:/data` (`config.json`, `secrets.json` 0600, `duskrouter.sqlite` + `-wal`/`-shm`). Named volume, not a bind mount â€” SQLite WAL is unsafe on Windows bind mounts (DÂ§9).
 
 | Command | Result |
 |---|---|
@@ -61,14 +61,9 @@ Linux / docker (same commands, no PowerShell): `docker compose up -d --build`, t
 
 ## First-run bootstrap
 
-1. Get the one-time setup token: on first boot it is written to `/data/setup-token` (0600) in the `duskrouter-data` volume â€” it is **never** printed to the logs (`docker logs` shows only the file path). Read it once from the volume:
-   ```powershell
-   docker run --rm --volumes-from duskrouter alpine cat /data/setup-token
-   ```
-   Never copy it into a URL or a chat.
-2. Open `http://127.0.0.1:4141/gui` (or `http://<your-PC-LAN-IP>:4141/gui` from another LAN device â€” the compose publish is LAN-bound by default, see GUI access). The login page shows the bootstrap form: paste the token, choose a **username** (1â€“64 characters; you sign in with it later) and an admin password (â‰¥ 10 characters; 12+ recommended), twice. The token is single-use and stops working once an admin exists. The API equivalent is `POST /api/auth/bootstrap` with `{token, username, password}`.
-3. The bootstrap returns your **master key** (`sk-dkr-admin-â€¦`, shown once â€” store it in a password manager). Everything else (OpenCode provider block, MCP) uses this key or virtual keys derived from it.
-4. `GET /api/setup/status` reports whether bootstrap is complete (`needs_setup: true/false`).
+1. Open `http://127.0.0.1:4141/gui` (or `http://<your-PC-LAN-IP>:4141/gui` from another LAN device â€” the compose publish is LAN-bound by default, see GUI access). The login page shows the bootstrap form: choose a **username** (1â€“64 characters; you sign in with it later) and an admin password (â‰¥ 10 characters; 12+ recommended), twice. Setup stops working once an admin exists. The API equivalent is `POST /api/auth/bootstrap` with `{username, password}`.
+2. The bootstrap returns your **master key** (`sk-dkr-admin-â€¦`, shown once â€” store it in a password manager). Everything else (OpenCode provider block, MCP) uses this key or virtual keys derived from it.
+3. `GET /api/setup/status` reports whether bootstrap is complete (`needs_setup: true/false`).
 
 No account yet â†’ `/gui/login` shows first-time setup. Account set â†’ sign in with **username + password** (argon2id hash in `secrets.json`, 12 h idle session, login rate-limited 5/min per IP with backoff, DÂ§4). Wrong username and wrong password return the same generic error. Username and password can be changed later under **Settings â†’ Change admin username & password** (leave the username blank to keep it).
 
@@ -80,7 +75,7 @@ If you never received (or have lost) the admin password, re-arm first-run setup 
 docker exec duskrouter /duskrouter reset-login
 ```
 
-That removes the stored username + password hash, kills all sign-in sessions, and writes a fresh one-time setup token to `/data/setup-token` (the value is never printed â€” only the path). Provider keys and per-client keys are kept; finishing setup again issues a new master key, shown once. Then restart the container (`docker compose restart`) and open the GUI sign-in page: paste the new setup token, choose a new username and password, and you are in. API equivalent: `POST /api/auth/bootstrap` with `{token, username, password}`.
+That removes the stored username + password hash and kills all sign-in sessions. Provider keys and per-client keys are kept; finishing setup again issues a new master key, shown once. Then restart the container (`docker compose restart`) and open the GUI sign-in page: choose a new username and password, and you are in. API equivalent: `POST /api/auth/bootstrap` with `{username, password}`.
 
 Installs created before usernames existed have no stored username: they keep signing in with password only (no username needed) until you run `reset-login` once and create a username.
 
@@ -141,7 +136,7 @@ One thing to know about any virtual key: if the "let keys call any model" settin
 - `:4141` is plain HTTP on your LAN. No port-forwarding, ever. For HTTPS later: Tailscale or a local reverse proxy (DÂ§9). The GUI works without clipboard API (copy buttons fall back gracefully on HTTP).
 - **LAN access (phone / LAN IP):** the phone on the same Wi-Fi reaching `http://<your-PC-LAN-IP>:4141/gui` is the normal path â€” the compose publish is `0.0.0.0:4141:4141` by default so LAN devices work out of the box, and a private-IP-literal `Host` is allowed by default, so `duskrouter.publicHost` is **not** needed for LAN access. Set `publicHost` only when a tunnel hostname fronts DuskRouter (Secure cookies + HSTS then scope to that hostname's requests; LAN-IP requests stay plain non-Secure HTTP).
 - **Restart after changing `publicHost` for `/mcp`:** the `/v1` + GUI host guard reads `publicHost` fresh on every request, but the Streamable HTTP `/mcp` transport captures its `allowed_hosts` list (loopback + `publicHost` at startup) once when the router is built. After changing `publicHost`, restart the container (`docker compose restart`) before relying on the new hostname for `/mcp`; `/gui` and `/v1` pick it up without a restart.
-- **Bootstrap recovery:** if the one-time setup token file is lost before first setup completes, read or replace `<data>/setup-token` (`/data/setup-token` in the container) directly on the volume â€” that file is the credential. The `regenerate` endpoint can only mint a fresh token once setup has already completed (master/GUI-admin only), so it cannot rescue a never-bootstrapped install. If `secrets.json` is corrupt, the server now **refuses to start** with a clear error instead of silently resetting to setup mode (which would discard provider keys): restore the file from backup, or restore the whole volume. A *missing* `secrets.json` still means first-run setup.
+- **Bootstrap recovery:** first run needs no token. If `secrets.json` is corrupt, the server now **refuses to start** with a clear error instead of silently resetting to setup mode (which would discard provider keys): restore the file from backup, or restore the whole volume. A *missing* `secrets.json` still means first-run setup.
 - Pages: Home (status, JEV card, tiles, latest decisions), Routers (tier ladders, Try-it dry-run), Roles, Models (connections + catalog), Activity (live decision feed with "why?" traces, CSV/JSONL export), Savings (paired-baseline headline), Settings (password, keys, backup, network card with LAN URL).
 
 ## MCP access
@@ -249,7 +244,7 @@ To move an existing native data dir (e.g. `wizard-data-w1\` holding `config.json
 4. **Restart survival.** `docker rm -f` the container, recreate it on the **same** volume, and confirm `config.json`/`secrets.json` are byte-identical (md5) and setup status still bootstrapped. This is what makes the volume, not the container, the durable store.
 5. **Cut over.** Stop the native process, then `docker compose up -d --build`; `/healthz` on 4141 must be 200 before clients are re-pointed (connect script + OpenChamber restart per the cutover rehearsal). Rollback: restart the native exe â€” the source dir was only read, never written.
 
-Gotchas found in rehearsal: `docker run --health-cmd "/duskrouter healthcheck"` wraps the command in `/bin/sh`, which the distroless image lacks, so Docker reports `unhealthy` (OCI exec failed `/bin/sh`) even though the app serves â€” use the image's own `CMD ["/duskrouter","healthcheck"]` (omit `--health-cmd`, or pass the JSON array; `docker compose` already does this correctly). First-run bootstrap is `POST /api/auth/bootstrap` with `{token, username, password}` (setup-token from `/data/setup-token`), not `/api/setup`.
+Gotchas found in rehearsal: `docker run --health-cmd "/duskrouter healthcheck"` wraps the command in `/bin/sh`, which the distroless image lacks, so Docker reports `unhealthy` (OCI exec failed `/bin/sh`) even though the app serves â€” use the image's own `CMD ["/duskrouter","healthcheck"]` (omit `--health-cmd`, or pass the JSON array; `docker compose` already does this correctly). First-run bootstrap is `POST /api/auth/bootstrap` with `{username, password}`, not `/api/setup`.
 
 ## Health check
 
@@ -284,7 +279,6 @@ For Internet-facing use, put a Cloudflare Tunnel in front of DuskRouter (live `h
 - **Loopback-only publish (tunnel-only deployments):** replace the compose port `0.0.0.0:4141:4141` with `127.0.0.1:4141:4141` so LAN clients cannot bypass Cloudflare Access (Access guards only the tunnel path). `DUSKROUTER_LISTEN: 0.0.0.0:4141` inside the container stays either way â€” the container must bind all interfaces for the published port to reach it; the host-side publish decides exposure.
 - **Set `duskrouter.publicHost`** to the tunnel hostname (e.g. `router.example.com`). This is what makes GUI session cookies `Secure` and enables HSTS for that hostname (`auth.rs:754-798`). LAN-IP requests stay plain non-Secure HTTP.
 - **Restart after changing `publicHost` for `/mcp`:** the MCP `allowed_hosts` list is snapshotted when the router is built (`mcp.rs:435-439`), so a `publicHost` change needs `docker compose restart` before `/mcp` accepts the new hostname. `/gui` and `/v1` read `publicHost` fresh and need no restart. (Same note as the GUI-access bullet under "GUI access" above.)
-- **First-boot setup token:** read it once from `/data/setup-token` (0600) in the data volume (`docker run --rm --volumes-from duskrouter alpine cat /data/setup-token`); it is never printed to `docker logs`.
 - **Cloudflare Access (generic shape, not the live Canada-only setup):** one tunnel hostname â†’ http://127.0.0.1:4141 with **Protect Access** on for the tunnel. GUI app: an **Allow** policy for your email/IdP (browser does the redirect login). API+MCP (/v1/*, /mcp): **Bearer-only by default** â€” Authorization: Bearer sk-dkr-â€¦ from DUSKROUTER_API_KEY, which works on every MCP/OpenAI-compatible client. Add a **Service Auth** app with one service token (CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET headers) only for harnesses that can send custom headers. See docs/exposure-tunnel.md.
 - **Cloudflare Access (generic shape, not the live Canada-only setup):** one tunnel hostname â€” http://127.0.0.1:4141 with **Protect Access** on for the tunnel. GUI app: an **Allow** policy for your email/IdP (browser does the redirect login). API+MCP (/v1/*, /mcp): **Bearer-only by default** â€” Authorization: Bearer sk-dkr-â€¦ from DUSKROUTER_API_KEY, which works on every MCP/OpenAI-compatible client. Add a **Service Auth** app with one service token (CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET headers) only for harnesses that can send custom headers. See docs/exposure-tunnel.md.
 
@@ -308,7 +302,7 @@ Notes:
 
 ## Data-dir hardening
 
-`/data` (named volume `duskrouter-data`) holds `secrets.json` (0600), `config.json`, `setup-token` (0600) and `duskrouter.sqlite` (+ `-wal`/`-shm`). The server applies 0600 to the SQLite files on Unix; on Windows the volume inherits the Docker Desktop VM's permissions â€” additionally restrict the volume/host data dir ACL to your account only, and never copy `config.json`/`secrets.json` into git or shared folders. Backups contain secrets: treat them like a password vault (encrypted at rest).
+`/data` (named volume `duskrouter-data`) holds `secrets.json` (0600), `config.json` and `duskrouter.sqlite` (+ `-wal`/`-shm`). The server applies 0600 to the SQLite files on Unix; on Windows the volume inherits the Docker Desktop VM's permissions â€” additionally restrict the volume/host data dir ACL to your account only, and never copy `config.json`/`secrets.json` into git or shared folders. Backups contain secrets: treat them like a password vault (encrypted at rest).
 
 ## Operations notes
 

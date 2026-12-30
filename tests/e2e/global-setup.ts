@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -9,15 +9,15 @@ import { join } from "node:path";
  *    API specs cannot run — we still write the state file so the
  *    specs fail with a clear message instead of hanging.
  * 2. Wait for `/healthz`, then bootstrap the throwaway instance:
- *    read the one-time token from `<data>/setup-token` and POST it to
- *    `/api/auth/bootstrap` with the suite admin username + password. The master
- *    key returned once is stored in `.auth-state.json` (never logged).
+ *    POST `{username, password}` to `/api/auth/bootstrap` (no token;
+ *    bootstrap closes once an admin exists). The master key returned
+ *    once is stored in `.auth-state.json` (never logged).
  * 3. Record `{ baseURL, dataDir, username, password, masterKey, bootstrapped }`
  *    in `.auth-state.json` for the specs to authenticate with.
  *
  * The data dir is never wiped here: a warm instance that is already
- * bootstrapped is reused (bootstrap is one-time; a second POST with
- * the same token fails by design). To reset, delete the data dir and
+ * bootstrapped is reused (bootstrap is one-time; a second POST
+ * fails by design). To reset, delete the data dir and
  * restart the server.
  */
 
@@ -102,13 +102,11 @@ export default async function globalSetup() {
   const status = await json(`${BASE_URL}/api/setup/status`);
   state.needsSetup = status.body.needsSetup ?? null;
 
-  const tokenPath = join(DATA_DIR, "setup-token");
-  if (status.body.needsSetup === true && existsSync(tokenPath)) {
-    const token = readFileSync(tokenPath, "utf8").trim();
+  if (status.body.needsSetup === true) {
     const boot = await json(`${BASE_URL}/api/auth/bootstrap`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token, username: USERNAME, password: PASSWORD }),
+      body: JSON.stringify({ username: USERNAME, password: PASSWORD }),
     });
     if (boot.status >= 200 && boot.status < 300) {
       state.bootstrapped = true;
@@ -120,14 +118,9 @@ export default async function globalSetup() {
     } else {
       // eslint-disable-next-line no-console
       console.log(
-        `[e2e] bootstrap POST returned ${boot.status} (token already used or instance warm) — reusing existing session via login.`,
+        `[e2e] bootstrap POST returned ${boot.status} (already bootstrapped or instance warm) - reusing existing session via login.`,
       );
     }
-  } else if (status.body.needsSetup === true) {
-    // eslint-disable-next-line no-console
-    console.log(
-      `[e2e] instance needs setup but no token file at ${tokenPath} (external instance?) — specs will surface this.`,
-    );
   } else {
     // eslint-disable-next-line no-console
     console.log("[e2e] instance already bootstrapped — reusing it");

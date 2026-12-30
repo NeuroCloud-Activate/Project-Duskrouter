@@ -27,15 +27,16 @@ function serverBinary(): string {
  *      (e.g. the Docker container on 4141) and the webServer block is
  *      skipped.
  *
- * Server lifecycle note: the globalSetup bootstrap is one-time (the
- * token is consumed on first use). If a previous run left a server on
+ * Server lifecycle note: the globalSetup bootstrap is one-time
+ * (closes once an admin exists). If a previous run left a server on
  * 14141 with a different data dir, `reuseExistingServer: true` will
- * keep talking to it and bootstrap will be a no-op — kill any stale
+ * keep talking to it and bootstrap will be a no-op - kill any stale
  * `duskrouter.exe serve --listen 127.0.0.1:14141` before a cold run.
  *
- * Auth: the instance is bootstrapped on first run from the one-time
- * `<data>/setup-token` file (see `global-setup.ts`). Tests read the
- * token file path from `tests/e2e/.auth-state.json`.
+ * Auth: the instance is bootstrapped on first run via
+ * `POST /api/auth/bootstrap {username, password}` (see
+ * `global-setup.ts`). Tests read credentials from
+ * `tests/e2e/.auth-state.json`.
  *
  * The gui router is merged in `lib.rs::build_router`, so `/gui/*`
  * serves and the GUI specs run; they still bootstrap + authenticate

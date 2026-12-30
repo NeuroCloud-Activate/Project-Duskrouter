@@ -21,8 +21,8 @@ By default Playwright launches `target\release\duskrouter.exe serve
 `DUSKROUTER_DATA_DIR` overridable) and reuses it if already running.
 Point at an existing instance instead with `DUSKROUTER_BASE_URL`.
 
-`global-setup.ts` bootstraps the throwaway instance from the one-time
-`<data>/setup-token` file (`POST /api/auth/bootstrap`, password
+`global-setup.ts` bootstraps the throwaway instance via
+`POST /api/auth/bootstrap` with `{username, password}` (password
 `duskrouter-e2e-admin-1` unless `DUSKROUTER_E2E_PASSWORD` is set) and
 writes the session password/master key to `.auth-state.json` (gitignored,
 never commit it).

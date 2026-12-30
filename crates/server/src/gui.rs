@@ -87,7 +87,7 @@ pub trait GuiBackend: Send + Sync + 'static {
     fn logout(&self, _session_id: &str) -> BoxFut<'static, ()> {
         Box::pin(async {})
     }
-    fn bootstrap(&self, _token: &str, _username: &str, _password: &str, _client: &str) -> BoxFut<'static, Result<LoginOutcome, BackendError>> {
+    fn bootstrap(&self, _username: &str, _password: &str, _client: &str) -> BoxFut<'static, Result<LoginOutcome, BackendError>> {
         Box::pin(async { Err(BackendError::internal("bootstrap not wired yet")) })
     }
     fn change_password(
@@ -1898,9 +1898,8 @@ impl GuiBackend for AppStateBackend {
             }
         })
     }
-    fn bootstrap(&self, token: &str, username: &str, password: &str, client: &str) -> BoxFut<'static, Result<LoginOutcome, BackendError>> {
+    fn bootstrap(&self, username: &str, password: &str, client: &str) -> BoxFut<'static, Result<LoginOutcome, BackendError>> {
         let state = self.state.clone();
-        let token = token.to_string();
         let username = username.to_string();
         let password = password.to_string();
         let client = client.to_string();
@@ -1909,24 +1908,23 @@ impl GuiBackend for AppStateBackend {
                 return Err(BackendError::new(500, "auth not configured"));
             };
             // Per-client throttle before validating (mirrors api::bootstrap
-            // and GUI login, api.rs:1756/1798/1803): head-check, record on
-            // failure, clear on success. Without it a tunnel attacker can
-            // burn the shared global budget and lock out the operator.
+            // and GUI login): head-check, record on failure, clear on success.
             let retry = s.login_retry_after_s(&client);
             if retry > 0 {
-                return Err(BackendError::new(429, format!("too many bootstrap attempts; try again in {retry}s")));
+                return Err(BackendError::new(429, format!("too many failed attempts; try again in {retry}s")));
             }
             if let Err(e) = crate::auth::validate_username(&username) {
-                return Err(BackendError::new(400, e));
+                s.record_login_failure(&client);
+                return Err(BackendError::new(403, e));
             }
             if password.chars().count() < 10 {
-                return Err(BackendError::new(400, "password must be at least 10 characters"));
+                s.record_login_failure(&client);
+                return Err(BackendError::new(403, "password must be at least 10 characters"));
             }
             let s2 = Arc::clone(&s);
-            let t2 = token.clone();
             let u2 = username.clone();
             let p2 = password.clone();
-            let res = tokio::task::spawn_blocking(move || s2.bootstrap(&t2, &u2, &p2)).await;
+            let res = tokio::task::spawn_blocking(move || s2.bootstrap(&u2, &p2)).await;
             match res {
                 Ok(Ok(_master_once)) => {
                     s.clear_login_failures(&client);
@@ -1937,9 +1935,9 @@ impl GuiBackend for AppStateBackend {
                     s.record_login_failure(&client);
                     let retry = s.login_retry_after_s(&client);
                     let msg = if retry > 0 {
-                        format!("bootstrap failed (wrong or already-used token); try again in {retry}s")
+                        format!("setup failed; try again in {retry}s")
                     } else {
-                        "bootstrap failed (wrong or already-used token)".to_string()
+                        "setup failed".to_string()
                     };
                     Err(BackendError::new(403, msg))
                 }
@@ -8730,10 +8728,9 @@ async fn bootstrap_post(backend: State<Shared>, req: Request<Body>) -> Response 
     if !origin_ok(&pc.headers) {
         return gui_error(StatusCode::FORBIDDEN, "Origin does not match Host");
     }
-    let token = pc.field("token").to_string();
     let username = pc.field("username").to_string();
     let password = pc.field("password").to_string();
-    // Confirm check happens here, before the one-time token is spent.
+    // Confirm check happens here, before setup is attempted.
     if password != pc.field("confirm_password") {
         let tpl = LoginTemplate {
             shell: {
@@ -8748,7 +8745,7 @@ async fn bootstrap_post(backend: State<Shared>, req: Request<Body>) -> Response 
         return render_html(&tpl, StatusCode::BAD_REQUEST);
     }
     let client = client_id_for_ctx(&pc);
-    match backend.bootstrap(&token, &username, &password, &client).await {
+    match backend.bootstrap(&username, &password, &client).await {
         Ok(out) => redirect_with_cookies("/gui/wizard?step=1", &out.session_id, &out.csrf, pc.secure),
         Err(e) => {
             let tpl = LoginTemplate {
@@ -20049,8 +20046,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let dir = tempfile::TempDir::new().unwrap();
         let state = crate::AppState::new().with_data_dir(dir.path().to_path_buf());
         let svc = state.auth_service().unwrap();
-        let token = std::fs::read_to_string(dir.path().join("setup-token")).unwrap();
-        svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+        svc.bootstrap("admin", "test-password-123").unwrap();
         (dir, state)
     }
 
@@ -20137,21 +20133,19 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(resp.status().as_u16(), 429, "full-window client must get 429 even with the right password, got {}", resp.status());
     }
 
-    // GUI bootstrap gets the same per-client throttle as API bootstrap
-    // (api.rs:1756/1798/1803): head-check before the token is spent,
-    // record on failure, clear on success.
+    // GUI bootstrap gets the same per-client throttle as API bootstrap:
+    // head-check, record on failure, clear on success. Failures here are
+    // bad passwords (no token); a good password bootstraps under the limit.
     #[tokio::test]
-    async fn gui_bootstrap_throttles_per_client_before_token_spent() {
+    async fn gui_bootstrap_throttles_per_client() {
         let (_dir, state) = unclaimed_state();
         let base = spawn_gui(state.clone()).await;
         let cli = test_client();
-        let token = std::fs::read_to_string(_dir.path().join("setup-token")).unwrap();
-        let token = token.trim();
-        async fn attempt(cli: &reqwest::Client, base: &str, tok: &str) -> u16 {
+        async fn attempt(cli: &reqwest::Client, base: &str, username: &str, password: &str) -> u16 {
             cli.post(format!("{base}/gui/bootstrap"))
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(format!(
-                    "token={tok}&username=admin&password=test-password-123&confirm_password=test-password-123"
+                    "username={username}&password={password}&confirm_password={password}"
                 ))
                 .send()
                 .await
@@ -20159,24 +20153,21 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
                 .status()
                 .as_u16()
         }
-        // 4 wrong -> 403, then correct -> 303 (clears window).
+        // 4 failures (short password -> recorded 403) then a valid setup -> 303.
         for _ in 0..4 {
-            assert_eq!(attempt(&cli, &base, "wrong-token-value").await, 403, "plain bootstrap failure");
+            assert_eq!(attempt(&cli, &base, "admin", "short").await, 403, "plain bootstrap failure");
         }
-        assert_eq!(attempt(&cli, &base, token).await, 303, "correct token under the limit must bootstrap");
+        assert_eq!(attempt(&cli, &base, "admin", "test-password-123").await, 303, "correct password under the limit must bootstrap");
         assert_eq!(state.auth_service().unwrap().login_retry_after_s("127.0.0.1"), 0, "success must clear the client's failures");
         state.auth_service().unwrap().clear_login_failures("127.0.0.1");
-        // Fresh unclaimed state, same client IP: 5 wrong, 6th (even the
-        // correct token) must be throttled before the token is spent.
+        // Fresh unclaimed state, same client IP: 5 bad, 6th (even correct) throttles.
         let (_dir2, state2) = unclaimed_state();
         let base2 = spawn_gui(state2.clone()).await;
-        let token2 = std::fs::read_to_string(_dir2.path().join("setup-token")).unwrap();
-        let token2 = token2.trim().to_string();
         for _ in 0..5 {
-            assert_eq!(attempt(&cli, &base2, "wrong-token-value").await, 403, "plain bootstrap failure");
+            assert_eq!(attempt(&cli, &base2, "admin", "short").await, 403, "plain bootstrap failure");
         }
-        assert_eq!(attempt(&cli, &base2, &token2).await, 429, "full-window client must get 429 even with the correct token");
-        assert!(state2.auth_service().unwrap().needs_setup(), "throttled attempt must not spend the token");
+        assert_eq!(attempt(&cli, &base2, "admin", "test-password-123").await, 429, "full-window client must get 429 even with the correct password");
+        assert!(state2.auth_service().unwrap().needs_setup(), "throttled attempt must not complete setup");
     }
 
     #[tokio::test]
@@ -27782,8 +27773,7 @@ mod review_fix_tests {
         let state = crate::AppState::new().with_data_dir(_dir.path().to_path_buf());
         {
             let svc = state.auth_service().unwrap();
-            let token = std::fs::read_to_string(_dir.path().join("setup-token")).unwrap();
-            svc.bootstrap(token.trim(), "admin", "test-password-123").unwrap();
+            svc.bootstrap("admin", "test-password-123").unwrap();
         }
         let backend = AppStateBackend { state: state.clone() };
         let store = state.auth_service().unwrap().store().clone();
