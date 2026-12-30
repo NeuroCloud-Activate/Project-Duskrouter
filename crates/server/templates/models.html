@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Models</h1>
+<p class="muted">Every model your providers offer, once each. Benchmarks show published scores only — blank means not published.</p>
+<noscript>
+<form method="get" action="/gui/models" class="catalog-filter" id="models-filter-form">
+<label>Search
+<input name="q" type="search" value="{{ q }}" placeholder="Search model, provider, or capability (vision, tools…)">
+</label>
+<label>Provider
+<select name="conn">
+{% for p in provider_options %}<option value="{{ p.value }}"{% if p.selected %} selected{% endif %}>{{ p.label }}</option>{% endfor %}
+</select>
+</label>
+<input type="hidden" name="sort" value="{{ sort }}">
+<input type="hidden" name="dir" value="{{ dir }}">
+<input type="hidden" name="tab" value="catalog">
+<button type="submit" class="btn-primary" title="Search and filter models">Search models</button>
+</form>
+</noscript>
+<p class="muted">{{ model_rows.len() }} models.</p>
+
+{% if model_rows.len() == 0 %}
+<p class="muted">No models match your search.</p>
+{% else %}
+<div class="grid-wrap" data-grid-scroll tabindex="0">
+<table class="grid" id="grid-models" data-grid>
+<thead><tr>
+<th data-type="text" data-filter="text">Model</th>
+<th data-type="num" data-filter="min">AA</th>
+<th data-type="num" data-filter="min">TB 4.1</th>
+<th data-type="num" data-filter="min">Context</th>
+<th data-type="num" data-filter="min">AA-Omni</th>
+<th data-type="num" data-filter="min">AA-Halluc</th>
+<th data-type="num" data-filter="min">DeepSWE</th>
+<th data-type="num" data-filter="min">Calls</th>
+<th data-type="num" data-filter="max">API list /1M</th>
+<th data-type="num" data-filter="max">Actual cost</th>
+<th data-detail data-type="tags" data-filter="tags">Providers</th>
+<th data-detail data-type="tags" data-filter="tags">Modalities</th>
+<th data-detail data-type="num" data-filter="min">Tokens</th>
+<th data-detail data-type="text" data-filter="date">Last used</th>
+<th data-detail>Details</th>
+</tr></thead>
+<tbody>
+{% for m in model_rows %}
+<tr>
+<td data-sort="{{ m.model }}" title="{{ m.model }}"><code>{{ m.model_short }}</code> <details class="keys-menu"><summary class="keys-menu-btn" aria-label="Advertise options">⋮</summary><form method="post" action="/gui/models/advertise" data-autosave data-config-revision="{{ config_revision_field }}"><input type="hidden" name="config_revision" value="{{ config_revision_field }}"><p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="models_advertise_form_present" value="1"><input type="hidden" name="row_key" value="{{ m.row_key }}"><label class="check-label"><input type="checkbox" name="advertise" value="1"{% if m.advertised %} checked{% endif %}> Advertise in model list</label><button type="submit" class="btn-secondary" title="Save advertisement choice">Apply</button></form></details></td>
+<td>{% if m.has_aa %}{{ m.aa_label }}{% else %}—{% endif %}</td>
+<td>{% if m.has_tb %}{{ m.tb_label }}{% else %}—{% endif %}</td>
+<td data-sort="{{ m.ctx_label }}">{% if m.ctx_label != "" %}{{ m.ctx_label }}{% else %}—{% endif %}</td>
+<td>{% if m.omni_label != "" %}{{ m.omni_label }}{% else %}—{% endif %}</td>
+<td>{% if m.hall_label != "" %}{{ m.hall_label }}{% else %}—{% endif %}</td>
+<td{% if m.swe_sort.is_some() %} data-sort="{{ m.swe_sort.unwrap_or(0.0) }}"{% endif %}>{% if m.swe_label != "" %}{{ m.swe_label }}{% else %}—{% endif %}</td>
+<td>{% if m.calls_label != "" %}{{ m.calls_label }}{% else %}—{% endif %}</td>
+<td{% if m.list_label != "—" %} data-sort="{{ m.list_sort_label }}"{% endif %}>{% if m.list_label != "—" %}{{ m.list_short_label }}{% else %}—{% endif %}</td>
+<td>{{ m.actual_label }}{% if m.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td>
+<td>{{ m.providers_label }}</td>
+<td>{{ m.caps_label }}</td>
+<td>{% if m.tokens_label != "" %}{{ m.tokens_label }}{% else %}-{% endif %}</td>
+<td data-sort="{{ m.last_used_sort.unwrap_or(0) }}">{{ m.last_used_label }}</td>
+<td>{% if m.quality_note != "" %}<span class="model-quality-note muted">{{ m.quality_note }}</span>{% endif %}{% if m.has_usage_details %}<details class="model-usage-details"><summary>Usage</summary><p class="muted">Included is the plan's advertised allowance. Used and Remaining come from the provider's meter when it reports one, otherwise from requests recorded in the period shown. Effective per 1M uses published prices until enough measured spend exists. As of is the last reading date.</p><table class="mini"><thead><tr><th>Provider</th><th>Included</th><th>Used</th><th>Remaining</th><th>Effective per 1M</th><th>Cache hit</th><th>Cost per task</th><th>As of</th></tr></thead><tbody>{% for d in m.usage_details %}<tr><td>{{ d.provider_label }}</td><td>{{ d.included_label }}</td><td>{{ d.used_label }} <span class="muted">{{ d.usage_window_label }}</span></td><td>{{ d.remaining_label }} <span class="muted">{{ d.usage_window_label }}</span></td><td>{{ d.effective_label }} <span class="muted">{{ d.effective_window_label }}</span></td><td>{{ d.hit_label }}</td><td>{{ d.task_label }}</td><td>{{ d.as_of_label }}</td></tr>{% endfor %}</tbody></table></details>{% else %}—{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% if actual_partial_note != "" %}<p class="muted">{{ actual_partial_note }}</p>{% endif %}
+
+<details class="disclosure">
+<summary>About these scores</summary>
+<p class="muted">Scores come from the bundled score snapshot dated {{ scores_as_of }}.</p>
+<ul class="muted">
+<li>AA (AA Intelligence Index v5.1.1) and TB 4.1 — <a href="https://artificialanalysis.ai/evaluations/artificial-analysis-intelligence-index" target="_blank" rel="noopener">artificialanalysis.ai</a>: the Terminal-Bench 4.1 page is an Artificial Analysis evaluation (<a href="https://artificialanalysis.ai/evaluations/terminalbench-4-1" target="_blank" rel="noopener">terminalbench-4-1</a>); data as of {{ scores_as_of }}.</li>
+<li>AA-Omni (AA-Omniscience v1.1: accuracy) and AA-Halluc (hallucination rate, derived as 100 minus the non-hallucination rate published per model) — <a href="https://artificialanalysis.ai/evaluations/omniscience" target="_blank" rel="noopener">AA-Omniscience</a>; data as of {{ scores_as_of }}.</li>
+<li>DeepSWE (pass@1) — <a href="https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json" target="_blank" rel="noopener">deepswe.datacurve.ai</a>; published subset only, blank means not published.</li>
+</ul>
+<p class="muted">API list /1M is the lowest price across your providers, sorted by input price. Actual cost is the plan-share figure; <span class="est-mark">est.</span> marks estimates. Unknown is shown as —, never $0.</p>
+</details>
+{% endblock %}

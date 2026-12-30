@@ -1,0 +1,137 @@
+/* DuskRouter theme tokens. Custom properties only; usage rules in theme.md. Flat colour, dark only. */
+:root {
+  /* ---------- Raw palettes (colour nicknames are ours) ---------- */
+  /* Warm Taupes: color-hex.com/color-palette/61958 */
+  --taupe-sand: #d2c4b4;
+  --taupe-driftwood: #7c6e5f;
+  --taupe-bark: #362f27;
+  --taupe-walnut: #7c6c5a;
+  --taupe-espresso: #22180d;
+  /* Warm Black and Dark Grey: color-hex.com/color-palette/74453 */
+  --black-coal: #181716;
+  --black-soot: #2a2727;
+  --black-char: #393433;
+  --black-peat: #453f3d;
+  --black-stone: #57504d;
+  /* warm and cool: color-hex.com/color-palette/76244 */
+  --wc-slate: #444c5c;
+  --wc-coral: #ce5a57;
+  --wc-sage: #78a5a3;
+  --wc-honey: #e1b16a;
+  --wc-ash: #aaaaaa;
+
+  /* ---------- Derived tints and shades: source + share of second colour ---------- */
+  --tint-cream: #ede7e1;        /* derived: #d2c4b4 + 60% #ffffff */
+  --tint-muted: #b6b2ad;        /* derived: #aaaaaa + 30% #d2c4b4 */
+  --tint-edge: #9e9081;         /* derived: #7c6e5f + 40% #d2c4b4 */
+  --tint-coral: #dd8c89;        /* derived: #ce5a57 + 30% #ffffff */
+  --tint-coral-hover: #e4a4a3;  /* derived: #ce5a57 + 45% #ffffff */
+  --shade-coral-press: #d77875; /* derived: #ce5a57 + 18% #ffffff */
+  --tint-slate: #abaeb6;        /* derived: #444c5c + 55% #ffffff */
+  --tint-sage: #aec9c8;         /* derived: #78a5a3 + 40% #ffffff */
+  --tint-honey: #e7c188;        /* derived: #e1b16a + 20% #ffffff */
+  --shade-honey: #ca9f5f;       /* derived: #e1b16a + 12% #22180d */
+
+  /* ---------- Surfaces (dark to light) ---------- */
+  --bg-page: var(--black-coal);
+  --surface-1: var(--black-soot);   /* section card */
+  --surface-2: var(--black-char);   /* row or tile inside a card */
+  --surface-3: var(--black-peat);   /* hover, popover, menu */
+  --bg-bar: var(--taupe-bark);      /* app header and bottom nav */
+  --field-bg: var(--black-coal);    /* inputs sit "sunk" */
+  --section-tab-bg: var(--taupe-sand);
+  --section-tab-text: var(--taupe-espresso);
+
+  /* ---------- Borders ---------- */
+  --border-strong: var(--tint-edge);   /* section and control boundaries, 3:1+ */
+  --border-subtle: var(--black-stone); /* decorative dividers only */
+
+  /* ---------- Text ---------- */
+  --text-primary: var(--tint-cream);
+  --text-secondary: var(--taupe-sand);
+  --text-muted: var(--tint-muted);
+
+  /* ---------- Accent and focus ---------- */
+  --accent: var(--wc-honey);
+  --focus-ring: var(--tint-sage);
+  --focus-width: 3px;
+  --focus-offset: 2px;
+
+  /* ---------- Tiers: -color for text/icons on surfaces, -fill/-on for chips ---------- */
+  --tier-simple-color: var(--wc-sage);
+  --tier-simple-fill: var(--wc-sage);
+  --tier-simple-on: var(--black-coal);
+  --tier-medium-color: var(--wc-honey);
+  --tier-medium-fill: var(--wc-honey);
+  --tier-medium-on: var(--taupe-espresso);
+  --tier-complex-color: var(--tint-coral);
+  --tier-complex-fill: var(--tint-coral);
+  --tier-complex-on: var(--taupe-espresso);
+  --tier-reasoning-color: var(--tint-slate);
+  --tier-reasoning-fill: var(--wc-slate);
+  --tier-reasoning-on: var(--tint-cream);
+  --tier-reasoning-border: var(--tint-slate);
+
+  /* ---------- Status ---------- */
+  --status-ok: var(--wc-sage);
+  --status-warn: var(--wc-honey);
+  --status-error: var(--tint-coral);
+  --status-info: var(--tint-slate);
+  --status-idle: var(--tint-muted);
+
+  /* ---------- Buttons ---------- */
+  --btn-primary-bg: var(--wc-honey);
+  --btn-primary-bg-hover: var(--tint-honey);
+  --btn-primary-bg-press: var(--shade-honey);
+  --btn-primary-text: var(--taupe-espresso);
+  --btn-secondary-bg: var(--black-peat);
+  --btn-secondary-bg-hover: var(--black-stone);
+  --btn-secondary-bg-press: var(--black-char);
+  --btn-secondary-text: var(--tint-cream);
+  --btn-secondary-border: var(--tint-edge);
+  --btn-danger-bg: var(--tint-coral);
+  --btn-danger-bg-hover: var(--tint-coral-hover);
+  --btn-danger-bg-press: var(--shade-coral-press);
+  --btn-danger-text: var(--taupe-espresso);
+  --btn-quiet-text: var(--wc-honey);
+  --btn-disabled-bg: var(--black-char);
+  --btn-disabled-text: var(--tint-muted);
+
+  /* ---------- Shape ---------- */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+  --border-width: 2px;
+
+  /* ---------- Spacing ---------- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --section-gap: var(--space-5);
+  --touch-min: 44px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  /* ---------- Type (system fonts only) ---------- */
+  --font-display: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-xs: 0.8125rem; /* 13px: chips, captions */
+  --text-sm: 0.875rem;  /* 14px: secondary */
+  --text-md: 1rem;      /* 16px: body and every input */
+  --text-lg: 1.25rem;   /* 20px: section title */
+  --text-xl: 1.5rem;    /* 24px: page title */
+  --text-2xl: 2rem;     /* 32px: headline number */
+  --weight-regular: 400;
+  --weight-medium: 600;
+  --weight-bold: 700;
+  --leading-tight: 1.2;
+  --leading-body: 1.5;
+}

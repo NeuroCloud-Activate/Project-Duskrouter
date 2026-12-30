@@ -1,0 +1,103 @@
+<section class="card" id="router-new-audio-card">
+<h2>Named routers</h2>
+<p class="muted">Each named router below is callable by its name shown in code. Its chain is tried in order when a request does not pin a full <code>connection/model</code> ref.</p>
+<form method="post" action="{{ router_new_transcription.action }}" id="router-new-audio-transcription-form" data-config-revision="{{ router_new_transcription.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ router_new_transcription.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="kind" value="{{ router_new_transcription.kind }}">
+<label>{{ router_new_transcription.label }} <input name="name" type="text" placeholder="{{ router_new_transcription.placeholder }}" required></label>
+<button type="submit" class="btn-secondary">{{ router_new_transcription.label }}</button>
+</form>
+<form method="post" action="{{ router_new_speech.action }}" id="router-new-audio-speech-form" data-config-revision="{{ router_new_speech.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ router_new_speech.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="kind" value="{{ router_new_speech.kind }}">
+<label>{{ router_new_speech.label }} <input name="name" type="text" placeholder="{{ router_new_speech.placeholder }}" required></label>
+<button type="submit" class="btn-secondary">{{ router_new_speech.label }}</button>
+</form>
+</section>
+<section class="card" id="{{ audio_wrapper_id }}">
+<h2>Transcription &amp; speech</h2>
+<p class="muted">Each chain is tried top to bottom when a request does not pin a full <code>connection/model</code> ref. A failing model rests 60 seconds and the first healthy model answers; if every model is resting the request fails immediately. Each card offers only its own kind of model.</p>
+
+<section class="card" id="{{ transcription_card.card_id }}">
+<h2>Transcription</h2>
+{% if transcription_card.callable_name != "" %}<p class="muted">Call this chain <code>{{ transcription_card.callable_name }}</code> in transcription requests.</p>{% endif %}
+<form method="post" action="/gui/routers/audio-chains" id="{{ transcription_card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ transcription_card.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ transcription_card.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="audio_mode" value="transcription">
+<input type="hidden" name="audio_chain" id="{{ transcription_card.hidden_id }}" value='{{ transcription_card.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ transcription_card.list_id }}">
+{% if transcription_card.empty %}<li class="muted audio-chain-empty">Chain is empty. Add a model below — requests with no pinned ref will have no transcription candidate until you add one.</li>{% endif %}
+{% for r in transcription_card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable — connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ transcription_card.add_id }}" aria-label="Add transcription model"><option value="">Choose a model…</option>{% for o in transcription_card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ transcription_card.add_btn_id }}">Add model</button></p>
+<p class="audio-chain-status" data-audio-status id="{{ transcription_card.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript off: the ordered list above is saved as shown. Use the controls below to change it, then Save.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+</section>
+
+<section class="card" id="{{ speech_card.card_id }}">
+<h2>Speech</h2>
+{% if speech_card.callable_name != "" %}<p class="muted">Call this chain <code>{{ speech_card.callable_name }}</code> in speech requests.</p>{% endif %}
+<form method="post" action="/gui/routers/audio-chains" id="{{ speech_card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ speech_card.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ speech_card.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="audio_mode" value="speech">
+<input type="hidden" name="audio_chain" id="{{ speech_card.hidden_id }}" value='{{ speech_card.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ speech_card.list_id }}">
+{% if speech_card.empty %}<li class="muted audio-chain-empty">Chain is empty. Add a model below — requests with no pinned ref will have no speech candidate until you add one.</li>{% endif %}
+{% for r in speech_card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable — connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ speech_card.add_id }}" aria-label="Add speech model"><option value="">Choose a model…</option>{% for o in speech_card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ speech_card.add_btn_id }}">Add model</button></p>
+
+<p class="audio-chain-status" data-audio-status id="{{ speech_card.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript off: the ordered list above is saved as shown. Use the controls below to change it, then Save.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+</section>
+{% for card in named_transcription_cards %}
+<section class="card" id="{{ card.card_id }}">
+<h2>Transcription — <code>{{ card.router_key }}</code></h2>
+<p class="muted">Call this router as <code>{{ card.router_key }}</code> in transcription requests. Models are tried in order, top first.</p>
+<form method="post" action="/gui/routers/audio-chains" id="{{ card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ card.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ card.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="audio_mode" value="{{ card.kind }}">
+<input type="hidden" name="audio_router" value="{{ card.router_key }}">
+<input type="hidden" name="audio_chain" id="{{ card.hidden_id }}" value='{{ card.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ card.list_id }}">
+{% if card.empty %}<li class="muted audio-chain-empty">Chain empty. Add a model below — requests with no pinned ref will have no transcription candidate until you add one.</li>{% endif %}
+{% for r in card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ card.add_id }}" aria-label="Add transcription model to {{ card.router_key }}"><option value="">Choose model…</option>{% for o in card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ card.add_btn_id }}">Add model</button></p>
+<p class="audio-chain-status" data-audio-status id="{{ card.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+</section>
+{% endfor %}
+{% for card in named_speech_cards %}
+<section class="card" id="{{ card.card_id }}">
+<h2>Speech — <code>{{ card.router_key }}</code></h2>
+<p class="muted">Call this router as <code>{{ card.router_key }}</code> in speech requests. Models are tried in order, top first.</p>
+<form method="post" action="/gui/routers/audio-chains" id="{{ card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ card.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ card.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="audio_mode" value="{{ card.kind }}">
+<input type="hidden" name="audio_router" value="{{ card.router_key }}">
+<input type="hidden" name="audio_chain" id="{{ card.hidden_id }}" value='{{ card.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ card.list_id }}">
+{% if card.empty %}<li class="muted audio-chain-empty">Chain empty. Add a model below — requests with no pinned ref will have no speech candidate until you add one.</li>{% endif %}
+{% for r in card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ card.add_id }}" aria-label="Add speech model to {{ card.router_key }}"><option value="">Choose model…</option>{% for o in card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ card.add_btn_id }}">Add model</button></p>
+<p class="audio-chain-status" data-audio-status id="{{ card.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+</section>
+{% endfor %}
+</section>

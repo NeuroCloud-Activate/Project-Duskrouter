@@ -1,0 +1,273 @@
+<section class="card" id="router-new-card">
+<h2>Decision routers</h2>
+<p class="muted">Each decision router below is callable by its name shown in code. One router at a time can be the active judge; the rest stay callable on their own.</p>
+<form method="post" action="{{ router_new.action }}" id="router-new-form" data-config-revision="{{ router_new.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ router_new.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="kind" value="{{ router_new.kind }}">
+<label>{{ router_new.label }} <input name="name" type="text" placeholder="{{ router_new.placeholder }}" required></label>
+<button type="submit" class="btn-secondary">{{ router_new.label }}</button>
+</form>
+</section>
+{% for card in named_decision_cards %}
+<section class="card" id="{{ card.card_id }}">
+<h2>{{ card.title }} — <code>{{ card.key }}</code></h2>
+<p class="muted">Call this router as <code>{{ card.key }}</code> in decision requests. Models are tried in order, first first.</p>
+{% if card.is_designated %}<p class="muted">Active judge.</p>{% endif %}
+<form method="post" action="/gui/routers/decision-chains" id="{{ card.form_id }}" data-autosave data-decision-chain data-config-revision="{{ decision_config_revision }}">
+<input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="router_key" value="{{ card.key }}">
+<input type="hidden" name="decision_chain" id="{{ card.hidden_id }}" value='{{ card.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ card.list_id }}">
+{% if card.empty %}<li class="muted audio-chain-empty">Chain empty. Add a model below — requests with no pinned model use this chain in order.</li>{% endif %}
+{% for r in card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ card.add_id }}" aria-label="Add model to {{ card.key }}"><option value="">Choose model…</option>{% for o in card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ card.add_btn_id }}">Add model</button></p>
+<p class="audio-chain-status" data-audio-status id="{{ card.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+{% if card.show_set_judge %}
+<form method="post" action="{{ card.set_judge_action }}" id="{{ card.card_id }}-set-judge">
+<input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="router_key" value="{{ card.key }}">
+<button type="submit" class="btn-secondary">Set as judge</button>
+</form>
+{% endif %}
+</section>
+{% endfor %}
+<section class="card judge-pick-card" id="judge-pick-card">
+<h2>Judge</h2>
+<p class="judge-status{% if decision_status_label == "" %} judge-status--error{% elif decision_status_label == "Reachable" %} judge-status--ok{% endif %}">{% if decision_status_label != "" %}{{ decision_status_label }} — {% endif %}{{ decision_status_detail }}</p>
+<p class="muted"><strong>{{ decision_active_name }}</strong> via {{ decision_active_provider }} — <code>{{ decision_active_model }}</code> · {{ decision_active_endpoint }}</p>
+<form method="post" action="/gui/models/judge-pick" id="judge-pick-form" data-autosave data-config-revision="{{ decision_config_revision }}">
+<input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<script type="application/json" data-judge-options>{{ judge_models_json|safe }}</script>
+<div class="field-grid judge-pick-grid">
+<label>Provider
+<select name="judge_provider" id="judge-provider-sel" title="Judge provider">
+{% for p in judge_providers %}<option value="{{ p.value }}"{% if p.selected %} selected{% endif %}>{{ p.label }}</option>{% endfor %}
+</select>
+</label>
+<label>Model
+<select name="judge_model" id="judge-model-sel" title="Judge model for the chosen provider">
+{% for m in judge_models %}<option value="{{ m.value }}"{% if m.selected %} selected{% endif %} data-provider="{{ m.provider }}"{% if m.zdr_private %} data-zdr-private="1"{% endif %}>{{ m.label }}</option>{% endfor %}
+</select>
+</label>
+</div>
+<p><label class="check-label"><input type="checkbox" data-zdr-only aria-label="ZDR/private only"> ZDR/private only</label></p>
+<p class="judge-endpoint-line muted">Endpoint host: {{ judge_endpoint_host }}</p>
+<details class="row-card judge-presets" id="judge-presets-card">
+<summary>Judge wait and jobs</summary>
+<div class="field-grid judge-presets-grid">
+<label>Judge wait limit
+<select name="jev_timeout_ms" title="Judge wait limit">
+{% for o in judge_timeout_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+</select>
+</label>
+<label>Judge jobs at once
+<select name="jev_max_in_flight" title="Judge jobs at once">
+{% for o in judge_in_flight_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+</select>
+</label>
+</div>
+</details>
+<details class="disclosure judge-custom-add">
+<summary>Add custom model</summary>
+<p class="muted">Custom endpoint: name, address and model id; blank keeps the saved ones.</p>
+<label>Custom judge name
+<input name="judge_custom_name" type="text" value="{{ judge_custom_name }}" placeholder="My judge" title="Friendly name for the custom judge endpoint">
+</label>
+<label>Custom judge address
+<input name="judge_custom_url" type="text" value="{{ judge_custom_url }}" placeholder="http://127.0.0.1:8013/v1/decisions" title="Address the judge uses (private/loopback only unless allowed on Advanced settings)">
+</label>
+<label>Custom judge key{% if judge_custom_key_set %}; a key is saved{% endif %}
+<input name="judge_custom_key" type="password" autocomplete="new-password" placeholder="{% if judge_custom_key_set %}•••• saved — type to replace{% else %}Leave blank to keep{% endif %}" title="Stored only when you press Save judge key — never by auto-save">
+</label>
+<p class="muted">Stored only by the button below — auto-save never sends it.</p>
+<button type="submit" class="btn-secondary" id="judge-key-save-btn" title="Save the custom judge key typed above">Save judge key</button>
+<label>Custom model id
+<input name="judge_custom_model" type="text" maxlength="200" placeholder="model-id" title="Model id not in the list above">
+</label>
+</details>
+<div class="judge-fallbacks" id="judge-fallbacks">
+<h3>Automatic failover</h3>
+<p class="muted">Fallback judges are tried in this order when the active judge fails or is unreachable. A failing judge rests for 60 seconds before it is tried again. When every fallback fails, the fallback tier below is used.</p>
+<input type="hidden" name="judge_fallbacks" id="judge-fallbacks-json" value='{{ judge_fallbacks_json }}'>
+<ol class="judge-fallback-list" id="judge-fallback-list">
+{% if judge_fallback_rows.len() == 0 %}<li class="muted judge-fallback-empty">No fallback judges configured.</li>{% endif %}
+{% for f in judge_fallback_rows %}<li class="judge-fallback-row" data-fallback-provider="{{ f.provider }}" data-fallback-model="{{ f.model }}"><span class="judge-fallback-num">{{ loop.index }}.</span> <span class="judge-fallback-label">{{ f.label }}</span> <span class="judge-fallback-model">{{ f.provider }} — {{ f.model }}</span>{% if f.unavailable %} <span class="muted judge-fallback-unavailable">not available until its connection is configured</span>{% endif %} <label>Reasoning <select class="judge-fallback-reasoning" data-fallback-reasoning aria-label="Reasoning for fallback {{ f.label }}"><option value=""{% if f.reasoning == "" %} selected{% endif %}>Default</option><option value="low"{% if f.reasoning == "low" %} selected{% endif %}>low</option><option value="medium"{% if f.reasoning == "medium" %} selected{% endif %}>medium</option><option value="high"{% if f.reasoning == "high" %} selected{% endif %}>high</option><option value="xhigh"{% if f.reasoning == "xhigh" %} selected{% endif %}>xhigh</option><option value="max"{% if f.reasoning == "max" %} selected{% endif %}>max</option></select></label> <button type="button" class="btn-icon" data-fallback-move="up" aria-label="Move fallback {{ f.label }} up"{% if f.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-fallback-move="down" aria-label="Move fallback {{ f.label }} down"{% if f.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-fallback-remove aria-label="Remove fallback {{ f.label }}">×</button></li>{% endfor %}
+</ol>
+<p><label>fallback <select id="judge-fallback-add" class="model-select" aria-label="Add judge fallback"><option value="">Choose a judge model…</option>{% for o in judge_fallback_options %}<option value="{{ o.value }}"{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" id="judge-fallback-add-btn">Add fallback</button></p>
+<p><label>Judge fallback (when judge fails or times out)
+<select name="jev_fallback_tier">
+<option value="Simple"{% if judge_fallback_selected == "Simple" %} selected{% endif %}>Simple</option>
+<option value="Medium"{% if judge_fallback_selected == "Medium" %} selected{% endif %}>Medium</option>
+<option value="Complex"{% if judge_fallback_selected == "Complex" %} selected{% endif %}>Complex</option>
+<option value="Maximum"{% if judge_fallback_selected == "Maximum" %} selected{% endif %}>Maximum</option>
+</select>
+</label></p>
+</div>
+<noscript><p><button type="submit" class="btn-primary">Save judge settings</button></p></noscript>
+</form>
+</section>
+
+<section class="card" id="embeddings-card">
+<h2>Embeddings</h2>
+<p class="muted">Embedding models only. Chat tiers and speech chains never offer these.</p>
+<form method="post" action="/gui/models/embeddings" id="embeddings-form" data-autosave data-config-revision="{{ decision_config_revision }}">
+<input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="embeddings" id="embeddings-json" value='{{ embeddings_json }}'>
+<ol class="audio-chain-list" id="embeddings-list">
+{% if embeddings_selected.len() == 0 %}<li class="muted audio-chain-empty">No embedding model saved.</li>{% endif %}
+{% for m in embeddings_selected %}<li class="audio-chain-row" data-embeddings-ref="{{ m }}"><span class="audio-chain-label">{{ m }}</span> <span class="audio-chain-actions"><button type="button" class="btn-icon" data-embeddings-remove aria-label="Remove {{ m }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-embeddings-add id="embeddings-add" aria-label="Add embedding model"><option value="">Choose a model…</option>{% for o in embedding_options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-embeddings-add-btn id="embeddings-add-btn">Add model</button></p>
+<p class="audio-chain-status" data-embeddings-status id="embeddings-status" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript off: the list above is saved as shown. Use the controls below to change it, then Save.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+</section>
+
+<details class="row-card" id="judge-models-card">
+<summary>Judge models ({{ decision_rows.len() }})</summary>
+{% if decision_fetched_note != "" %}<p class="muted">{{ decision_fetched_note }}</p>{% endif %}
+{% if decision_unavailable_note != "" %}<p class="muted">{{ decision_unavailable_note }}</p>{% endif %}
+{% if decision_rows.len() == 0 %}
+<p class="muted">No judge models listed. Connect a provider or check the judge settings above.</p>
+{% else %}
+<div class="grid-wrap" data-grid-scroll tabindex="0">
+<table class="grid" id="grid-decision" data-grid>
+<thead><tr>
+<th data-type="text" data-filter="text">Model</th>
+<th data-type="tags" data-filter="tags">Provider</th>
+<th data-detail data-type="tags" data-filter="tags">Connected</th>
+<th data-detail data-type="num" data-filter="max">Price /1M</th>
+<th data-detail data-type="num" data-filter="min">Context</th>
+<th data-detail data-type="num" data-filter="min">Capability</th>
+<th data-type="num" data-filter="min">Composite</th>
+<th data-detail data-type="num" data-filter="min">Intelligence</th>
+<th data-detail data-type="num" data-filter="min">Calibration</th>
+<th data-detail data-type="num" data-filter="min">Speed axis</th>
+<th data-detail data-type="num" data-filter="min">Cost axis</th>
+<th data-detail data-type="num" data-filter="max">$ /1k decisions</th>
+<th data-detail data-type="num" data-filter="max">p50 s</th>
+<th data-detail data-type="text" data-filter="date">Benchmark date</th>
+</tr></thead>
+<tbody>
+{% for r in decision_rows %}
+<tr{% if r.is_active %} class="decision-active-row"{% endif %}>
+<td data-sort="{{ r.model_id }}" title="{{ r.model_id }}"><code>{{ r.model_id }}</code>{% if r.is_active %} <span class="tag-free">Active</span>{% endif %}{% if r.display_name != r.model_id %} <span class="muted">{{ r.display_name }}</span>{% endif %}</td>
+<td>{{ r.provider_label }}</td>
+<td>{{ r.connected_label }}</td>
+<td{% if r.price_label != "—" %} data-sort="{{ r.price_label }}"{% endif %}>{{ r.price_label }}</td>
+<td>{% if r.context_label != "—" %}{{ r.context_label }}{% else %}—{% endif %}</td>
+<td>{% if r.capability_label != "—" %}{{ r.capability_label }}{% else %}—{% endif %}</td>
+<td>{% if r.composite_label != "—" %}{{ r.composite_label }}{% else %}—{% endif %}</td>
+<td>{% if r.intelligence_label != "—" %}{{ r.intelligence_label }}{% else %}—{% endif %}</td>
+<td>{% if r.calibration_label != "—" %}{{ r.calibration_label }}{% else %}—{% endif %}</td>
+<td>{% if r.speed_axis_label != "—" %}{{ r.speed_axis_label }}{% else %}—{% endif %}</td>
+<td>{% if r.cost_axis_label != "—" %}{{ r.cost_axis_label }}{% else %}—{% endif %}</td>
+<td>{% if r.usd1000_label != "—" %}{{ r.usd1000_label }}{% else %}—{% endif %}</td>
+<td>{% if r.p50_label != "—" %}{{ r.p50_label }}{% else %}—{% endif %}</td>
+<td>{% if r.benchmark_date_label != "—" %}{% if r.benchmark_source_url != "" %}<a href="{{ r.benchmark_source_url }}" target="_blank" rel="noopener">{{ r.benchmark_date_label }}</a>{% else %}{{ r.benchmark_date_label }}{% endif %}{% else %}—{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+<details class="disclosure">
+<summary>About these benchmark figures</summary>
+<p class="muted">{{ decision_benchmark_note }}</p>
+<p class="muted">Source: <a href="https://benchmarkheaven.com/jev-models" target="_blank" rel="noopener">benchmarkheaven.com/jev-models</a> (JevBench). Blank means not in the snapshot.</p>
+</details>
+</details>
+
+<details class="row-card" id="decision-questions-card">
+<summary>Judge questions</summary>
+<p class="muted">Blank fields use the default; each field 10–2000 characters.</p>
+
+{% for r in decision_routers %}
+<form method="post" action="/gui/models/decision-questions" id="decision-form-{{ r.key }}" data-autosave data-config-revision="{{ decision_config_revision }}">
+<input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="decision_router_key" value="{{ r.key }}">
+<details class="row-card" data-decision-open="{{ r.key }}">
+<summary>{{ r.name }} - tier questions{% if r.is_custom %} (customised){% elif r.is_inherited %} (inherited){% else %} (default){% endif %}</summary>
+<div class="field-grid">
+<label>Tier instructions
+<textarea name="jev_instructions" rows="4">{{ r.instructions }}</textarea>
+</label>
+<label>Criterion SIMPLE
+<textarea name="jev_criteria_simple" rows="3">{{ r.criteria_simple }}</textarea>
+</label>
+<label>Criterion MEDIUM
+<textarea name="jev_criteria_medium" rows="3">{{ r.criteria_medium }}</textarea>
+</label>
+<label>Criterion COMPLEX
+<textarea name="jev_criteria_complex" rows="3">{{ r.criteria_complex }}</textarea>
+</label>
+<label>Criterion REASONING (Maximum)
+<textarea name="jev_criteria_reasoning" rows="3">{{ r.criteria_reasoning }}</textarea>
+</label>
+<label>Fallback tier
+<select name="jev_fallback_tier">
+<option value=""{% if r.fallback_selected == "" %} selected{% endif %}>Global default</option>
+<option value="Simple"{% if r.fallback_selected == "Simple" %} selected{% endif %}>Simple</option>
+<option value="Medium"{% if r.fallback_selected == "Medium" %} selected{% endif %}>Medium</option>
+<option value="Complex"{% if r.fallback_selected == "Complex" %} selected{% endif %}>Complex</option>
+<option value="Maximum"{% if r.fallback_selected == "Maximum" %} selected{% endif %}>Maximum</option>
+</select>
+</label>
+</div>
+<p><button type="submit" name="decision_reset" value="1" class="btn-secondary" formnovalidate>Reset {{ r.name }} to default</button></p>
+<noscript><button type="submit" class="btn-primary">Save</button></noscript>
+</details>
+</form>
+{% endfor %}
+
+<form method="post" action="/gui/models/decision-questions" id="decision-form-global" data-autosave data-config-revision="{{ decision_config_revision }}">
+<input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<details class="row-card" data-decision-open="global-struggle">
+<summary>Step-up question (struggle){% if struggle_is_custom %} (customised){% else %} (default){% endif %}</summary>
+<div class="field-grid">
+<label>Step-up instructions
+<textarea name="struggle_instructions" rows="4">{{ struggle_instructions }}</textarea>
+</label>
+<label>Criterion true (struggling)
+<textarea name="struggle_criteria_true" rows="3">{{ struggle_true }}</textarea>
+</label>
+<label>Criterion false (not struggling)
+<textarea name="struggle_criteria_false" rows="3">{{ struggle_false }}</textarea>
+</label>
+</div>
+</details>
+<details class="row-card" data-decision-open="global-quality">
+<summary>Quality question{% if quality_is_custom %} (customised){% else %} (default){% endif %}</summary>
+{% if quality_available_note != "" %}<p class="muted">{{ quality_available_note }}</p>{% endif %}
+<div class="field-grid">
+<label>Quality instructions
+<textarea name="quality_instructions" rows="4">{{ quality_instructions }}</textarea>
+</label>
+<label>Criterion good (pass)
+<textarea name="quality_criteria_good" rows="3">{{ quality_good }}</textarea>
+</label>
+<label>Criterion poor (fail)
+<textarea name="quality_criteria_poor" rows="3">{{ quality_poor }}</textarea>
+</label>
+</div>
+<p><button type="submit" name="decision_reset" value="1" class="btn-secondary" formnovalidate>Reset step-up and quality to default</button></p>
+<noscript><button type="submit" class="btn-primary">Save</button></noscript>
+</details>
+</form>
+</details>
+

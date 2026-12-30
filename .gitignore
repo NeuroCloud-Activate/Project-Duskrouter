@@ -1,0 +1,6 @@
+target/
+/data
+data-host/
+*.db*
+secrets.json
+.env

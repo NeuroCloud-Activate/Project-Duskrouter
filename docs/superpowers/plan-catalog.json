@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "workspaceId": "pmw_3cdc69dd09",
+  "plans": [
+    {
+      "id": "task-model-router",
+      "title": "Enforced Task Model Router",
+      "status": "superseded",
+      "planPath": "docs/superpowers/plans/2026-08-21-task-model-router.md",
+      "specPath": "docs/superpowers/specs/2026-08-21-task-model-router-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": [],
+      "affectedAnchors": [
+        { "file": ".opencode/plugins/model-selection-router/router-core.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/coordination.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/index.ts" }
+      ]
+    },
+    {
+      "id": "adaptive-index-context-packets",
+      "title": "Adaptive Index Context Packets",
+      "status": "superseded",
+      "planPath": "docs/superpowers/plans/2026-08-25-adaptive-index-context-packets.md",
+      "specPath": "docs/superpowers/specs/2026-08-25-adaptive-index-context-packets-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": [],
+      "affectedAnchors": [
+        { "file": ".opencode/plugins/model-selection-router/context-packet-provider.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/context-budget.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/coordination.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/index.ts" }
+      ]
+    },
+    {
+      "id": "project-plan-memory",
+      "title": "Project Plan Memory",
+      "status": "implemented",
+      "planPath": "docs/superpowers/plans/2026-08-31-project-plan-memory.md",
+      "specPath": "docs/superpowers/specs/2026-08-31-project-plan-memory-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": [],
+      "affectedAnchors": []
+    },
+    {
+      "id": "routed-codebase-memory-access",
+      "title": "Routed Codebase Memory Access",
+      "status": "superseded",
+      "planPath": "docs/superpowers/plans/2026-08-31-routed-codebase-memory-access.md",
+      "specPath": "docs/superpowers/specs/2026-08-31-routed-codebase-memory-access-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": [],
+      "affectedAnchors": [
+        { "file": ".opencode/plugins/model-selection-router/index.ts" },
+        { "file": ".opencode/plugins/model-selection-router/plugin-integration.test.mjs" },
+        { "file": "AGENTS.md" }
+      ]
+    },
+    {
+      "id": "open-computer-use-global-integration",
+      "title": "Open Computer Use Global Integration",
+      "status": "implemented",
+      "planPath": "docs/superpowers/plans/2026-09-01-open-computer-use-global-integration.md",
+      "specPath": "docs/superpowers/specs/2026-09-01-open-computer-use-global-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": [],
+      "affectedAnchors": [
+        { "file": ".opencode/plugins/model-selection-router/index.ts" },
+        { "file": ".opencode/plugins/model-selection-router/plugin-integration.test.mjs" },
+        { "file": "AGENTS.md" }
+      ]
+    },
+    {
+      "id": "isolated-overlay-segments",
+      "title": "Isolated Overlay Segments",
+      "status": "superseded",
+      "planPath": "docs/superpowers/plans/2026-09-02-isolated-overlay-segments.md",
+      "specPath": "docs/superpowers/specs/2026-09-02-isolated-overlay-segments-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": [],
+      "affectedAnchors": [
+        { "file": ".opencode/plugins/model-selection-router/coordination.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/index.ts" },
+        { "file": ".opencode/plugins/model-selection-router/plugin-integration.test.mjs" },
+        { "file": "AGENTS.md" }
+      ]
+    },
+    {
+      "id": "role-first-mechanical-router",
+      "title": "Role-First Mechanical Router",
+      "status": "superseded",
+      "planPath": "docs/superpowers/plans/2026-09-02-role-first-mechanical-router.md",
+      "specPath": "docs/superpowers/specs/2026-09-02-role-first-mechanical-router-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": ["task-model-router", "adaptive-index-context-packets", "routed-codebase-memory-access", "isolated-overlay-segments"],
+      "affectedAnchors": [
+        { "file": ".opencode/package.json" },
+        { "file": ".opencode/skills/model-selection/router-policy.json" },
+        { "file": ".opencode/plugins/model-selection-router/router-core.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/context-broker.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/codebase-memory-mcp-client.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/context-packet-provider.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/context-budget.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/ownership-context.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/overlay-diff.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/coordination.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/index.ts" },
+        { "file": "AGENTS.md" }
+      ]
+    },
+    {
+      "id": "mechanical-context-segment-orchestration",
+      "title": "Mechanical Context and Segment Orchestration",
+      "status": "approved",
+      "planPath": "docs/superpowers/plans/2026-09-04-mechanical-context-segment-orchestration.md",
+      "specPath": "docs/superpowers/specs/2026-09-04-mechanical-context-segment-orchestration-design.md",
+      "lastReviewedRevision": "unknown",
+      "supersedes": ["role-first-mechanical-router"],
+      "affectedAnchors": [
+        { "file": ".opencode/plugins/model-selection-router/router-core.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/context-broker.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/context-packet-provider.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/ownership-context.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/index-integration.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/overlay-diff.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/coordination.mjs" },
+        { "file": ".opencode/plugins/model-selection-router/index.ts" },
+        { "file": ".opencode/plugins/model-selection-router/plugin-integration.test.mjs" },
+        { "file": ".opencode/skills/model-selection/SKILL.md" },
+        { "file": "AGENTS.md" },
+        { "file": "README.md" }
+      ]
+    }
+  ]
+}

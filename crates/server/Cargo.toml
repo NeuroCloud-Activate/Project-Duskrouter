@@ -1,0 +1,43 @@
+[package]
+name = "duskrouter-server"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "duskrouter"
+path = "src/main.rs"
+
+[dependencies]
+autorouter-core = { path = "../core" }
+tokio = { version = "=1.55.0", features = ["full"] }
+axum = { version = "=0.8.9", features = ["macros", "multipart"] }
+hyper = { version = "=1.13.1", features = ["full"] }
+tower-http = { version = "=0.7.1", features = ["cors", "limit", "timeout", "trace"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "stream", "json", "charset", "http2", "multipart"] }
+aws-lc-rs = { version = "=1.20.0", features = ["prebuilt-nasm"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+arc-swap = "=1.9.5"
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "functions", "cache"] }
+argon2 = "=0.6.0"
+sha2 = "=0.11.3"
+rand = "=0.8.5"
+chrono = "=0.4.46"
+chrono-tz = "=0.10.4"
+qrcode = { version = "=0.15.0", default-features = false, features = ["svg"] }
+rust-embed = { version = "=8.14.0", features = ["axum-ex"] }
+askama = "=0.16.1"
+regex = "=1.13.2"
+http = "=1.6.0"
+bytes = "=1.12.2"
+futures-util = { version = "=0.3.34", features = ["sink"] }
+mimalloc = "=3.7.3"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "registry"] }
+rmcp = { version = "=3.17.0", features = ["server", "server-side-http", "macros", "transport-io", "transport-streamable-http-server"] }
+utoipa = { version = "=6.0.0", features = ["axum_extras"] }
+
+[dev-dependencies]
+wiremock = "=0.6.5"
+tempfile = "=3.27.0"
+rmcp = { version = "=3.17.0", features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }

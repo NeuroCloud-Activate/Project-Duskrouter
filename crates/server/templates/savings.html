@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Savings</h1>
+
+<section class="card savings-top">
+  <div class="chip-row savings-ranges" aria-label="Range">
+    {% for r in ranges %}
+    <a class="sand-tab{% if r.selected %} active{% endif %}" href="/gui/savings?range={{ r.value }}"{% if r.selected %} aria-current="page"{% endif %} title="Show savings for this time range">{{ r.label }}</a>
+    {% endfor %}
+  </div>
+
+  <p class="muted savings-caption">{{ basis_caption }}{% if counted_tag != "" %} · {{ counted_tag }}{% endif %}</p>
+  {% if range_note != "" %}<p class="notice savings-range-note">{{ range_note }}</p>{% endif %}
+</section>
+
+<div id="savings-live" hx-get="/gui/savings/partial?range={{ range }}" hx-trigger="every 60s" hx-target="#savings-live" hx-swap="innerHTML">
+{# Savings figures refresh at most once a minute: this div polls the partial every 60s (server-side 60s render cache). #}
+<section class="card savings-page" id="savings-live-section">
+<section id="savings-headline">
+  <h2>What plans saved you</h2>
+  <p class="savings-fig-note">Counted plan connections, selected period. Billed pay-per-use included.</p>
+  <p class="muted">{{ headline }}</p>
+  <div class="tile-grid tiles-4 savings-tiles">
+    <div class="tile"><span class="stat-label">At API list prices</span><span class="stat-value">{{ sub_api_list }}</span><p class="savings-fig-note">Counted usage at published API prices.</p></div>
+    <div class="tile"><span class="stat-label">Really paid</span><span class="stat-value">{{ sub_actual }}{% if sub_est_mark %} <span class="est-mark">est.</span>{% endif %}</span><p class="savings-fig-note">Plan fees for counted plan connections in this period.</p></div>
+    <div class="tile"><span class="stat-label">Saved vs API list prices</span><span class="stat-value">{{ sub_saved }}</span><p class="savings-fig-note">API list total minus what you really paid.</p></div>
+    <div class="tile"><span class="stat-label">Value multiple</span><span class="stat-value">{{ sub_value }}</span><p class="savings-fig-note">How many times the API list price your plans covered.</p></div>
+  </div>
+    {% if sub_note != "" %}<p class="muted">{{ sub_note }}</p>{% endif %}
+  {% if sub_list_unknown_note != "" %}<p class="muted">{{ sub_list_unknown_note }}</p>{% endif %}
+</section>
+</section>
+
+<section class="card savings-page" id="savings-by-provider">
+  <h2>By provider</h2>
+  <p class="savings-legend">Saved = API list prices minus really paid, per row. Tap a row to see more.</p>
+  <div class="grid-wrap" data-grid-scroll tabindex="0">
+  <table class="grid" id="grid-savings-providers" data-grid>
+    <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="num" data-filter="min">At API list prices</th><th data-type="num" data-filter="min">Really paid</th><th data-type="num" data-filter="min">Saved</th><th data-detail data-type="text" data-filter="select">Plan</th><th data-detail data-type="num">Requests</th><th data-detail data-type="text" data-filter="date">Last used</th></tr></thead>
+    <tbody>
+    {% for p in by_provider %}
+    <tr><td data-sort="{{ p.provider }}">{{ p.provider }}</td><td>{{ p.spent }}</td><td>{{ p.actual }}{% if p.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td><td>{{ p.saved }}</td><td>{{ p.plan }}{% if p.est_mark %} <span class="est-mark">est.</span>{% endif %}{% if p.fee_clipped %} <span class="muted">(from first use through DuskRouter)</span>{% endif %}{% if p.not_counted %} <span class="muted">(not counted)</span>{% endif %}</td><td>{{ p.requests }}</td><td{% if p.last_used_sort != "" %} data-sort="{{ p.last_used_sort }}"{% endif %}>{{ p.last_used_label }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="card savings-page" id="savings-money">
+  <h2>Token costs</h2>
+  <p class="savings-legend">Really paid (all traffic) = billed pay-per-token plus all plan fees.</p>
+  <details class="disclosure" id="savings-how" data-open-key="savings-how">
+    <summary>How this is calculated</summary>
+    <p class="muted">Three honest views: API list price, plan-share actual, and the flat subscription period. Routed savings (below) compare only auto-routed requests against the COMPLEX baseline. Estimated figures are marked <span class="est-mark">est.</span>; unknown is —, never $0.</p>
+  {% if has_classes %}
+  <div class="grid-wrap" data-grid-scroll tabindex="0">
+  <table class="grid" id="grid-savings-classes" data-grid>
+    <thead><tr><th data-type="text" data-filter="text">Token type</th><th data-type="num">Tokens</th><th data-type="num" data-filter="min">At API list prices</th><th data-type="num" data-filter="min">Billed per type</th><th data-type="num">Plan fee slice</th></tr></thead>
+    <tbody>
+    {% for c in classes %}
+    <tr><td data-sort="{{ c.label }}">{{ c.label }}</td><td>{{ c.tokens }}</td><td>{{ c.cost }}</td><td>{{ c.actual_cost }}</td><td>{{ c.plan_share }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% if write_estimated_note != "" %}<p class="muted">{{ write_estimated_note }}</p>{% endif %}
+  {% else %}<p class="muted">No priced token types yet.</p>{% endif %}
+  <p class="muted">Token type (API list price) prices tokens at catalog API rates. Billed per type is what was really billed by pay-per-token providers. Plan fee slice is each plan's period fee (the same day-prorated fee as the subscriptions below) spread across token types by their API list value — a plan's share, not a per-token bill. Attributed actual is a usage estimate for plan rows, shown separately and never added to what you paid. Plan-use estimate: {{ classes_actual_attribution }} — the estimated value of plan usage, not money paid.</p>
+  <p class="muted">&ldquo;Without DuskRouter&rdquo; prices each routed request at the baseline model named above (the priciest priced COMPLEX-tier member, or your configured baseline). Prices use the model's published input and output prices. &ldquo;Saved&rdquo; is that figure minus what DuskRouter actually spent. Requests where the provider did not report a cost use token counts and list prices instead, and carry an <span class="est-mark">est.</span> mark in Activity.</p>
+  <p class="muted">In plain terms: &ldquo;Really paid&rdquo; is your plan fees for the period (spread across the tokens you used) plus any pay-per-token bills. &ldquo;Saved&rdquo; is what those same requests would cost at the baseline model's published API prices minus what you actually spent. Plans already paid for count as a small per-request share, so DuskRouter uses them before pay-as-you-go; unknown prices show as —, never $0.</p>
+  </details>
+  <div class="tile-grid tiles-3 savings-tiles">
+    <div class="tile"><span class="stat-label">Tokens at API list prices</span><span class="stat-value">{{ classes_list_total }}</span><p class="savings-fig-note">All priced tokens valued at published API prices.</p></div>
+    <div class="tile"><span class="stat-label">Really paid (all traffic)</span><span class="stat-value">{{ classes_paid_total }}</span><p class="savings-fig-note">Bills: {{ classes_actual_total }} · Plan fees: {{ classes_plan_share_total }}</p>{% if classes_unsplit_note != "" %}<p class="muted">{{ classes_unsplit_note }}</p>{% endif %}</div>
+    {% if classes_unsplit_plan_fee != "—" %}<div class="tile"><span class="stat-label">Unsplit plan fees</span><span class="stat-value">{{ classes_unsplit_plan_fee }}</span><p class="savings-fig-note">Plan fees with no priced use to spread over.</p></div>{% endif %}
+  </div>
+  {% if classes_unknown_note != "" %}<p class="muted">{{ classes_unknown_note }}</p>{% endif %}
+  {% if has_subscriptions %}
+  <h3>Subscriptions</h3>
+  <p class="savings-legend">Per month = the full monthly plan price. For this period = monthly price scaled to the days shown. Plan used = share of the plan allowance used.</p>
+  <div class="grid-wrap" data-grid-scroll tabindex="0">
+  <table class="grid" id="grid-savings-subscriptions" data-grid>
+    <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="text" data-filter="select">Plan</th><th data-type="num">Per month</th><th data-type="num" data-filter="min">For this period</th><th data-type="text">Plan used</th></tr></thead>
+    <tbody>
+    {% for s in subscriptions %}
+      <tr><td data-sort="{{ s.provider }}">{{ s.provider }}</td><td>{{ s.plan }}</td><td>{{ s.monthly_price }}</td><td>{{ s.period_cost }}{% if s.est_mark %} <span class="est-mark">est.</span>{% endif %}{% if s.fee_clipped %} <span class="muted">(from first use through DuskRouter)</span>{% endif %}</td><td>{{ s.utilization }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<details class="card disclosure savings-page" id="savings-detail" data-open-key="savings-detail">
+<summary>More detail</summary>
+
+<section id="savings-actual">
+  <h2>Routed requests: really paid</h2>
+  <p class="muted">Auto-routed requests only, where both prices are known. <span title="Claude usage outside DuskRouter in the same window raises utilization, so the estimate is biased up and never inflates savings.">Claude outside use raises the estimate ⓘ</span></p>
+  {% if has_actual %}
+  <div class="tile-grid tiles-3 savings-tiles">
+    <div class="tile"><span class="stat-label">Routed, really paid</span><span class="stat-value">{{ actual_total_cost }}</span><p class="savings-fig-note">What auto-routed requests really cost.</p></div>
+    <div class="tile"><span class="stat-label">Routed, top-model cost</span><span class="stat-value">{{ actual_baseline_cost }}</span><p class="savings-fig-note">The same requests priced at the top model.</p></div>
+    <div class="tile"><span class="stat-label">Routed saving</span><span class="stat-value">{{ actual_saved }} ({{ actual_saved_pct }})</span><p class="savings-fig-note">Top-model cost minus really paid, routed only.</p></div>
+  </div>
+  <p class="muted">{{ actual_note }}</p>
+  {% else %}
+  <p class="muted">No actual figure yet — actual needs a plan-priced connection (OpenCode Go, or a typed monthly price/cap). API-price rows are still above.</p>
+  {% endif %}
+</section>
+
+<section id="efficiency-card">
+  <h2>Efficiency — cost per clean finish</h2>
+  <p class="savings-fig-note">All-time figures, not the selected period. Tap a row to see more.</p>
+  <details class="disclosure" data-open-key="savings-efficiency-how">
+    <summary>How this is calculated</summary>
+    <p class="muted">Objective signals only, labelled so. {{ eff_margin_note }}</p>
+  </details>
+  {% if eff_has_rows %}
+  <div class="grid-wrap" data-grid-scroll tabindex="0">
+  <table class="grid" id="grid-savings-efficiency" data-grid>
+    <thead><tr><th data-type="text" data-filter="text">Model</th><th data-type="text" data-filter="select">Kind of work</th><th data-type="num">Weighted tries</th><th data-type="num">Success rate</th><th data-detail data-type="num" data-filter="min">API list $ per success</th><th data-detail data-type="num" data-filter="min">Quota tokens per success</th><th data-detail data-type="num">Tries per success</th><th data-detail data-type="text" data-filter="select">Coverage</th><th data-detail data-type="text" data-filter="select">Verdict</th></tr></thead>
+    <tbody>
+    {% for e in eff_rows %}
+    <tr><td data-sort="{{ e.candidate }}">{{ e.candidate }}{% if e.is_incumbent %} <span class="muted">(current pick)</span>{% endif %}</td><td>{{ e.stratum }}</td><td>{{ e.effective_n }}</td><td>{{ e.clean_rate }} ({{ e.clean_ci }})</td><td>${{ e.cost_list }}</td><td>{{ e.cost_quota }}</td><td>{{ e.attempts_per_clean }}</td><td>{{ e.coverage }}</td><td>{{ e.verdict }} · {{ e.label }}{% if e.apply_hint != "" %} · <a href="{{ e.apply_hint }}">Edit in Routers</a>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="muted">{{ eff_empty_note }}</p>
+  {% endif %}
+  <p class="muted">{{ eff_limits }}</p>
+</section>
+
+<section id="savings-auto-router">
+  <h2>Auto router</h2>
+  <p class="savings-fig-note">Auto-routed requests only, where both prices are known.</p>
+  <div class="tile-grid tiles-3 savings-tiles">
+    <div class="tile"><span class="stat-label">Routed, API list prices</span><span class="stat-value">{{ auto_routed_list }}</span><p class="savings-fig-note">Auto-routed requests at API list prices.</p></div>
+    <div class="tile"><span class="stat-label">If all top model</span><span class="stat-value" title="{{ baseline_model_label }}">{{ auto_baseline_list }}</span><p class="savings-fig-note">The same requests if sent to the top model.</p></div>
+    <div class="tile"><span class="stat-label">Routed saving</span><span class="stat-value">{{ auto_saved }} ({{ auto_saved_pct }})</span><p class="savings-fig-note">API list price saving from cheaper routing, routed only.</p></div>
+  </div>
+  <p class="muted">Only auto-routed requests. {{ auto_note }}</p>
+  {% if baseline_model_label != "" %}<p class="muted">Top Complex model: <b>{{ baseline_model_label }}</b> — the comparison model for auto-routed requests.</p>{% endif %}
+</section>
+
+<section id="savings-body">
+  <p class="muted">Really paid by model is the share of the plan used, so it does not add up to the plan fees.</p><h2>Cost by model</h2>
+  <p class="savings-legend">Top-model cost and Saved cover only routed requests where both prices are known. Tap a row to see more.</p>
+  <div class="grid-wrap" data-grid-scroll tabindex="0">
+  <table class="grid" id="grid-savings-models" data-grid>
+    <thead><tr><th data-type="text" data-filter="text">Model</th><th data-type="num">Requests</th><th data-type="num">Tokens in</th><th data-detail data-type="num">Tokens out</th><th data-type="num" data-filter="min">At API list prices</th><th data-detail data-type="num" data-filter="min">Top-model cost</th><th data-type="num" data-filter="min">Saved</th><th data-type="num" data-filter="min">Really paid est.</th><th data-detail data-type="text" data-filter="date">Last used</th></tr></thead>
+    <tbody>
+    {% for m in by_model %}
+      <tr><td data-sort="{{ m.model }}">{{ m.model }}</td><td>{{ m.requests }}</td><td>{{ m.tokens_in }}</td><td>{{ m.tokens_out }}</td><td>{{ m.cost }}</td><td>{{ m.baseline_cost }}</td><td>{{ m.saved }}</td><td>{{ m.actual_cost }}{% if m.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td><td{% if m.last_used_sort != "" %} data-sort="{{ m.last_used_sort }}"{% endif %}>{{ m.last_used_label }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <h2>Tier distribution</h2>
+  <p class="savings-fig-note">Share of counted routed requests by difficulty type.</p>
+  {% for t in by_tier %}
+  <div class="prob-row"><span class="prob-tier tier-{{ t.css }}">{{ t.label }}</span><span class="meter"><span class="meter-fill {{ t.fill_class }}" style="{{ t.width_style }}"></span></span><span>{{ t.count }} ({{ t.share_text }})</span></div>
+  {% endfor %}
+  <div class="tile-grid tiles-2 savings-tiles">
+    <div class="tile"><span class="stat-label">Cache-read tokens</span><span class="stat-value">{{ cache_read }}</span><p class="savings-fig-note">Write tokens and hit rate are listed below.</p><p class="muted">Write tokens: {{ cache_write }}</p><p class="muted">Hit rate: {{ cache_hit_rate }}</p></div>
+    <div class="tile"><span class="stat-label">Extra wait added</span><span class="stat-value stat-small">{{ overhead_p50 }} / {{ overhead_p95 }}</span><p class="savings-fig-note">Typical / slow moments. Time to first reply is listed below.</p><p class="muted">Time to first reply (typical / slow moments): {{ ttft_p50 }} / {{ ttft_p95 }} (shown separately)</p></div>
+  </div>
+</section>
+
+<section id="savings-quality">
+  <h2>Quality per task</h2>
+  <p class="savings-legend">API list $ per task = API list price cost averaged over tasks, in the selected period. Scores need 30 scored tasks; below 30 shows &ldquo;x of 30 scored&rdquo;.</p>
+  {% if has_quality %}
+  <div class="grid-wrap" data-grid-scroll tabindex="0">
+  <table class="grid" id="grid-savings-quality" data-grid>
+    <thead><tr><th data-type="text" data-filter="text">Model</th><th data-type="num">Tasks</th><th data-type="num">Requests</th><th data-type="num">Quality per task</th><th data-type="num" data-filter="min">API list $ per task</th></tr></thead>
+    <tbody>
+    {% for q in quality_rows %}
+    <tr><td data-sort="{{ q.model }}">{{ q.model }}</td><td>{{ q.tokens_in }}</td><td>{{ q.requests }}</td><td>{{ q.tokens_out }}</td><td>{{ q.cost }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<p class="muted">No quality scores yet.</p>{% endif %}
+</section>
+</details>
+<div id="savings-live-end"></div>
+</div>
+{% endblock %}

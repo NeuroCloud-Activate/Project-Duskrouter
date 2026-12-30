@@ -1,0 +1,112 @@
+"use strict";
+/* Behaviour test: nameless audio UI pickers must not trigger autosave.
+   The "Add model" select (select.model-select[data-audio-add]) carries no
+   name and is never serialized in the form body; the hidden audio_chain
+   input carries the value and must still save when its change fires
+   (writeList path). Custom-ref audio control is gone (B-embedding slice).
+   Run: node crates/server/assets/audio-wiring.test.cjs */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { JSDOM } = require(path.join(process.env.TEMP, "opencode", "grid-harness", "node_modules", "jsdom"));
+const SRC = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function audioForm() {
+  return '<form method="post" action="/gui/routers/audio-chains" id="transcription-audio-form" data-autosave data-config-revision="r1">' +
+    '<input type="hidden" name="config_revision" value="r1">' +
+    '<input type="hidden" name="_csrf" value="t">' +
+    '<input type="hidden" name="audio_mode" value="transcription">' +
+    '<input type="hidden" name="audio_chain" value="[]">' +
+    '<p><span data-autosave-status>All saved</span></p>' +
+    '<select class="model-select" data-audio-add><option value="">Add model</option><option value="prov/m1">M1</option></select>' +
+    '<button type="button" data-audio-add-btn id="transcription-audio-add-btn">Add model</button>' +
+
+    '<button type="submit">Save</button></form>';
+}
+
+function makePage(fetchImpl) {
+  const dom = new JSDOM(
+    '<!DOCTYPE html><html><head><meta name="csrf-token" content="t"></head><body><div id="live-region"></div>' + audioForm() + "</body></html>",
+    { url: "http://127.0.0.1/gui/routers?tab=audio", runScripts: "outside-only" }
+  );
+  const w = dom.window;
+  w.fetch = fetchImpl;
+  w.eval(SRC);
+  w.document.dispatchEvent(new w.Event("DOMContentLoaded", { bubbles: true }));
+  return { w: w, doc: w.document };
+}
+function fire(w, el, type, props) {
+  const Ctor = type === "keydown" ? w.KeyboardEvent : w.Event;
+  const ev = new Ctor(type, Object.assign({ bubbles: true, cancelable: true }, props || {}));
+  el.dispatchEvent(ev);
+  return ev;
+}
+
+(async () => {
+  const mkFetch = (c) => async function (url, opts) {
+    if (opts && opts.method === "POST") c.posts++;
+    return { status: 200, text: async () => '{"ok":true,"msg":"Saved","rev":"r2"}' };
+  };
+
+  // T1: nameless Add-model select change must not autosave.
+  {
+    const c = { posts: 0 };
+    const { w, doc } = makePage(mkFetch(c));
+    const sel = doc.querySelector("select[data-audio-add]");
+    assert.ok(sel && !sel.name, "T1 setup: add-model select is nameless");
+    sel.value = "prov/m1";
+    fire(w, sel, "change");
+    await sleep(400);
+    assert.equal(c.posts, 0, "T1: picking in nameless add-model select fires no autosave POST");
+    console.log("T1 ok (nameless select change: no save)");
+  }
+
+  // T2: Custom-ref audio control gone; nameless controls still never save.
+  {
+    const c = { posts: 0 };
+    const { w, doc } = makePage(mkFetch(c));
+    const inp = doc.querySelector("input[data-audio-custom]");
+    assert.ok(!inp, "T2: no data-audio-custom control remains");
+    assert.ok(SRC.indexOf("[data-audio-custom]") < 0, "T2: app.js has no custom-audio selector");
+    const sel = doc.querySelector("select[data-audio-add]");
+    sel.value = "prov/m1";
+    fire(w, sel, "input");
+    fire(w, sel, "keydown", { key: "Enter" });
+    fire(w, sel, "focusout");
+    await sleep(850);
+    assert.equal(c.posts, 0, "T2: nameless add-model still fires no autosave POST");
+    console.log("T2 ok (no custom control; nameless add: no save)");
+  }
+
+  // T3: hidden audio_chain (named) change still saves (writeList path).
+  {
+    const c = { posts: 0 };
+    const { w, doc } = makePage(mkFetch(c));
+    const hidden = doc.querySelector("input[name='audio_chain']");
+    assert.ok(hidden && hidden.name === "audio_chain", "T3 setup: hidden audio_chain is named");
+    hidden.value = '["prov/m1"]';
+    fire(w, hidden, "change");
+    await sleep(900);
+    assert.equal(c.posts, 1, "T3: named audio_chain change still saves");
+    console.log("T3 ok (named hidden saves)");
+  }
+
+  // T4: source guards present in all four wireAutosave listeners.
+  {
+    const w0 = SRC.indexOf("function wireAutosave");
+    const seg = w0 >= 0 ? SRC.slice(w0, w0 + 9000) : "";
+    const listeners = ["change", "input", "keydown", "focusout"];
+    for (const ev of listeners) {
+      assert.ok(seg.indexOf('form.addEventListener("' + ev + '"') >= 0, "T4: wireAutosave has " + ev + " listener");
+    }
+    const nameless = (seg.match(/!\s*t\.name\b/g) || []).length;
+    assert.ok(nameless >= 4, "T4: nameless-control guard (!t.name) present in all four listeners, found " + nameless);
+    console.log("T4 ok (source guards in all four listeners)");
+  }
+
+  console.log("audio-wiring.test.cjs: all checks passed");
+})().catch(function (e) {
+  console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});

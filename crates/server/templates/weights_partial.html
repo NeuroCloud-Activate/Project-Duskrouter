@@ -1,0 +1,9 @@
+{% if tiers.is_empty() %}<p class="muted">No grouped model weighting yet.</p>{% endif %}
+{% for tier in tiers %}
+<section class="weights-block" aria-label="Load weighting {{ tier.label }}">
+  <p class="weights-title">{{ tier.label }}</p>
+  {% for group in tier.groups %}
+  <p class="weights-line"><span class="weights-model">{{ group.model }}</span> {% for entry in group.entries %}<span class="weights-entry">{{ entry.label }} {{ entry.percent }}%{% if entry.note.len() > 0 %} <em>({{ entry.note }})</em>{% endif %}</span>{% if !loop.last %} · {% endif %}{% endfor %}</p>
+  {% endfor %}
+</section>
+{% endfor %}

@@ -1,0 +1,88 @@
+# DuskRouter (plan Task 30 / spec SS13.1).
+#
+#   docker compose up -d --build
+#
+# The named volume holds DB/config - WAL on a Windows bind mount is
+# unsafe per spec SS13.1.
+
+services:
+  duskrouter:
+    build: .
+    image: duskrouter:latest
+    container_name: duskrouter
+    # DEFECT 1 fix: run as the image's nonroot user (65532) explicitly.
+    # The named volume's root is owned by uid 0 (Docker initializes a
+    # fresh volume from the image dir ONLY at creation; an existing
+    # root-owned volume never inherits the Dockerfile chown prep), so
+    # uid 65532 cannot create /data/duskrouter.sqlite -> store open
+    # fails -> fail-closed /api 404 or crash-loop. Running as 65532
+    # here matches the image USER and keeps named-volume first-use
+    # ownership consistent. If `docker compose logs` shows
+    # "unable to open database file", the existing volume is still
+    # root-owned: remove it once (`docker compose down -v`) so Compose
+    # recreates it from the image's /data (chowned 65532 in the
+    # Dockerfile prep stage) â€” data loss is limited to the DB inside
+    # that volume (setup-token/secrets.json live there too; re-bootstrap).
+    user: "65532:65532"
+    restart: unless-stopped
+    ports:
+      # LAN bind (USER default, decisions Â§9/Â§31): phone on the same Wi-Fi
+      # Tunnel-only (MEDIUM R1 MEDIUM-1): loopback host publish below,
+      # so LAN clients cannot reach /gui or /api directly and bypass
+      # Cloudflare Access (Access guards only the tunnel path).
+      # Host-side cloudflared reaches this loopback publish, so only
+      # host-local processes reach the origin from outside. The
+      # container-internal 0.0.0.0 bind below stays for Docker peers;
+      # this host publish is the real gate. (Supersedes prior LAN bind:
+      # # reaches http://<LAN-IP>:4141/gui over plain HTTP with password
+      # login — Access guards
+      # only the tunnel path) â€” see docs/exposure-tunnel.md.
+      # USER REQUIREMENT, overrides the tunnel-only note above: DuskRouter must
+      # stay reachable on the home network. Do not narrow this to 127.0.0.1.
+      - "4141:4141"
+    environment:
+      # Container-internal bind: must stay 0.0.0.0 so Docker's published
+      # port reaches the server (and cross-container traffic on the compose
+      # network can reach it). The host-side publish above decides
+      # LAN vs loopback exposure; this line does not. The binary's own
+      # default (unset env) is loopback 127.0.0.1:4141 for host/tunnel-only
+      # runs; this env line is the container override.
+      DUSKROUTER_LISTEN: 0.0.0.0:4141
+      DUSKROUTER_DATA_DIR: /data
+      # Secure cookies are request-scoped (auto-on behind a publicHost /
+      # https). Force on unconditionally with the line below if the GUI
+      # is only ever reached over https:
+      # DUSKROUTER_SECURE_COOKIES: "1"
+      TZ: America/New_York
+      RUST_LOG: info
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - duskrouter-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - "no-new-privileges:true"
+    # seccomp: default Docker profile (distroless static binary needs no extra syscalls; overriding would only widen). Stated explicitly so a future profile change is a deliberate diff.
+    cap_drop:
+      - ALL
+    # W2 defect 3: justified 1 GiB (was 256m, which OOM-killed under
+    # large-body concurrency â€” host RSS read 1.45 GB in the capacity
+    # sweep. Budget: held-body cap 512 MiB (HELD_BYTES_CAP, in-code
+    # semaphore) + process/SQLite/upstream overhead â‰ˆ 300 MiB headroom,
+    # so the cap is enforced in code well before the container limit
+    # bites; this limit is the outer guard, not the working budget.)
+    mem_limit: 1g
+    healthcheck:
+      # Same check as the image HEALTHCHECK (distroless has no wget/curl):
+      # the binary GETs http://127.0.0.1:4141/healthz itself.
+      test: ["CMD", "/duskrouter", "healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  duskrouter-data:

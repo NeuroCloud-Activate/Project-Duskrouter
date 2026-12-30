@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Providers</h1>
+<p><a class="btn-primary" href="/gui/wizard?step=1" title="Set up a provider with the wizard">Add provider</a></p>
+
+{% for p in providers %}
+{% if !p.is_claude_token %}
+<details class="row-card provider-card provider-details" data-conn="{{ p.id }}" id="provider-{{ p.id }}"{% if p.force_open %} data-force-open="1"{% endif %}{% if p.is_open %} open{% endif %}>
+<summary class="row-summary provider-summary"><span class="row-title"><span class="provider-name">{{ p.display_name }}</span>{% if p.badge_label != "" %}<span class="pill">{{ p.badge_label }}</span>{% endif %}</span><span class="row-status">{{ p.ready_label }}{% if p.summary_usage_label != "" %} · {{ p.summary_usage_label }}{% endif %}</span></summary>
+  <div class="provider-body" id="provider-body-{{ p.id }}">
+  {% if p.is_acp_antigravity %}<p class="bridge-status">{{ p.acp_status }}</p>
+  {% if p.acp_ready %}
+<button type="button" class="btn-quiet" data-acp-connect="antigravity" data-conn="{{ p.id }}">Connect again</button>
+{% else %}
+<button type="button" class="btn-primary" data-acp-connect="antigravity" data-conn="{{ p.id }}">Connect local Antigravity</button>
+{% endif %}
+<p class="muted" data-acp-detail>Sign in locally with `agy acp --login` if asked, then Connect.</p>
+  {% endif %}
+{% if p.is_acp_claude %}
+<p class="bridge-status">{{ p.acp_status }}</p>
+{% if p.acp_ready %}
+<button type="button" class="btn-quiet" data-acp-connect="claude" data-conn="{{ p.id }}">Connect again</button>
+{% else %}
+<button type="button" class="btn-secondary" data-acp-connect="claude" data-conn="{{ p.id }}">Connect local Claude Code</button>
+{% endif %}
+<p class="muted" data-acp-detail>Uses the local `claude` CLI via the claude-agent-acp adapter; sign in locally if asked, then Connect.</p>
+{% endif %}
+  {% if p.windows.len() > 0 %}
+  {% for w in p.windows %}
+  <div class="mrow"><span class="ml">{{ w.label }}</span><span class="mrow-meter"><span class="meter"><span class="meter-fill {{ w.fill_class }}" style="width:{{ w.used_pct }}%"></span></span><span class="mv">{{ w.used_pct }}% used{% if w.reset_line != "" %} · {{ w.reset_line }}{% endif %}</span></span></div>
+  {% endfor %}
+  {% endif %}
+  {% if p.usage_label != "" %}<p class="muted">Usage: {{ p.usage_label }}</p>{% endif %}
+  {% if p.forecast_line.contains("left now") %}<p class="muted">Forecast: {{ p.forecast_line }}</p>{% endif %}
+  {% if p.claude_plan_note != "" %}<p class="muted">{{ p.claude_plan_note }}</p>{% endif %}
+  {% if p.usage_note != "" %}<p class="muted">{{ p.usage_note }}</p>{% endif %}
+  {% if p.extra_note != "" %}<p class="muted">{{ p.extra_note }}</p>{% endif %}
+  <div class="stat"><span>Share of traffic <b>{{ p.served_share_label }}</b></span><span>Requests served (all time) <b>{{ p.served_count }}</b></span>{% if p.last_used_label != "" %}<span>{{ p.last_used_label }}</span>{% endif %}</div>
+{% if p.usage_30d_label != "" %}<p class="muted">{{ p.usage_30d_label }}</p>{% endif %}
+  {% if p.ineligible_models_label != "" %}<p class="muted">Models: {{ p.ineligible_models_label }} (listed on Models page, not routable)</p>{% endif %}
+<p class="provider-models"><a class="btn-secondary" href="/gui/models?conn={{ p.id }}" title="Show the models this provider offers">View models</a>{% if p.models_label != "" %} <span class="muted">{{ p.models_label }}</span>{% endif %}</p>
+  {% if !p.is_acp_claude && !p.is_acp_antigravity %}<p class="muted">Key: <span class="key-status">{{ p.key_status }}</span></p>
+  <form method="post" action="/gui/providers/test" class="inline-form test-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="id" value="{{ p.id }}">
+    <button type="submit" name="op" value="test" class="btn-secondary" title="Test this connection with its saved key">Test</button>
+  </form>
+  <details class="disclosure replace-key"{% if show_test_result && test_conn_id == p.id %} open{% endif %}>
+    <summary>Replace key</summary>
+    <form method="post" action="/gui/providers/test" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+      <input type="hidden" name="id" value="{{ p.id }}">
+      <label>New API key <input name="apiKey" type="password" autocomplete="new-password" placeholder="Paste the replacement key"></label>
+      <button type="submit" name="op" value="test_save" class="btn-primary" title="Test the new key, then save it if it works">Test &amp; save</button>
+    </form>
+    {% if show_test_result && test_conn_id == p.id %}
+      {% if test_ok %}<p class="test-ok" role="status">{{ test_result }}</p>{% else %}<p class="field-error" role="alert">{{ test_result }}</p>{% endif %}
+    {% endif %}
+  </details>
+  {% endif %}
+  <details class="disclosure" open>
+    <summary>Settings</summary>
+    <form method="post" action="/gui/providers/update" class="provider-settings-form" data-autosave data-autosave-delayed="true" data-config-revision="{{ config_revision_field }}" id="provider-settings-{{ p.id }}">
+      <input type="hidden" name="config_revision" value="{{ config_revision_field }}">
+      <p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+      <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+      <input type="hidden" name="id" value="{{ p.id }}">
+      <label class="provider-field"><span>Display name</span><input name="name" type="text" value="{{ p.name }}"></label>
+      {% if p.base_url_is_custom %}<label class="provider-field"><span>Address</span><input name="baseUrl" type="text" value="{{ p.base_url }}"></label><label class="provider-field"><span>Models served</span><input name="declared_models" type="text" value="{{ p.declared_models }}" placeholder="model-a, model-b"></label>{% else %}<input name="baseUrl" type="hidden" value="{{ p.base_url }}">{% endif %}
+      <input type="hidden" name="type" value="{{ p.kind }}">
+      {% if p.plan_options.len() > 0 %}<label class="provider-field"><span>{{ p.plan_label }}</span>
+        <select name="plan">
+          {% for o in p.plan_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+        </select>
+      </label>
+      {% endif %}
+      <!-- API key is changed with Replace key above, not a second key field here. -->
+      <div class="inline-form">
+        <button type="submit" class="btn-primary" title="Save this connection (address, plan, key)">Save connection</button>
+        <button type="submit" formaction="/gui/providers/refresh" class="btn-secondary" title="Refresh model list from provider">Refresh models</button>
+      </div>
+    </form>
+  </details>
+  {% if confirm_delete_id == p.id %}
+<p class="field-error" role="alert">Confirm deleting this connection - it is still used by a router, so remove it from routers first, or delete anyway below.</p>
+<form method="post" action="/gui/providers/delete" class="inline-form">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="id" value="{{ p.id }}">
+<label class="check-label"><input type="checkbox" name="force" value="1"> Delete anyway (it is still used)</label>
+<button type="submit" name="confirm" value="1" class="btn-danger" title="Delete this connection for good">Confirm delete</button>
+<a class="btn-secondary" href="/gui/providers" title="Keep this connection">Cancel</a>
+</form>
+{% else %}
+<form method="post" action="/gui/providers/delete" class="inline-form">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="id" value="{{ p.id }}">
+<button type="submit" class="btn-danger" title="Arm deletion of this connection (asks to confirm)">Remove</button>
+</form>
+{% endif %}
+</div>
+</details>
+{% endif %}
+{% endfor %}
+
+{% if claude_note != "" %}
+<section class="card">
+<h3>Claude</h3>
+<p class="muted">{{ claude_note }}</p>
+</section>
+{% endif %}
+
+<details class="row-card" id="load-sharing">
+<summary class="row-summary"><span class="row-title">Load sharing</span><span class="row-status">{% if go_share_on %}sharing on{% else %}sharing off{% endif %}</span></summary>
+<div class="row-body" id="go-accounts">
+<h2>OpenCode Go accounts</h2>
+<p class="muted">Sharing across plans, Balanced / One-plan-first, and per-provider Auto-group now live on the <a href="/gui/dynamic-weighting">Dynamic Weighting</a> page.</p>
+{% if go_count >= 2 %}
+<p class="muted">{{ go_count }} Go connections configured. Sharing needs at least 2 Go connections for the Go split; other plans share through Auto-group above.</p>
+{% else %}
+<p class="muted">Only {{ go_count }} Go connection configured - the Go split needs at least 2, so it stays off. Other plans share through Auto-group on the Dynamic Weighting page.</p>
+{% endif %}
+</div>
+</details>
+
+{% endblock %}

@@ -1,0 +1,45 @@
+// allowance.json - the one shared allowance store (~/.config/opencode/allowance.json).
+// EXAMPLE ONLY (plan Task 0, spec sections 5-6). Real values are written by the owners below;
+// this file carries no credentials and must never gain any.
+{
+  // providers: panel-written only (planScale / kind / planLabel are user-set once per account;
+  // there is no auto-detection and no Console tier fetch). Panels edit only this subtree.
+  // planScale default is 1.0 when unset. kind is "paid" | "free"; free accounts share among
+  // themselves first (free-first) and are known-equal, so they need no usage entry.
+  "providers": {
+    "opencode-go": { "planScale": 2.0, "kind": "paid", "planLabel": "go-plus" },
+    "opencode-go-a2": { "planScale": 1.0, "kind": "paid" },
+    "opencode": { "kind": "free" }
+  },
+
+  // usage: Selector poller-written only (the Model Selector plugin is the single usage writer;
+  // the Auto Router reads this file and never writes it). One entry per actual providerID -
+  // "opencode-go-a2" and "opencode-go" are separate allowances and are never merged.
+  // Poll interval is 120 s. A snapshot is FRESH iff fetchedAt is within 240 s (two poll
+  // intervals) AND (resetsAt is null OR now < resetsAt); older or past-reset snapshots are
+  // UNKNOWN (weight absent), never exhausted. Fetch failure (incl. HTTP 429) keeps the last
+  // snapshot untouched during backoff; it ages into unknown, never into exhausted.
+  // Exhausted only from a FRESH snapshot: tightestRemaining <= 0 (minimum remaining across
+  // windows with data, clamped [0,1]) or fresh status "exhausted" / "rate_limited".
+  // Keys are never stored here (or in URLs, logs, or status files): the poller resolves them
+  // at fetch time only, env first (ALLOWANCE_KEY_<PROVIDERID uppercased, non-alphanumerics
+  // as "_">, e.g. opencode-go-a2 -> ALLOWANCE_KEY_OPENCODE_GO_A2), then the saved credential.
+  "usage": {
+    "opencode-go-a2": {
+      "fetchedAt": "2026-12-22T12:00:00.000Z",
+      "remaining": { "5h": 0.42, "weekly": 0.6, "monthly": 0.8 },
+      "tightestRemaining": 0.42,
+      "status": "ok",
+      "resetsAt": "2026-12-22T17:00:00.000Z",
+      "planScale": 1.0
+    },
+    "opencode-go": {
+      "fetchedAt": "2026-12-22T12:00:00.000Z",
+      "remaining": { "5h": 0.9, "weekly": 0.95, "monthly": 0.99 },
+      "tightestRemaining": 0.9,
+      "status": "ok",
+      "resetsAt": null,
+      "planScale": 2.0
+    }
+  }
+}

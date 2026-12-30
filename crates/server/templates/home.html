@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card mode-card">
+  <h1>{{ headline }}</h1>
+  <p class="muted">Current mode: <span class="mode-chip">{{ mode_label }}</span></p>
+  <p class="muted">Shadow still serves every chat normally and records the pick each router would have made (plus its estimated saving) without applying it. Live applies the router's picks. Home's switch sets every router at once; set individual routers on the Routers page. <span class="sr-only">Mode {{ mode_value }}</span></p>
+  {% if auto_empty_note != "" %}<p class="notice" role="alert">{{ auto_empty_note }}</p>{% endif %}
+  {% if confirm_mode %}
+  <div class="inline-confirm" id="home-confirm-panel">
+    <p>Switch to {{ next_label }} now? Current mode: {{ mode_label }}.</p>
+    <form method="post" action="/gui/home/mode" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+      <input type="hidden" name="mode" value="{{ next_mode }}">
+      <button type="submit" name="confirm" value="1" class="btn-primary" title="Confirm the mode switch now">{{ switch_label }}</button>
+      <a class="btn-secondary" href="/gui/home" title="Cancel — keep the current mode">Cancel</a>
+    </form>
+  </div>
+  {% else %}
+  <form method="post" action="/gui/home/mode" class="inline-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="mode" value="{{ next_mode }}">
+    <button type="submit" class="btn-primary" data-confirm-btn data-confirm-target="#home-confirm-panel" title="Switch Shadow/Live mode (asks to confirm)">{{ switch_label }}</button>
+  </form>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Today's numbers</h2>
+  <div class="tile-grid tiles-4">
+    <div class="tile stat-tile"><span class="stat-label">Requests today</span><span class="stat-value">{{ requests_today }}</span></div>
+    <a class="tile stat-tile savings-tile" id="home-savings-tile" href="/gui/savings" title="Open Savings — estimated cost saved versus the priciest tier"><span class="stat-label">Est. savings vs baseline</span><span class="stat-value">{{ savings_label }}</span><span class="stat-note">{{ savings_note }}</span><span class="stat-note muted">See Savings →</span></a>
+    <div class="tile stat-tile"><span class="stat-label">Est. cost today</span><span class="stat-value">{{ cost_label }}</span></div>
+    <div class="tile stat-tile"><span class="stat-label">Cache-hit rate</span><span class="stat-value stat-small">{{ stay_pct_label }}</span></div>
+  </div>
+</div>
+
+<div class="home-grid grid-2">
+  <div class="card">
+    <h2>Your routers</h2>
+    {% for r in routers %}
+    <div class="tile router-row">
+      <h3>{{ r.name }}</h3>
+      <p class="muted"><span class="mode-chip">{{ r.mode_label }}</span></p>
+      <p class="muted">{{ r.tiers_summary }}</p>
+    </div>
+    {% endfor %}
+  </div>
+  <div class="card">
+    <h2>JEV judge</h2>
+    <p class="muted">The judge checks each request and picks a tier.</p>
+    <div class="tile-grid tiles-2">
+      <div class="tile"><span class="stat-label">Judge speed (typical)</span><span class="stat-value">{{ jev_p50 }}</span></div>
+      <div class="tile"><span class="stat-label">Judge speed (slow moments)</span><span class="stat-value">{{ jev_p95 }}</span></div>
+    </div>
+    <p class="muted">{{ jev_status_note }}</p>
+    <p class="muted">A timeout uses the saved fallback tier - set it under <a href="/gui/routers?tab=decisions#judge-pick-card">Routers → Decisions</a> - so chats never hang.</p>
+    <p><a class="btn-quiet" href="/gui/routers?tab=decisions#judge-pick-card" title="Open judge settings on the Decisions tab">Judge settings</a></p>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Latest picks</h2>
+  {% if has_picks %}
+  <div class="feed">
+    {% for p in picks %}
+    <div class="feed-row">
+      <span class="feed-time">{{ p.time }}</span>
+      {% if p.is_direct %}<span class="pill">Direct pick</span>{% else %}<span class="tier-chip tier-{{ p.tier_css }}"><span class="tier-bars" aria-hidden="true"><span class="bar{% if p.tier_css == "simple" || p.tier_css == "medium" || p.tier_css == "complex" || p.tier_css == "reasoning" %} on{% endif %}"></span><span class="bar{% if p.tier_css == "medium" || p.tier_css == "complex" || p.tier_css == "reasoning" %} on{% endif %}"></span><span class="bar{% if p.tier_css == "complex" || p.tier_css == "reasoning" %} on{% endif %}"></span><span class="bar{% if p.tier_css == "reasoning" %} on{% endif %}"></span></span>{{ p.tier_label }}</span>{% endif %}
+      <span class="feed-model">{{ p.model }}</span>
+      <span class="muted">{{ p.why }}</span>
+    </div>
+    {% endfor %}
+  </div>
+  <p><a class="btn-quiet" href="/gui/activity" title="Open Activity for all picks">View all activity</a></p>
+  {% else %}
+  <p class="muted">No picks recorded yet. Send a chat completion and it will appear here.</p>
+  {% endif %}
+</div>
+{% endblock %}

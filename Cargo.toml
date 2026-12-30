@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/core", "crates/server"]
+resolver = "2"
+
+# Release tuning (F2): the shipping image is a single stripped static
+# binary on distroless, so size wins where it is free. `panic = "abort"`
+# is deliberately NOT set: crates/server/src/store.rs `writer_loop`
+# relies on `catch_unwind` to survive a panicking store job (I4) —
+# abort would kill the sole writer thread and lose every later row.
+# `opt-level = "z"` was measured worse (see benchmark report); "s"
+# plus LTO/codegen-units/strip is the best size/speed tradeoff here.
+[profile.release]
+strip = true
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+debug = false
+incremental = false

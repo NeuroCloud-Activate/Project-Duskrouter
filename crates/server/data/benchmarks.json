@@ -1,0 +1,2356 @@
+{
+ "as_of": "2026-12-26",
+ "benchmarks": {
+  "aa_intelligence_index": {
+   "label": "AA Intelligence Index",
+   "version": "v5.1.1",
+   "url": "https://artificialanalysis.ai/evaluations/artificial-analysis-intelligence-index",
+   "unit": "0-100, higher better",
+   "effort": "max (default fallback where stated)"
+  },
+  "aa_omniscience": {
+   "label": "AA-Omniscience",
+   "version": "v1.1",
+   "url": "https://artificialanalysis.ai/evaluations/omniscience",
+   "unit": "net score -100..100 (higher better); accuracy % (higher better); hallucination rate % (lower better)",
+   "note": "Per-model pages publish Accuracy and Non-Hallucination Rate (=1-hallucination rate); hallucination = 100 - non_hallucination. Net score is chart-only on evaluation page and not published per model page; left null derived."
+  },
+  "deepswe": {
+   "label": "DeepSWE",
+   "version": "v1.1",
+   "url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "unit": "pass@1 (%)",
+   "note": "Datacurve coding-agent leaderboard, 113 tasks, updated September 22, 2026 on page. mini-swe-agent harness. Best (max) effort per model only."
+  },
+  "terminal_bench_4_1": {
+   "label": "Terminal-Bench 4.1",
+   "version": "4.1",
+   "url": "https://artificialanalysis.ai/evaluations/terminalbench-4-1",
+   "unit": "pass@1 (%)"
+  }
+ },
+ "models": [
+  {
+   "model": "claude-fable-5",
+   "aliases": [
+    "anthropic/claude-fable-5",
+    "anthropic/claude-fable-5:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 41.9,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-fable-5",
+   "deepswe": {
+    "pass_at_1": 69.91,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-fable-5-1",
+   "aliases": [
+    "anthropic/claude-fable-5.1",
+    "anthropic/claude-fable-5.1:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 68.4,
+    "hallucination_rate": 70.04
+   },
+   "terminal_bench_4_1": 53.5,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-fable-5-1",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-fable-5-2",
+   "aliases": [
+    "anthropic/claude-fable-5.2",
+    "anthropic/claude-fable-5.2:batch"
+   ],
+   "aa_intelligence_index": 62.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 79.13,
+    "hallucination_rate": 59.27
+   },
+   "terminal_bench_4_1": 62.1,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-fable-5-2",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-haiku-5-5",
+   "aliases": [
+    "anthropic/claude-haiku-5.5",
+    "anthropic/claude-haiku-5.5:batch",
+    "claude-bridge/claude-haiku-5-5",
+    "claude-haiku-5.5",
+    "opencode-go/claude-haiku-5-5"
+   ],
+   "aa_intelligence_index": 34.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 34.67,
+    "hallucination_rate": 34.23
+   },
+   "terminal_bench_4_1": 34.3,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-haiku-5-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-4-5",
+   "aliases": [
+    "anthropic/claude-opus-4.5",
+    "anthropic/claude-opus-4.5:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-4-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-4-6",
+   "aliases": [
+    "anthropic/claude-opus-4.6",
+    "anthropic/claude-opus-4.6:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-4-6",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-4-7",
+   "aliases": [
+    "anthropic/claude-opus-4.7",
+    "anthropic/claude-opus-4.7:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-4-7",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-4-8",
+   "aliases": [
+    "anthropic/claude-opus-4.8",
+    "anthropic/claude-opus-4.8:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 21.7,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-4-8",
+   "deepswe": {
+    "pass_at_1": 58.97,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-5",
+   "aliases": [
+    "anthropic/claude-opus-5",
+    "anthropic/claude-opus-5:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 60.87,
+    "hallucination_rate": 59.37
+   },
+   "terminal_bench_4_1": 49.0,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-5",
+   "deepswe": {
+    "pass_at_1": 73.65,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-5-5",
+   "aliases": [
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-opus-5.5:batch"
+   ],
+   "aa_intelligence_index": 55.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 65.5,
+    "hallucination_rate": 50.34
+   },
+   "terminal_bench_4_1": 59.1,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-5-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-opus-5-6",
+   "aliases": [
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-opus-5.6:batch",
+    "claude-bridge/claude-opus-5-6",
+    "claude-opus-5.6",
+    "opencode-go/claude-opus-5-6"
+   ],
+   "aa_intelligence_index": 65.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 76.2,
+    "hallucination_rate": 30.95
+   },
+   "terminal_bench_4_1": 73.7,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-opus-5-6",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-sonnet-4-6",
+   "aliases": [
+    "anthropic/claude-sonnet-4.6",
+    "anthropic/claude-sonnet-4.6:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 2.5,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-sonnet-4-6",
+   "deepswe": {
+    "pass_at_1": 29.93,
+    "effort": "high"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-sonnet-5",
+   "aliases": [
+    "anthropic/claude-sonnet-5",
+    "anthropic/claude-sonnet-5:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 14.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-sonnet-5",
+   "deepswe": {
+    "pass_at_1": 53.85,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-sonnet-5-5",
+   "aliases": [
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-sonnet-5.5:batch"
+   ],
+   "aa_intelligence_index": 52.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 51.47,
+    "hallucination_rate": 43.27
+   },
+   "terminal_bench_4_1": 66.2,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-sonnet-5-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "claude-sonnet-5-6",
+   "aliases": [
+    "anthropic/claude-sonnet-5.6",
+    "anthropic/claude-sonnet-5.6:batch",
+    "claude-bridge/claude-sonnet-5-6",
+    "claude-sonnet-5.6",
+    "opencode-go/claude-sonnet-5-6"
+   ],
+   "aa_intelligence_index": 59.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 71.6,
+    "hallucination_rate": 34.62
+   },
+   "terminal_bench_4_1": 62.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/claude-sonnet-5-6",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "command-a",
+   "aliases": [
+    "cohere/command-a"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/command-a",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "command-a-plus",
+   "aliases": [
+    "cohere/command-a-plus"
+   ],
+   "aa_intelligence_index": 6.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 9.83,
+    "hallucination_rate": 13.86
+   },
+   "terminal_bench_4_1": 0.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/command-a-plus",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "deepseek-v3-1-terminus",
+   "aliases": [
+    "deepseek/deepseek-v3.1-terminus"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/deepseek-v3-1-terminus",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "deepseek-v3-2",
+   "aliases": [
+    "deepseek/deepseek-v3.2"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/deepseek-v3-2",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "deepseek-v4-1-flash-1017",
+   "aliases": [
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4.1-flash-1017:batch",
+    "deepseek/deepseek-v4.1-flash-1017:tee"
+   ],
+   "aa_intelligence_index": 31.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 39.6,
+    "hallucination_rate": 64.07
+   },
+   "terminal_bench_4_1": 32.3,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "deepseek-v4-flash",
+   "aliases": [
+    "deepseek/deepseek-v4-flash"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 12.1,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/deepseek-v4-flash",
+   "deepswe": {
+    "pass_at_1": 53.32,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "deepseek-v4-pro",
+   "aliases": [
+    "deepseek/deepseek-v4-pro"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 45.2,
+    "hallucination_rate": 94.1
+   },
+   "terminal_bench_4_1": 14.1,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/deepseek-v4-pro",
+   "deepswe": {
+    "pass_at_1": 62.83,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "deepseek-v4.1-flash",
+   "aliases": [
+    "deepseek-v4-1-flash",
+    "deepseek-v4.1-flash",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4.1-flash:batch",
+    "opencode-go/deepseek-v4.1-flash"
+   ],
+   "aa_intelligence_index": 40.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 38.77,
+    "hallucination_rate": 64.18
+   },
+   "terminal_bench_4_1": 55.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/deepseek-v4-1-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-2-5-flash-lite",
+   "aliases": [
+    "google/gemini-2.5-flash-lite"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-2-5-flash-lite",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-1-flash-lite",
+   "aliases": [
+    "google/gemini-3.1-flash-lite",
+    "google/gemini-3.1-flash-lite:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 31.7,
+    "hallucination_rate": 81.75
+   },
+   "terminal_bench_4_1": 0.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-1-flash-lite",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-1-flash-lite-preview",
+   "aliases": [
+    "google/gemini-3.1-flash-lite-preview"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 31.7,
+    "hallucination_rate": 81.75
+   },
+   "terminal_bench_4_1": 0.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-1-flash-lite-preview",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-1-pro-preview",
+   "aliases": [
+    "google/gemini-3.1-pro-preview",
+    "google/gemini-3.1-pro-preview:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 4.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-1-pro-preview",
+   "deepswe": {
+    "pass_at_1": 11.73,
+    "effort": "high"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-5-flash",
+   "aliases": [
+    "google/gemini-3.5-flash",
+    "google/gemini-3.5-flash:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 6.6,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-5-flash",
+   "deepswe": {
+    "pass_at_1": 36.06,
+    "effort": "high"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-5-flash-lite",
+   "aliases": [
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-3.5-flash-lite:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 26.5,
+    "hallucination_rate": 26.71
+   },
+   "terminal_bench_4_1": 1.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-5-flash-lite",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-6-flash",
+   "aliases": [
+    "google/gemini-3.6-flash",
+    "google/gemini-3.6-flash:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 7.1,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-6-flash",
+   "deepswe": {
+    "pass_at_1": 46.68,
+    "effort": "high"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-7-flash",
+   "aliases": [
+    "google/gemini-3.7-flash",
+    "google/gemini-3.7-flash:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 12.6,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-7-flash",
+   "deepswe": {
+    "pass_at_1": 65.49,
+    "effort": "medium"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-8-flash",
+   "aliases": [
+    "google/gemini-3.8-flash",
+    "google/gemini-3.8-flash:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 50.53,
+    "hallucination_rate": 55.12
+   },
+   "terminal_bench_4_1": 18.2,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-8-flash",
+   "deepswe": {
+    "pass_at_1": 73.83,
+    "effort": "high"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-3-flash-preview",
+   "aliases": [
+    "google/gemini-3-flash-preview",
+    "google/gemini-3-flash-preview:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gemini-3-flash-preview",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-4-argon",
+   "aliases": [
+    "google/gemini-4-argon",
+    "google/gemini-4-argon:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 48.3,
+    "hallucination_rate": 4.26
+   },
+   "terminal_bench_4_1": 58.1,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gemini-4-argon",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-4-carbon",
+   "aliases": [
+    "google/gemini-4-carbon",
+    "google/gemini-4-carbon:batch"
+   ],
+   "aa_intelligence_index": 55.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 58.27,
+    "hallucination_rate": 11.42
+   },
+   "terminal_bench_4_1": 66.7,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gemini-4-carbon",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-4-hydrogen",
+   "aliases": [
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-hydrogen:batch"
+   ],
+   "aa_intelligence_index": 51.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 50.47,
+    "hallucination_rate": 8.48
+   },
+   "terminal_bench_4_1": 56.1,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gemini-4-hydrogen",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-4-neon",
+   "aliases": [
+    "google/gemini-4-neon",
+    "google/gemini-4-neon:batch"
+   ],
+   "aa_intelligence_index": 59.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 60.47,
+    "hallucination_rate": 14.42
+   },
+   "terminal_bench_4_1": 65.2,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gemini-4-neon",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gemini-helium",
+   "aliases": [
+    "google/gemini-helium",
+    "google/gemini-helium:batch"
+   ],
+   "aa_intelligence_index": 55.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 55.93,
+    "hallucination_rate": 18.08
+   },
+   "terminal_bench_4_1": 62.1,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gemini-helium",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-4-5-air",
+   "aliases": [
+    "z-ai/glm-4.5-air"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-4-5-air",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-4-6",
+   "aliases": [
+    "z-ai/glm-4.6"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-4-6",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-4-6v",
+   "aliases": [
+    "z-ai/glm-4.6v"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-4-6v",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-4-7",
+   "aliases": [
+    "z-ai/glm-4.7"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-4-7",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-4-7-flash",
+   "aliases": [
+    "z-ai/glm-4.7-flash"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-4-7-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5",
+   "aliases": [
+    "z-ai/glm-5"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5-1",
+   "aliases": [
+    "z-ai/glm-5.1",
+    "z-ai/glm-5.1:tee"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 2.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-5-1",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5-2",
+   "aliases": [
+    "z-ai/glm-5.2"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 21.07,
+    "hallucination_rate": 25.89
+   },
+   "terminal_bench_4_1": 1.0,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/glm-5-2",
+   "deepswe": {
+    "pass_at_1": 43.78,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5-3",
+   "aliases": [
+    "z-ai/glm-5.3",
+    "z-ai/glm-5.3:batch",
+    "z-ai/glm-5.3:free",
+    "z-ai/glm-5.3:tee"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 32.33,
+    "hallucination_rate": 38.87
+   },
+   "terminal_bench_4_1": 40.9,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/glm-5-3",
+   "deepswe": {
+    "pass_at_1": 68.96,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5-4",
+   "aliases": [
+    "z-ai/glm-5.4"
+   ],
+   "aa_intelligence_index": 37.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 26.03,
+    "hallucination_rate": 11.94
+   },
+   "terminal_bench_4_1": 46.5,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/glm-5-4",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5.3-flash",
+   "aliases": [
+    "glm-5-3-flash",
+    "glm-5.3-flash",
+    "opencode-go/glm-5.3-flash",
+    "z-ai/glm-5.3-flash",
+    "z-ai/glm-5.3-flash:batch",
+    "z-ai/glm-5.3-flash:tee"
+   ],
+   "aa_intelligence_index": 26.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 28.2,
+    "hallucination_rate": 38.35
+   },
+   "terminal_bench_4_1": 32.8,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/glm-5-3-flash",
+   "deepswe": {
+    "pass_at_1": 63.39,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "glm-5v-turbo",
+   "aliases": [
+    "z-ai/glm-5v-turbo"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/glm-5v-turbo",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-4-1",
+   "aliases": [
+    "openai/gpt-4.1",
+    "openai/gpt-4.1:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gpt-4-1",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-4-1-mini",
+   "aliases": [
+    "openai/gpt-4.1-mini",
+    "openai/gpt-4.1-mini:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gpt-4-1-mini",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-4-1-nano",
+   "aliases": [
+    "openai/gpt-4.1-nano"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gpt-4-1-nano",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-4o-mini",
+   "aliases": [
+    "openai/gpt-4o-mini",
+    "openai/gpt-4o-mini:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gpt-4o-mini",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5",
+   "aliases": [
+    "openai/gpt-5"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-1",
+   "aliases": [
+    "openai/gpt-5.1",
+    "openai/gpt-5.1:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-1",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-1-codex",
+   "aliases": [
+    "openai/gpt-5.1-codex"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-1-codex",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-1-codex-mini",
+   "aliases": [
+    "openai/gpt-5.1-codex-mini"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-1-codex-mini",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-2",
+   "aliases": [
+    "openai/gpt-5.2",
+    "openai/gpt-5.2:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-2",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-2-codex",
+   "aliases": [
+    "openai/gpt-5.2-codex"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-2-codex",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-3-codex",
+   "aliases": [
+    "openai/gpt-5.3-codex"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-3-codex",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-4",
+   "aliases": [
+    "openai/gpt-5.4",
+    "openai/gpt-5.4:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-4",
+   "deepswe": {
+    "pass_at_1": 51.77,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-4-mini",
+   "aliases": [
+    "openai/gpt-5.4-mini",
+    "openai/gpt-5.4-mini:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 2.0,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-4-mini",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-4-nano",
+   "aliases": [
+    "openai/gpt-5.4-nano",
+    "openai/gpt-5.4-nano:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.5,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-4-nano",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-4-pro",
+   "aliases": [
+    "openai/gpt-5.4-pro",
+    "openai/gpt-5.4-pro:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-4-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-5",
+   "aliases": [
+    "openai/gpt-5.5",
+    "openai/gpt-5.5:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 16.2,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-5",
+   "deepswe": {
+    "pass_at_1": 67.04,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-5-pro",
+   "aliases": [
+    "openai/gpt-5.5-pro",
+    "openai/gpt-5.5-pro:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-5-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-6-luna",
+   "aliases": [
+    "openai/gpt-5.6-luna",
+    "openai/gpt-5.6-luna:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 39.13,
+    "hallucination_rate": 92.33
+   },
+   "terminal_bench_4_1": 11.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-6-luna",
+   "deepswe": {
+    "pass_at_1": 67.19,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-6-sol",
+   "aliases": [
+    "openai/gpt-5.6-sol",
+    "openai/gpt-5.6-sol:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 39.9,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-6-sol",
+   "deepswe": {
+    "pass_at_1": 72.67,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-6-terra",
+   "aliases": [
+    "openai/gpt-5.6-terra",
+    "openai/gpt-5.6-terra:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 42.3,
+    "hallucination_rate": 89.37
+   },
+   "terminal_bench_4_1": 34.3,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+   "deepswe": {
+    "pass_at_1": 69.62,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-mini",
+   "aliases": [
+    "openai/gpt-5-mini"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-mini",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-5-nano",
+   "aliases": [
+    "openai/gpt-5-nano"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-5-nano",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-1-sol",
+   "aliases": [
+    "openai/gpt-6.1-sol",
+    "openai/gpt-6.1-sol:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 61.83,
+    "hallucination_rate": 51.88
+   },
+   "terminal_bench_4_1": 56.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-1-sol",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-1-terra",
+   "aliases": [
+    "openai/gpt-6.1-terra",
+    "openai/gpt-6.1-terra:batch"
+   ],
+   "aa_intelligence_index": 47.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 47.63,
+    "hallucination_rate": 34.5
+   },
+   "terminal_bench_4_1": 56.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-1-terra",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-2-astra",
+   "aliases": [
+    "openai/gpt-6.2-astra",
+    "openai/gpt-6.2-astra:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 68.57,
+    "hallucination_rate": 59.07
+   },
+   "terminal_bench_4_1": 64.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-2-sol",
+   "aliases": [
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6.2-sol:batch"
+   ],
+   "aa_intelligence_index": 54.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 61.63,
+    "hallucination_rate": 55.43
+   },
+   "terminal_bench_4_1": 60.1,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-3-astra",
+   "aliases": [
+    "openai/gpt-6.3-astra",
+    "openai/gpt-6.3-astra:batch"
+   ],
+   "aa_intelligence_index": 61.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 65.37,
+    "hallucination_rate": 64.0
+   },
+   "terminal_bench_4_1": 66.2,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-astra",
+   "aliases": [
+    "openai/gpt-6-astra",
+    "openai/gpt-6-astra:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 61.57,
+    "hallucination_rate": 49.78
+   },
+   "terminal_bench_4_1": 59.1,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-astra",
+   "deepswe": {
+    "pass_at_1": 74.12,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-luna",
+   "aliases": [
+    "openai/gpt-6-luna",
+    "openai/gpt-6-luna:batch"
+   ],
+   "aa_intelligence_index": 24.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 39.63,
+    "hallucination_rate": 79.35
+   },
+   "terminal_bench_4_1": 12.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-luna",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-6-sol",
+   "aliases": [
+    "openai/gpt-6-sol",
+    "openai/gpt-6-sol:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 51.13,
+    "hallucination_rate": 60.85
+   },
+   "terminal_bench_4_1": 43.4,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/gpt-6-sol",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-oss-120b",
+   "aliases": [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-120b:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 21.67,
+    "hallucination_rate": 86.94
+   },
+   "terminal_bench_4_1": 0.0,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-oss-120b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "gpt-oss-20b",
+   "aliases": [
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-20b:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/gpt-oss-20b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "granite-4-2-8b",
+   "aliases": [
+    "ibm-granite/granite-4.2-8b"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 11.77,
+    "hallucination_rate": 32.23
+   },
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/granite-4-2-8b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "grok-4-20",
+   "aliases": [
+    "x-ai/grok-4.20"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/grok-4-20",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "grok-4-3",
+   "aliases": [
+    "x-ai/grok-4.3",
+    "x-ai/grok-4.3:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/grok-4-3",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "grok-4-5",
+   "aliases": [
+    "x-ai/grok-4.5"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 10.6,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/grok-4-5",
+   "deepswe": {
+    "pass_at_1": 53.76,
+    "effort": "high"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "grok-4-6",
+   "aliases": [
+    "x-ai/grok-4.6",
+    "x-ai/grok-4.6:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 46.23,
+    "hallucination_rate": 39.74
+   },
+   "terminal_bench_4_1": 17.2,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/grok-4-6",
+   "deepswe": {
+    "pass_at_1": 67.48,
+    "effort": "medium"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "grok-4-7",
+   "aliases": [
+    "x-ai/grok-4.7",
+    "x-ai/grok-4.7:batch"
+   ],
+   "aa_intelligence_index": 34.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 42.7,
+    "hallucination_rate": 20.01
+   },
+   "terminal_bench_4_1": 25.3,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/grok-4-7",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "hy4-flash",
+   "aliases": [
+    "opencode-go/hy4-flash",
+    "tencent-hy4-flash",
+    "tencent/hy4-flash"
+   ],
+   "aa_intelligence_index": 22.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 35.2,
+    "hallucination_rate": 92.39
+   },
+   "terminal_bench_4_1": 17.2,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/tencent-hy4-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "inkling",
+   "aliases": [
+    "thinkingmachines/inkling"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 39.3,
+    "hallucination_rate": 67.22
+   },
+   "terminal_bench_4_1": 1.5,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/inkling",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "inkling-2-mini",
+   "aliases": [
+    "thinkingmachines/inkling-2-mini",
+    "thinkingmachines/inkling-2-mini:tee"
+   ],
+   "aa_intelligence_index": 19.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 20.53,
+    "hallucination_rate": 36.62
+   },
+   "terminal_bench_4_1": 5.6,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/inkling-2-mini",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "inkling-2-small",
+   "aliases": [
+    "thinkingmachines/inkling-2-small",
+    "thinkingmachines/inkling-2-small:tee"
+   ],
+   "aa_intelligence_index": 28.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 33.77,
+    "hallucination_rate": 26.67
+   },
+   "terminal_bench_4_1": 14.1,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/inkling-2-small",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "inkling-small",
+   "aliases": [
+    "thinkingmachines/inkling-small:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 30.53,
+    "hallucination_rate": 63.29
+   },
+   "terminal_bench_4_1": 0.5,
+   "effort": "high",
+   "source_url": "https://artificialanalysis.ai/models/inkling-small",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "kimi-k2-5",
+   "aliases": [
+    "moonshotai/kimi-k2.5"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/kimi-k2-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "kimi-k2-6",
+   "aliases": [
+    "moonshotai/kimi-k2.6"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 1.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/kimi-k2-6",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "kimi-k2-7-code",
+   "aliases": [
+    "moonshotai/kimi-k2.7-code"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 1.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/kimi-k2-7-code",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "kimi-k3",
+   "aliases": [
+    "moonshotai/kimi-k3",
+    "moonshotai/kimi-k3:batch",
+    "moonshotai/kimi-k3:tee"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 12.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/kimi-k3",
+   "deepswe": {
+    "pass_at_1": 68.51,
+    "effort": "max"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "kimi-k3-1-pro",
+   "aliases": [
+    "moonshotai/kimi-k3.1-pro",
+    "moonshotai/kimi-k3.1-pro:batch",
+    "moonshotai/kimi-k3.1-pro:tee"
+   ],
+   "aa_intelligence_index": 43.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 48.93,
+    "hallucination_rate": 37.34
+   },
+   "terminal_bench_4_1": 69.2,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/kimi-k3-1-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "kimi-k3.2-flash",
+   "aliases": [
+    "kimi-k3-2-flash",
+    "kimi-k3.2-flash",
+    "moonshotai/kimi-k3.2-flash",
+    "opencode-go/kimi-k3.2-flash"
+   ],
+   "aa_intelligence_index": 44.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 35.8,
+    "hallucination_rate": 30.79
+   },
+   "terminal_bench_4_1": 58.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/kimi-k3-2-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "ling-3-1-flash",
+   "aliases": [
+    "inclusionai/ling-3.1-flash"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 26.53,
+    "hallucination_rate": 36.3
+   },
+   "terminal_bench_4_1": 33.3,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/ling-3-1-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "ling-3-2-air",
+   "aliases": [
+    "inclusionai/ling-3.2-air"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 24.03,
+    "hallucination_rate": 49.28
+   },
+   "terminal_bench_4_1": 27.3,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/ling-3-2-air",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "ling-3-2-flash",
+   "aliases": [
+    "inclusionai/ling-3.2-flash"
+   ],
+   "aa_intelligence_index": 30.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 31.8,
+    "hallucination_rate": 34.65
+   },
+   "terminal_bench_4_1": 35.4,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/ling-3-2-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "llama-4-maverick",
+   "aliases": [
+    "meta-llama/llama-4-maverick"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/llama-4-maverick",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "llama-4-scout",
+   "aliases": [
+    "meta-llama/llama-4-scout"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/llama-4-scout",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "midm-k-3-0-pro",
+   "aliases": [
+    "kt/midm-k-3.0-pro"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 18.13,
+    "hallucination_rate": 30.46
+   },
+   "terminal_bench_4_1": 2.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/midm-k-3-0-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "mimo-v2-6-flash",
+   "aliases": [
+    "xiaomi/mimo-v2.6-flash"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 27.2,
+    "hallucination_rate": 52.24
+   },
+   "terminal_bench_4_1": 23.7,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/mimo-v2-6-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "mimo-v2-6-pro",
+   "aliases": [
+    "xiaomi/mimo-v2.6-pro"
+   ],
+   "aa_intelligence_index": 27.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 34.8,
+    "hallucination_rate": 60.22
+   },
+   "terminal_bench_4_1": 35.9,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/mimo-v2-6-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "minimax-m2-5",
+   "aliases": [
+    "minimax/minimax-m2.5"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/minimax-m2-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "minimax-m2-7",
+   "aliases": [
+    "minimax/minimax-m2.7"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/minimax-m2-7",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "minimax-m3",
+   "aliases": [
+    "minimax/minimax-m3",
+    "minimax/minimax-m3:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 44.87,
+    "hallucination_rate": 91.35
+   },
+   "terminal_bench_4_1": 2.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/minimax-m3",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "minimax-m3-1-flash",
+   "aliases": [
+    "minimax/minimax-m3.1-flash"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 45.07,
+    "hallucination_rate": 93.69
+   },
+   "terminal_bench_4_1": 25.8,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/minimax-m3-1-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "minimax-m4",
+   "aliases": [
+    "minimax/minimax-m4",
+    "opencode-go/minimax-m4"
+   ],
+   "aa_intelligence_index": 43.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 40.97,
+    "hallucination_rate": 41.61
+   },
+   "terminal_bench_4_1": 58.6,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/minimax-m4",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "mistral-medium-3-5",
+   "aliases": [
+    "mistralai/mistral-medium-3-5",
+    "mistralai/mistral-medium-3-5:batch"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 23.03,
+    "hallucination_rate": 80.21
+   },
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/mistral-medium-3-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "motif-3",
+   "aliases": [
+    "motif-technologies/motif-3"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/motif-3",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-ember",
+   "aliases": [
+    "meta/muse-ember"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 21.07,
+    "hallucination_rate": 17.36
+   },
+   "terminal_bench_4_1": 41.9,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/muse-ember",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-ember-1.1",
+   "aliases": [
+    "meta/muse-ember-1.1",
+    "muse-ember-1-1",
+    "muse-ember-1.1",
+    "opencode-go/muse-ember-1.1"
+   ],
+   "aa_intelligence_index": 37.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 24.97,
+    "hallucination_rate": 24.17
+   },
+   "terminal_bench_4_1": 54.0,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-glimmer-1-5",
+   "aliases": [
+    "meta/muse-glimmer-1.5"
+   ],
+   "aa_intelligence_index": 31.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 20.9,
+    "hallucination_rate": 33.92
+   },
+   "terminal_bench_4_1": 34.8,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/muse-glimmer-1-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-spark-1-1",
+   "aliases": [
+    "meta/muse-spark-1.1"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 5.6,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/muse-spark-1-1",
+   "deepswe": {
+    "pass_at_1": 53.32,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-spark-1-2",
+   "aliases": [
+    "meta/muse-spark-1.2"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 6.1,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/muse-spark-1-2",
+   "deepswe": {
+    "pass_at_1": 54.87,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-spark-1-3",
+   "aliases": [
+    "meta/muse-spark-1.3"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 38.0,
+    "hallucination_rate": 25.16
+   },
+   "terminal_bench_4_1": 33.3,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/muse-spark-1-3",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-spark-open",
+   "aliases": [
+    "meta/muse-spark-open"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 42.03,
+    "hallucination_rate": 28.0
+   },
+   "terminal_bench_4_1": 8.1,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/muse-spark-open",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "muse-wonder",
+   "aliases": [
+    "meta/muse-wonder"
+   ],
+   "aa_intelligence_index": 40.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 38.03,
+    "hallucination_rate": 20.87
+   },
+   "terminal_bench_4_1": 53.5,
+   "effort": "max",
+   "source_url": "https://artificialanalysis.ai/models/muse-wonder",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "nemotron-3-5-lightning",
+   "aliases": [
+    "nvidia/nemotron-3.5-lightning",
+    "nvidia/nemotron-3.5-lightning:free"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 14.73,
+    "hallucination_rate": 35.69
+   },
+   "terminal_bench_4_1": 0.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/nemotron-3-5-lightning",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "nemotron-3-5-super-vl",
+   "aliases": [
+    "nvidia/nemotron-3.5-super-vl",
+    "nvidia/nemotron-3.5-super-vl:free"
+   ],
+   "aa_intelligence_index": 13.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 21.17,
+    "hallucination_rate": 30.49
+   },
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/nemotron-3-5-super-vl",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "nemotron-3-ultra-550b-a55b",
+   "aliases": [
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3-ultra-550b-a55b:free"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 21.23,
+    "hallucination_rate": 22.6
+   },
+   "terminal_bench_4_1": 0.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/nemotron-3-ultra-550b-a55b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "phi-4",
+   "aliases": [
+    "microsoft/phi-4"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/phi-4",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-5-122b-a10b",
+   "aliases": [
+    "qwen/qwen3.5-122b-a10b"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-5-122b-a10b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-5-27b",
+   "aliases": [
+    "qwen/qwen3.5-27b",
+    "qwen/qwen3.5-27b:tee"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-5-27b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-5-35b-a3b",
+   "aliases": [
+    "qwen/qwen3.5-35b-a3b"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-5-35b-a3b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-5-397b-a17b",
+   "aliases": [
+    "qwen/qwen3.5-397b-a17b"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-5-397b-a17b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-5-9b",
+   "aliases": [
+    "qwen/qwen3.5-9b"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-5-9b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-6-27b",
+   "aliases": [
+    "qwen/qwen3.6-27b",
+    "qwen/qwen3.6-27b:tee"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-6-27b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-6-35b-a3b",
+   "aliases": [
+    "qwen/qwen3.6-35b-a3b"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-6-35b-a3b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-6-plus",
+   "aliases": [
+    "qwen/qwen3.6-plus"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-6-plus",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-7-max",
+   "aliases": [
+    "qwen/qwen3.7-max"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 1.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-7-max",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-7-plus",
+   "aliases": [
+    "qwen/qwen3.7-plus",
+    "qwen/qwen3.7-plus:batch"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 1.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-7-plus",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-8-2-4t-a95b",
+   "aliases": [
+    "qwen/qwen3.8-2.4t-a95b"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 31.4,
+    "hallucination_rate": 34.45
+   },
+   "terminal_bench_4_1": 11.1,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-8-2-4t-a95b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-8-27b",
+   "aliases": [
+    "qwen/qwen3.8-27b",
+    "qwen/qwen3.8-27b:batch",
+    "qwen/qwen3.8-27b:tee"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 17.3,
+    "hallucination_rate": 28.62
+   },
+   "terminal_bench_4_1": 5.6,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-8-max",
+   "aliases": [
+    "qwen/qwen3.8-max",
+    "qwen/qwen3.8-max-0902",
+    "qwen/qwen3.8-max-0902:batch",
+    "qwen/qwen3.8-max-prime"
+   ],
+   "deepswe": {
+    "pass_at_1": 57.46,
+    "effort": "xhigh"
+   },
+   "deepswe_source_url": "https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-coder-30b-a3b-instruct",
+   "aliases": [
+    "qwen/qwen3-coder-30b-a3b-instruct"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-coder-30b-a3b-instruct",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-coder-next",
+   "aliases": [
+    "qwen/qwen3-coder-next",
+    "qwen/qwen3-coder-next:tee"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-coder-next",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-next-80b-a3b-instruct",
+   "aliases": [
+    "qwen/qwen3-next-80b-a3b-instruct"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-next-80b-a3b-instruct",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-vl-235b-a22b-instruct",
+   "aliases": [
+    "qwen/qwen3-vl-235b-a22b-instruct"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-vl-235b-a22b-instruct",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-vl-30b-a3b-instruct",
+   "aliases": [
+    "qwen/qwen3-vl-30b-a3b-instruct"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-vl-30b-a3b-instruct",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen3-vl-8b-instruct",
+   "aliases": [
+    "qwen/qwen3-vl-8b-instruct"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen3-vl-8b-instruct",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen4-35b-a3b",
+   "aliases": [
+    "qwen/qwen4-35b-a3b",
+    "qwen/qwen4-35b-a3b:batch",
+    "qwen/qwen4-35b-a3b:tee"
+   ],
+   "aa_intelligence_index": 24.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 18.93,
+    "hallucination_rate": 20.44
+   },
+   "terminal_bench_4_1": 21.7,
+   "effort": "xhigh",
+   "source_url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "qwen4-max",
+   "aliases": [
+    "qwen/qwen4-max"
+   ],
+   "aa_intelligence_index": 39.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 43.7,
+    "hallucination_rate": 28.42
+   },
+   "terminal_bench_4_1": 49.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/qwen4-max",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "reka-flash-3",
+   "aliases": [
+    "rekaai/reka-flash-3"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/reka-flash-3",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "solar-mini-4-5",
+   "aliases": [
+    "upstage/solar-mini-4-5"
+   ],
+   "aa_intelligence_index": 23.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 20.87,
+    "hallucination_rate": 20.09
+   },
+   "terminal_bench_4_1": 12.1,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/solar-mini-4-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "solar-pro4",
+   "aliases": [
+    "upstage/solar-pro4"
+   ],
+   "aa_intelligence_index": null,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 18.43,
+    "hallucination_rate": 20.92
+   },
+   "terminal_bench_4_1": 0.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/solar-pro4",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "sonar",
+   "aliases": [
+    "perplexity/sonar"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/sonar",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "sonar-pro",
+   "aliases": [
+    "perplexity/sonar-pro"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/sonar-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "sonar-reasoning-pro",
+   "aliases": [
+    "perplexity/sonar-reasoning-pro"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/sonar-reasoning-pro",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "step-3-7-flash",
+   "aliases": [
+    "stepfun/step-3.7-flash"
+   ],
+   "aa_intelligence_index": null,
+   "terminal_bench_4_1": null,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/step-3-7-flash",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "step-5",
+   "aliases": [
+    "stepfun/step-5"
+   ],
+   "aa_intelligence_index": 37.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 50.13,
+    "hallucination_rate": 36.1
+   },
+   "terminal_bench_4_1": 45.5,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/step-5",
+   "as_of": "2026-12-26"
+  },
+  {
+   "model": "subq-savant-1-5",
+   "aliases": [
+    "subquadratic/subq-savant-1.5"
+   ],
+   "aa_intelligence_index": 38.0,
+   "aa_omniscience": {
+    "net": null,
+    "accuracy": 39.77,
+    "hallucination_rate": 63.75
+   },
+   "terminal_bench_4_1": 47.0,
+   "effort": null,
+   "source_url": "https://artificialanalysis.ai/models/subq-savant-1-5",
+   "as_of": "2026-12-26"
+  }
+ ]
+}

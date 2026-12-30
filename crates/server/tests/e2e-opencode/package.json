@@ -1,0 +1,14 @@
+{
+  "name": "duskrouter-e2e-opencode",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DuskRouter Task 28: isolated OpenCode 2.6.6 E2E harness (6 scenarios, condition-polled, no fixed sleeps). Zero npm deps: Node stdlib only.",
+  "scripts": {
+    "test": "node drive.js",
+    "test:offline": "node drive.js --offline",
+    "test:direct": "node drive.js --direct"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

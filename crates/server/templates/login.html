@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card auth-card">
+  <h1>{% if show_bootstrap %}First-time setup{% else %}Sign in{% endif %}</h1>
+  {% if show_bootstrap %}
+  <p class="muted">No admin account is set yet. Paste the one-time setup token from <code>setup-token</code> in the data directory, choose a username, then choose a password (at least 10 characters; 12+ recommended). The token is used once.</p>
+  {% if error != "" %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/gui/bootstrap" id="bootstrap-form">
+    <label for="boot-token">Setup token</label>
+    <input id="boot-token" name="token" type="text" autocomplete="off" required>
+    <label for="boot-user">Username</label>
+    <input id="boot-user" name="username" type="text" autocomplete="username" maxlength="64" required>
+    <label for="boot-pass">Password</label>
+    <input id="boot-pass" name="password" type="password" autocomplete="new-password" minlength="10" required>
+    <label for="boot-pass2">Confirm password</label>
+    <input id="boot-pass2" name="confirm_password" type="password" autocomplete="new-password" minlength="10" required>
+    <button type="submit" class="btn-primary" title="Create the admin account and start">Set up and start</button>
+  </form>
+  {% else %}
+    {% if error != "" %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/gui/login" id="login-form">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label for="login-user">Username</label>
+    <input id="login-user" name="username" type="text" autocomplete="username" required>
+    <label for="login-pass">Password</label>
+    <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit" class="btn-primary" title="Sign in with your username and password">Sign in</button>
+  </form>
+  <p class="muted"><a href="/gui/wizard" title="Open the three-step setup wizard">Open the setup wizard</a> · <a href="/gui/models" title="Provider connections and the model catalog">Models</a></p>
+  {% endif %}
+</section>
+{% endblock %}

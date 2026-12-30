@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Settings</h1>
+<div class="settings-tabs" role="tablist" aria-label="Settings sections" data-settings-tabs>
+  <button type="button" role="tab" id="settings-tab-account" aria-controls="settings-panel-account" aria-selected="true" data-settings-tab="account">Account</button>
+  <button type="button" role="tab" id="settings-tab-keys" aria-controls="settings-panel-keys" aria-selected="false" tabindex="-1" data-settings-tab="keys">Keys &amp; API</button>
+  <button type="button" role="tab" id="settings-tab-advanced" aria-controls="settings-panel-advanced" aria-selected="false" tabindex="-1" data-settings-tab="advanced">Advanced</button>
+  <button type="button" role="tab" id="settings-tab-backup" aria-controls="settings-panel-backup" aria-selected="false" tabindex="-1" data-settings-tab="backup">Backup &amp; reset</button>
+</div>
+
+<div class="settings-panel" role="tabpanel" id="settings-panel-account" aria-labelledby="settings-tab-account" tabindex="0">
+
+<details class="row-card" id="password-card"{% if password_error != "" || password_ok %} open{% endif %}>
+  <summary>Change username &amp; password</summary>
+  {% if admin_username != "" %}<p class="muted">Current username: <code>{{ admin_username }}</code></p>{% endif %}
+  {% if password_error != "" %}<p class="field-error" role="alert">{{ password_error }}</p>{% endif %}
+  {% if password_ok %}<p class="test-ok" role="status">Password updated.</p>{% endif %}
+  <form method="post" action="/gui/settings/password" id="password-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <label>Username (leave blank to keep) <input name="new_username" type="text" autocomplete="username" maxlength="64"></label>
+    <label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+    <label>New password <input name="new_password" type="password" autocomplete="new-password" minlength="10" required></label>
+    <p class="muted">Minimum 10 characters; 12 or more recommended.</p>
+    <label>Confirm new password <input name="confirm_password" type="password" autocomplete="new-password" minlength="10" required></label>
+    <button type="submit" class="btn-primary" title="Change password">Change password</button>
+  </form>
+</details>
+
+<details class="row-card" id="qr-card">
+  <summary>Phone access (QR)</summary>
+  <div class="qr-box">{{ qr_svg|safe }}</div>
+  <p><code>{{ qr_url }}</code></p>
+  <p class="muted">Scan with your phone, then use Add to Home Screen.</p>
+</details>
+</div>
+
+<div class="settings-panel" role="tabpanel" id="settings-panel-keys" aria-labelledby="settings-tab-keys" tabindex="0">
+{{ keys_html|safe }}
+
+
+<details class="row-card" id="opencode-card">
+  <summary>OpenCode snippet</summary>
+  <p class="muted">Paste into opencode.json. See also <a href="#mcp-card">MCP / API access</a> above.</p>
+  <pre class="snippet-pre" tabindex="0" aria-label="OpenCode snippet (scrollable)">{{ opencode_snippet_pretty }}</pre>
+  <noscript><style>.snippet-fallback{display:block;width:100%}</style></noscript>
+  <textarea id="opencode-snippet-fallback" class="snippet-fallback" rows="5" readonly aria-label="OpenCode snippet (selectable fallback)">{{ opencode_snippet_pretty }}</textarea>
+  <button type="button" class="btn-secondary" data-copy-pre="#opencode-card .snippet-pre" data-copy-fallback="#opencode-snippet-fallback" title="Copy the OpenCode snippet">Copy snippet</button>
+</details>
+</div>
+
+
+<div class="settings-panel" role="tabpanel" id="settings-panel-advanced" aria-labelledby="settings-tab-advanced" tabindex="0">
+<details class="row-card settings-anchor-advanced" id="advanced-card" data-card="prompt-logging-card"{% if advanced_saved %} open{% endif %}>
+  <summary>Prompt logging</summary>
+  {% if advanced_saved %}<p class="test-ok" role="status">Advanced settings saved.</p>{% endif %}
+  <form method="post" action="/gui/settings/config" id="advanced-form" data-autosave data-config-revision="{{ config_revision_field }}">
+<input type="hidden" name="config_revision" value="{{ config_revision_field }}"><p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <p class="muted">Judge options live on <a href="/gui/routers?tab=decisions#judge-pick-card">Routers → Decisions</a>.</p>
+    <input type="hidden" name="prompt_logging" value="0">
+    <label class="check-label" data-setting="prompt_logging"><input type="checkbox" name="prompt_logging"{% if prompt_logging %} checked{% endif %}>
+      Prompt logging (off by default; sensitive — off unless you need it)
+    </label>
+    <button type="submit" class="btn-primary" title="Save advanced settings">Save advanced settings</button>
+  </form>
+</details>
+
+<details class="row-card" id="remote-jev-card">
+  <summary>Remote judge URLs</summary>
+  <form method="post" action="/gui/settings/config" id="advanced-form-2" data-autosave data-config-revision="{{ config_revision_field }}">
+    <input type="hidden" name="config_revision" value="{{ config_revision_field }}"><p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="allow_remote_jev" value="0">
+    <label class="check-label" data-setting="allow_remote_jev"><input type="checkbox" name="allow_remote_jev"{% if allow_remote_jev %} checked{% endif %}>
+      Allow remote JEV URLs (private/loopback only by default)
+    </label>
+    <button type="submit" class="btn-primary" title="Save advanced settings">Save advanced settings</button>
+  </form>
+</details>
+
+</div>
+
+<div class="settings-panel" role="tabpanel" id="settings-panel-backup" aria-labelledby="settings-tab-backup" tabindex="0">
+<details class="row-card" id="backup-card">
+  <summary>Backup</summary>
+  <p class="muted">Downloads a settings bundle (no secrets by default).</p>
+  <form method="post" action="/gui/backup/export" class="inline-form backup-export-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <label class="check-label"><input type="checkbox" name="include_secrets" value="1"> Include secrets</label>
+    <label>Password
+      <input name="confirm_password" type="password" autocomplete="current-password">
+    </label>
+    <p class="muted backup-password-hint">Password is only needed with “Include secrets” on.</p>
+    <button type="submit" class="btn-secondary" title="Download a validated backup bundle">Export backup</button>
+  </form>
+</details>
+
+<details class="row-card" id="restore-card"{% if restore_result != "" %} open{% endif %}>
+  <summary>Restore</summary>
+  <p class="muted">Checks the file first; sign-in and keys are never restored.</p>
+  <form method="post" action="/gui/backup/restore" id="restore-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <label>Restore bundle JSON (paste an exported bundle)
+      <textarea name="bundle_json" rows="6" placeholder='{"meta":{"version":1},"config":{...}}'></textarea>
+    </label>
+    <label>Password for protected secrets (if the bundle asks)
+      <input name="restore_password" type="password" autocomplete="current-password">
+    </label>
+    <button type="submit" class="btn-primary" title="Validate the bundle, then restore it">Validate and restore</button>
+  </form>
+  {% if restore_result != "" %}<p class="notice" role="status">{{ restore_result }}</p>{% endif %}
+</details>
+
+<details class="row-card" id="reset-card"{% if reset_error != "" %} open{% endif %}>
+  <summary>Reset config</summary>
+  <p class="muted">Resets routing tiers to empty Shadow defaults; a .bak copy is kept.</p>
+  {% if reset_error != "" %}<p class="field-error" role="alert">{{ reset_error }}</p>{% endif %}
+  <form method="post" action="/gui/settings/reset" id="reset-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <label>Type RESET to unlock
+      <input name="reset_word" type="text" placeholder="RESET" required>
+    </label>
+    {% if reset_armed %}
+    <button type="submit" name="confirm" value="1" class="btn-danger" title="Reset routing tiers to empty Shadow defaults">Confirm reset</button>
+    {% else %}
+    <button type="submit" class="btn-danger" title="Arm the config reset (asks to confirm)">Reset routing tiers</button>
+    {% endif %}
+  </form>
+</details>
+</div>
+{% endblock %}

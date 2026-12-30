@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DuskRouter — pages mockup v2</title>
+<style>
+:root{
+--bg:#181716;--s1:#2a2727;--s2:#393433;--s3:#453f3d;--field:#181716;
+--edge:#9e9081;--subtle:#57504d;--tx:#ede7e1;--tx2:#d2c4b4;--mut:#b6b2ad;
+--honey:#e1b16a;--honey-tx:#22180d;--sage:#78a5a3;--coral:#dd8c89;--slate:#abaeb6;
+--disp:ui-rounded,"SF Pro Rounded",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+--body:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--body)}
+.phone{max-width:360px;margin:0 auto;background:var(--bg);color:var(--tx);font-size:15px;line-height:1.45;padding:14px 14px 0}
+h1{font-family:var(--disp);font-size:21px;line-height:1.2;margin:0 0 2px}
+h2{font-family:var(--disp);font-size:17px;margin:14px 0 8px}
+h3{font-family:var(--disp);font-size:15px;margin:0 0 6px}
+p{margin:0 0 10px}
+.mut{color:var(--mut);font-size:12.5px}
+.tiny{color:var(--mut);font-size:12px;font-style:italic}
+.card{background:var(--s1);border:2px solid var(--edge);border-radius:16px;padding:14px;margin-bottom:12px}
+.tile{background:var(--s2);border:1px solid var(--subtle);border-radius:12px;padding:10px 12px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sp{flex:1}
+.pill{display:inline-block;font-size:11.5px;border-radius:999px;padding:2px 9px;background:var(--s3);color:var(--tx2)}
+.pill.ok{color:var(--sage);border:1px solid var(--sage)}
+.pill.warn{color:var(--honey);border:1px solid var(--honey)}
+.pill.bad{color:var(--coral);border:1px solid var(--coral)}
+.btn{font-family:var(--body);font-size:14px;min-height:44px;padding:8px 14px;border-radius:12px;border:2px solid var(--edge);background:var(--s3);color:var(--tx);cursor:pointer}
+.btn.pri{background:var(--honey);border-color:var(--honey);color:var(--honey-tx);font-weight:700}
+.btn.grn{background:var(--s3);border-color:var(--sage);color:var(--tx)}
+.btn.dng{background:var(--coral);border-color:var(--coral);color:var(--honey-tx)}
+.btn.quiet{background:transparent;border-color:transparent;color:var(--honey)}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.btns .btn{flex:1 1 auto}
+.meter{height:12px;border-radius:999px;background:var(--s3);overflow:hidden;flex:1;min-width:90px}
+.mfill{display:block;height:100%}
+.fsage{background:var(--sage)}.fhoney{background:var(--honey)}.fcoral{background:#ce5a57}.fslate{background:#444c5c}
+.mrow{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:13px}
+.mrow .ml{width:58px;color:var(--tx2)}
+.mrow .mv{color:var(--mut);font-size:12px}
+.stat{display:flex;gap:14px;margin-top:8px;font-size:13px;color:var(--tx2)}
+.stat b{color:var(--tx);font-family:var(--disp)}
+input[type=text],input[type=password],input[type=search],select{width:100%;min-height:44px;background:var(--field);border:2px solid var(--edge);border-radius:12px;color:var(--tx);font-size:15px;padding:8px 10px;font-family:var(--body)}
+label.f{display:block;font-size:13px;color:var(--tx2);margin:8px 0 4px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.kTile{text-align:left;width:100%;font-family:var(--body);cursor:pointer;color:var(--tx)}
+.kTile b{font-family:var(--disp);font-size:14px;display:block}
+.kTile span{font-size:12px;color:var(--mut)}
+.exp{background:var(--s2);border:2px solid var(--honey);border-radius:12px;padding:12px;margin-top:8px}
+details{margin-top:10px}
+summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--honey);font-size:14px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:7px 6px;border-bottom:1px solid var(--subtle);text-align:left;vertical-align:top}
+th{color:var(--tx2);font-size:12px}
+td.num,th.num{text-align:right;white-space:nowrap}
+code{font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}
+.act{background:var(--s2);border:1px solid var(--subtle);border-radius:12px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
+.act .l1{font-size:12.5px;color:var(--tx2)}
+.act .l2{font-size:13.5px;margin-top:2px}
+.act .det{display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--subtle);font-size:13px;color:var(--tx2)}
+.act.open .det{display:block}
+.est{font-size:11px;color:var(--honey);border:1px solid var(--honey);border-radius:999px;padding:0 6px;margin-left:4px}
+.diff{font-size:11.5px;border-radius:999px;padding:2px 8px;font-weight:700}
+.dS{background:var(--sage);color:#181716}.dM{background:var(--honey);color:#22180d}
+.dC{background:var(--coral);color:#22180d}.dR{background:#444c5c;color:var(--tx)}
+.screen{display:none}
+.screen.on{display:block}
+.bnav{position:sticky;bottom:0;display:flex;background:var(--bg);border-top:2px solid var(--edge);margin:14px -14px 0;padding:4px 2px calc(4px + env(safe-area-inset-bottom,0px))}
+.bnav button{flex:1 1 0;min-width:0;min-height:52px;background:transparent;border:0;color:var(--tx2);font-family:var(--body);font-size:11px;cursor:pointer;border-radius:10px;padding:4px 0}
+.bnav button.on{background:#d2c4b4;color:#22180d;font-weight:700}
+.sw{display:flex;align-items:center;gap:10px;min-height:44px;font-size:14px}
+.sw input{width:44px;height:44px;accent-color:#e1b16a}
+.chk{display:flex;align-items:center;gap:10px;min-height:44px;font-size:14px}
+.chk input{width:26px;height:26px;accent-color:#e1b16a;flex:none}
+.stepn{font-size:12px;color:var(--honey);font-weight:700;letter-spacing:.04em}
+.banner{background:var(--s2);border:2px solid var(--coral);border-radius:12px;padding:10px 12px;font-size:13.5px;margin:8px 0}
+.note{background:var(--s2);border:1px solid var(--subtle);border-radius:12px;padding:12px;font-size:14px}
+:focus-visible{outline:3px solid var(--sage);outline-offset:2px}
+a{color:var(--honey)}
+</style>
+</head>
+<body>
+<div class="phone">
+<p class="mut">DuskRouter · design mockup, sample data only</p>
+
+<!-- HOME (stub only) -->
+<section class="screen" id="s-home">
+<h1>Home</h1>
+<p class="mut">Not drawn in this mockup. Use the tabs below.</p>
+</section>
+
+<!-- ROUTERS (note only) -->
+<section class="screen" id="s-routers">
+<h1>Routers</h1>
+<div class="note">The duplicated connections table moves to <b>Providers</b>. Router tiers and model picks stay here.</div>
+</section>
+
+<!-- PROVIDERS -->
+<section class="screen on" id="s-providers">
+<h1>Providers</h1>
+<p class="mut">One card per provider. Meters show how much of each window is used.</p>
+<button class="btn pri" style="width:100%" onclick="go('wizard')">Set up providers with the wizard</button>
+
+<div class="card">
+<div class="row"><h3 style="margin:0">Claude</h3><span class="pill">Subscription</span><span class="sp"></span><span class="pill ok">Signed in</span></div>
+<div class="mrow"><span class="ml">5-hour</span><span class="meter"><span class="mfill fsage" style="width:42%"></span></span><span class="mv">42% · resets 3:40 PM ET</span></div>
+<div class="mrow"><span class="ml">Weekly</span><span class="meter"><span class="mfill fhoney" style="width:18%"></span></span><span class="mv">18% · resets Mon 9:00 AM ET</span></div>
+<div class="mrow"><span class="ml">Monthly</span><span class="meter"><span class="mfill fslate" style="width:6%"></span></span><span class="mv">n/a on subscription</span></div>
+<div class="stat"><span>Share of traffic <b>34%</b></span><span>Requests <b>1,204</b></span></div>
+<div class="btns"><button class="btn">Test</button><button class="btn">Settings</button><button class="btn grn">Remove</button></div>
+</div>
+
+<h2>OpenCode Go accounts</h2>
+<div class="card" style="padding-top:8px;padding-bottom:8px">
+<label class="sw"><input type="checkbox" checked> Share load across Go accounts</label>
+<p class="tiny" style="margin:0 0 4px">Terms warning: check the OpenCode Go terms before relying on one key across accounts.</p>
+</div>
+
+<div class="card">
+<div class="row"><h3 style="margin:0">OpenCode Go · account 1</h3><span class="sp"></span><span class="pill ok">Key ok</span></div>
+<div class="mrow"><span class="ml">5-hour</span><span class="meter"><span class="mfill fsage" style="width:31%"></span></span><span class="mv">31% · resets 5:10 PM ET</span></div>
+<div class="mrow"><span class="ml">Weekly</span><span class="meter"><span class="mfill fsage" style="width:12%"></span></span><span class="mv">12% · resets Sun 12:00 AM ET</span></div>
+<div class="mrow"><span class="ml">Monthly</span><span class="meter"><span class="mfill fhoney" style="width:54%"></span></span><span class="mv">54% · resets Jan 1 ET</span></div>
+<div class="stat"><span>Share of traffic <b>41%</b></span><span>Requests <b>1,453</b></span></div>
+<div class="btns"><button class="btn">Test</button><button class="btn">Settings</button><button class="btn grn">Remove</button></div>
+</div>
+
+<div class="card">
+<div class="row"><h3 style="margin:0">OpenCode Go · account 2</h3><span class="sp"></span><span class="pill bad">Key expired</span></div>
+<div class="banner" style="margin-bottom:0">Key expired — replace it to keep using this account.</div>
+<div class="stat"><span>Share of traffic <b>0%</b></span><span>Requests <b>312</b></span></div>
+<div class="btns"><button class="btn pri">Replace key</button><button class="btn">Settings</button><button class="btn grn">Remove</button></div>
+</div>
+
+<div class="card">
+<div class="row"><h3 style="margin:0">OpenAI</h3><span class="pill">API key</span><span class="sp"></span><span class="pill ok">Key ok</span></div>
+<div class="mrow"><span class="ml">Monthly</span><span class="meter"><span class="mfill fhoney" style="width:22%"></span></span><span class="mv">$18 of $80 · resets Jan 1 ET</span></div>
+<div class="stat"><span>Share of traffic <b>9%</b></span><span>Requests <b>319</b></span></div>
+<div class="btns"><button class="btn">Test</button><button class="btn">Settings</button><button class="btn grn">Remove</button></div>
+</div>
+
+<div class="card">
+<div class="row"><h3 style="margin:0">DeepSeek</h3><span class="pill">API key</span><span class="sp"></span><span class="pill warn">Not connected</span></div>
+<p class="mut" style="margin:6px 0 0">No key saved yet.</p>
+<div class="btns"><button class="btn pri">Add key</button></div>
+</div>
+
+<h2>Add a provider</h2>
+<div class="card">
+<h3>Known providers</h3>
+<p class="mut">Each tile asks only for what that provider needs.</p>
+<div class="grid2" id="tiles"></div>
+<div class="exp" id="tileExp">
+<b>OpenCode Go</b> <span class="pill ok">API key only</span>
+<label class="f" for="goKey">API key</label>
+<input type="password" id="goKey" placeholder="Paste your key" autocomplete="off">
+<div class="btns"><button class="btn pri">Save key</button><button class="btn">Test</button></div>
+<p class="mut" style="margin:8px 0 0">No sign-in step. One key per account.</p>
+</div>
+</div>
+
+<div class="card">
+<h3>Custom endpoint</h3>
+<p class="mut">Any service with an OpenAI-style address.</p>
+<label class="f" for="cuName">Name</label>
+<input type="text" id="cuName" placeholder="e.g. My server">
+<label class="f" for="cuAddr">Address</label>
+<input type="text" id="cuAddr" placeholder="https://example.invalid/v1">
+<label class="f" for="cuKey">Key</label>
+<input type="password" id="cuKey" placeholder="Optional" autocomplete="off">
+<div class="btns"><button class="btn pri">Add endpoint</button><button class="btn">Test</button></div>
+</div>
+</section>
+
+<!-- MODELS -->
+<section class="screen" id="s-models">
+<h1>Models</h1>
+<p class="mut">Every model your providers offer.</p>
+<label class="f" for="mq">Search</label>
+<input type="search" id="mq" placeholder="Search model or provider">
+<label class="f" for="msort">Sort by</label>
+<select id="msort">
+<option value="name">Name</option>
+<option value="provider">Provider</option>
+<option value="tb">Terminal-Bench 4.1</option>
+<option value="aa" selected>AA index</option>
+</select>
+<div id="mlist" style="margin-top:12px"></div>
+<p class="tiny">Scores as of 2026-12-25. Sources: Artificial Analysis (artificialanalysis.ai), tbench.ai</p>
+</section>
+
+<!-- ACTIVITY -->
+<section class="screen" id="s-activity">
+<h1>Activity</h1>
+<p class="mut">All requests, newest first. Tap a row for details.</p>
+<div id="alist"></div>
+<p class="tiny">est. = cost estimated from token counts because the provider did not report one.</p>
+</section>
+
+<!-- SAVINGS -->
+<section class="screen" id="s-savings">
+<h1>Savings</h1>
+<p class="mut">Sample numbers.</p>
+<div class="card">
+<div class="stat" style="margin-top:0;flex-wrap:wrap">
+<span>Spent<br><b style="font-size:22px">$21.44</b></span>
+<span>Without router<br><b style="font-size:22px">$76.80</b></span>
+<span>Saved<br><b style="font-size:22px;color:var(--sage)">$55.36</b></span>
+</div>
+<p class="mut" style="margin:8px 0 0">72% less than sending every request to the priciest tier.</p>
+</div>
+<h2>By provider</h2>
+<div class="card" style="padding:6px 10px">
+<table>
+<thead><tr><th>Provider</th><th class="num">Requests</th><th class="num">Spent</th><th class="num">Without</th><th class="num">Saved</th></tr></thead>
+<tbody>
+<tr><td>Claude</td><td class="num">1,240</td><td class="num">$18.20</td><td class="num">$64.10</td><td class="num">$45.90</td></tr>
+<tr><td>OpenCode Go</td><td class="num">860</td><td class="num">$2.10</td><td class="num">$7.40</td><td class="num">$5.30</td></tr>
+<tr><td>OpenAI</td><td class="num">210</td><td class="num">$0.84</td><td class="num">$3.90</td><td class="num">$3.06</td></tr>
+<tr><td>DeepSeek</td><td class="num">340</td><td class="num">$0.30</td><td class="num">$1.40</td><td class="num">$1.10</td></tr>
+</tbody>
+</table>
+</div>
+<details>
+<summary>How this is calculated</summary>
+<p class="mut">“Without router” prices each request as if the priciest tier model had answered it, using that model’s published input and output prices. “Saved” is that figure minus what was actually spent. Requests whose provider did not report a cost use token counts and list prices instead, and carry an <span class="est">est.</span> mark in Activity.</p>
+</details>
+</section>
+
+<!-- WIZARD -->
+<section class="screen" id="s-wizard">
+<h1>Set up DuskRouter</h1>
+<p class="mut">Three steps. You can stop and come back.</p>
+
+<div class="card">
+<p class="stepn">STEP 1 OF 3</p>
+<h3>Pick your providers</h3>
+<label class="chk"><input type="checkbox" checked> Claude subscription</label>
+<label class="chk"><input type="checkbox" checked> OpenCode Go</label>
+<label class="chk"><input type="checkbox"> OpenAI API key</label>
+<label class="chk"><input type="checkbox"> Custom endpoint</label>
+<div class="btns"><button class="btn pri" onclick="document.getElementById('wz2').scrollIntoView()">Continue</button></div>
+</div>
+
+<div class="card" id="wz2">
+<p class="stepn">STEP 2 OF 3</p>
+<h3>Set each one up</h3>
+
+<div class="tile">
+<div class="row"><b>Claude</b><span class="pill">Subscription</span><span class="sp"></span><span class="pill warn">Not ready</span></div>
+<p class="mut" style="margin:6px 0">Sign in, then paste the code shown.</p>
+<div class="btns" style="margin-top:0"><button class="btn pri">Sign in to Claude</button></div>
+<label class="f" for="wzCode">Paste code</label>
+<input type="text" id="wzCode" placeholder="Code from sign-in" autocomplete="off">
+<div class="btns"><button class="btn">Finish sign-in</button></div>
+</div>
+
+<div class="tile">
+<div class="row"><b>OpenCode Go</b><span class="sp"></span><span class="pill ok">Ready</span></div>
+<label class="f" for="wzGo">API key</label>
+<input type="password" id="wzGo" placeholder="Paste your key" autocomplete="off">
+<div class="btns"><button class="btn">Test</button><button class="btn">Add second account</button></div>
+</div>
+
+<div class="tile">
+<div class="row"><b>OpenAI</b><span class="pill">API key</span><span class="sp"></span><span class="pill warn">Not ready</span></div>
+<label class="f" for="wzOa">API key</label>
+<input type="password" id="wzOa" placeholder="Paste your key" autocomplete="off">
+<div class="btns"><button class="btn">Test</button></div>
+</div>
+
+<div class="tile">
+<div class="row"><b>Custom endpoint</b><span class="sp"></span><span class="pill warn">Not ready</span></div>
+<label class="f" for="wzCuA">Address</label>
+<input type="text" id="wzCuA" placeholder="https://example.invalid/v1">
+<label class="f" for="wzCuK">Key</label>
+<input type="password" id="wzCuK" placeholder="Paste your key" autocomplete="off">
+<div class="btns"><button class="btn">Test</button></div>
+</div>
+<div class="btns"><button class="btn pri" onclick="document.getElementById('wz3').scrollIntoView()">Continue</button></div>
+</div>
+
+<div class="card" id="wz3">
+<p class="stepn">STEP 3 OF 3</p>
+<h3>Pick models for your routers</h3>
+<label class="chk"><input type="checkbox" checked> claude-opus-5-6</label>
+<label class="chk"><input type="checkbox" checked> claude-sonnet-5-6</label>
+<label class="chk"><input type="checkbox" checked> muse-ember-1.1</label>
+<label class="chk"><input type="checkbox"> deepseek-v4.1-flash</label>
+<label class="chk"><input type="checkbox"> glm-5.3-flash</label>
+<p class="mut">Four more available models can be added later on the Models screen.</p>
+<div class="btns"><button class="btn pri">Create chat key</button></div>
+<div class="tile" style="margin-top:10px">
+<span class="mut">Your chat key (shown once)</span><br>
+<code>dr-chat-••••••••••••</code>
+</div>
+<button class="btn quiet" onclick="go('providers')">Done — go to Providers</button>
+</div>
+</section>
+
+<nav class="bnav" aria-label="Screens">
+<button data-s="home" onclick="go('home')">Home</button>
+<button data-s="providers" class="on" onclick="go('providers')">Providers</button>
+<button data-s="models" onclick="go('models')">Models</button>
+<button data-s="routers" onclick="go('routers')">Routers</button>
+<button data-s="activity" onclick="go('activity')">Activity</button>
+<button data-s="savings" onclick="go('savings')">Savings</button>
+</nav>
+</div>
+
+<script>
+function go(id){
+  document.querySelectorAll('.screen').forEach(function(s){s.classList.toggle('on',s.id==='s-'+id)});
+  document.querySelectorAll('.bnav button').forEach(function(b){b.classList.toggle('on',b.dataset.s===id)});
+  window.scrollTo(0,0);
+}
+/* Known-provider tiles */
+var tiles=[
+['Claude subscription','Sign-in only'],
+['Claude API key','Key only'],
+['OpenCode Go','Key only'],
+['OpenCode Zen','Key only'],
+['OpenAI','Key only'],
+['Gemini','Key only'],
+['OpenRouter','Key only'],
+['DeepSeek','Key only'],
+['NVIDIA','Key only'],
+['Cloudflare','Key + account id'],
+['ElevenLabs','Key only']];
+document.getElementById('tiles').innerHTML=tiles.map(function(t){
+  return '<button class="tile kTile" type="button"><b>'+t[0]+'</b><span>'+t[1]+'</span></button>';
+}).join('');
+/* Models: AA index at max effort / TB 4.1 official board; - = not listed */
+var MODELS=[
+{n:'claude-opus-5-6',p:['Claude'],aa:65,tb:70.3},
+{n:'claude-sonnet-5-6',p:['Claude'],aa:59,tb:69.4},
+{n:'kimi-k3.2-flash',p:['OpenRouter'],aa:44,tb:null},
+{n:'minimax-m4',p:['OpenRouter','NVIDIA'],aa:43,tb:null},
+{n:'deepseek-v4.1-flash',p:['DeepSeek','NVIDIA','OpenRouter'],aa:40,tb:57.0},
+{n:'muse-ember-1.1',p:['OpenCode Go','OpenCode Zen'],aa:37,tb:47.3},
+{n:'claude-haiku-5-5',p:['Claude'],aa:34,tb:40.0},
+{n:'glm-5.3-flash',p:['NVIDIA','OpenRouter'],aa:26,tb:37.0},
+{n:'hy4-flash',p:['NVIDIA'],aa:22,tb:11.8}];
+function renderModels(){
+  var q=document.getElementById('mq').value.toLowerCase(),by=document.getElementById('msort').value;
+  var list=MODELS.filter(function(m){return !q||m.n.indexOf(q)>-1||m.p.join(' ').toLowerCase().indexOf(q)>-1});
+  list.sort(function(a,b){
+    if(by==='name')return a.n<b.n?-1:1;
+    if(by==='provider'){var x=a.p[0],y=b.p[0];return x<y?-1:x>y?1:(a.n<b.n?-1:1)}
+    if(by==='tb')return (b.tb==null?1e9:b.tb)-(a.tb==null?1e9:a.tb);
+    return b.aa-a.aa;
+  });
+  document.getElementById('mlist').innerHTML=list.length?list.map(function(m){
+    return '<div class="card" style="padding:11px 12px;margin-bottom:8px">'
+      +'<div class="row"><code style="font-size:14px"><b>'+m.n+'</b></code><span class="sp"></span>'
+      +'<span class="pill">AA '+m.aa+'</span><span class="pill">TB '+(m.tb==null?'-':m.tb.toFixed(1))+'</span></div>'
+      +'<div class="mut" style="margin-top:5px">'+m.p.join(', ')+'</div>'
+      +'<div class="mut">Price in - · out - · per 1M tokens</div></div>';
+  }).join(''):'<p class="mut">No models match your search.</p>';
+}
+document.getElementById('mq').addEventListener('input',renderModels);
+document.getElementById('msort').addEventListener('change',renderModels);
+renderModels();
+/* Activity: two lines per request, tap to expand */
+var ACT=[
+{t:'2:41 PM ET',r:'chat',d:'Complex',dc:'dC',m:'claude-opus-5-6',p:'Claude',tok:'18.2k tok',cost:'$0.31',res:'OK',est:0,det:'Picked for a long reasoning task. 12.4k in · 5.8k out · 6.1s · judge confidence high.'},
+{t:'2:38 PM ET',r:'code',d:'Medium',dc:'dM',m:'muse-ember-1.1',p:'OpenCode Go',tok:'9.4k tok',cost:'$0.04',res:'OK',est:1,det:'First provider in the router list that answered. 7.0k in · 2.4k out · 2.8s.'},
+{t:'2:31 PM ET',r:'chat',d:'Simple',dc:'dS',m:'glm-5.3-flash',p:'NVIDIA',tok:'3.1k tok',cost:'$0.00',res:'OK',est:0,det:'Short factual question. 2.6k in · 0.5k out · 1.2s.'},
+{t:'2:22 PM ET',r:'research',d:'Reasoning',dc:'dR',m:'claude-sonnet-5-6',p:'Claude',tok:'44.0k tok',cost:'$0.89',res:'OK',est:0,det:'Multi-step research request. 31k in · 13k out · 11.4s.'},
+{t:'1:58 PM ET',r:'code',d:'Medium',dc:'dM',m:'deepseek-v4.1-flash',p:'DeepSeek',tok:'12.7k tok',cost:'$0.02',res:'Retried · OK',est:0,det:'DeepSeek timed out after 8s; retried on muse-ember-1.1 (OpenCode Go) and succeeded. 9.8k in · 2.9k out.'}];
+document.getElementById('alist').innerHTML=ACT.map(function(a){
+  return '<div class="act" tabindex="0" role="button" aria-expanded="false">'
+  +'<div class="l1">'+a.t+' · '+a.r+' · <span class="diff '+a.dc+'">'+a.d+'</span></div>'
+  +'<div class="l2"><code>'+a.m+'</code> · '+a.p+'<br>'+a.tok+' · '+a.cost+(a.est?'<span class="est">est.</span>':'')+' · '+a.res+'</div>'
+  +'<div class="det">'+a.det+'</div></div>';
+}).join('');
+document.getElementById('alist').addEventListener('click',function(e){
+  var el=e.target.closest('.act');if(!el)return;
+  el.classList.toggle('open');el.setAttribute('aria-expanded',el.classList.contains('open'));
+});
+</script>
+</body>
+</html>

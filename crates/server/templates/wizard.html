@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Setup wizard</h1>
+<div class="card">
+  <div class="tablist" role="tablist" aria-label="Wizard steps">
+    {% if step == 1 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=1" class="sand-tab active" title="Step 1 - choose one provider to add">1 - Choose</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=1" class="sand-tab" title="Step 1 - choose one provider to add">1 - Choose</a>{% endif %}
+    {% if step == 2 && selected.is_some() %}<a role="tab" aria-selected="true" href="/gui/wizard?step=2&kind={{ selected_kind }}" class="sand-tab active" title="Step 2 - set this one up">2 - Set up</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=1" class="sand-tab" title="Step 2 - set this one up">2 - Set up</a>{% endif %}
+    {% if step == 3 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab active" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% endif %}
+  </div>
+
+  {% if needs_setup %}
+  <p class="muted">Finish setup on the sign-in page first, then come back here.</p>
+  <p><a class="btn-primary" href="/gui/login" title="Finish the one-time setup on the sign-in page">Complete setup</a></p>
+  {% endif %}
+
+  {% if step == 1 %}
+  <h2>Choose one provider to add</h2>
+  <p class="muted">Tap one. Already set-up providers are marked.</p>
+  {% for t in tiles %}
+  <a class="btn-secondary wiz-choice" href="/gui/wizard?step=2&amp;kind={{ t.kind }}" title="Set up {{ t.name }}"><span class="wiz-choice-name">{{ t.name }}{% if t.already_set_up %} <span class="pill ok">Set up</span>{% endif %}</span><span class="wiz-choice-word">{{ t.hint_word }}</span></a>
+  {% if t.setup_note != "" %}<p class="muted">{{ t.setup_note }}</p>{% endif %}
+  {% endfor %}
+  {% endif %}
+
+  {% if step == 2 %}
+  {% if let Some(p) = selected %}
+  <h2>Set up {{ p.display_name }}</h2>
+  {% if p.extra_note != "" %}<p class="muted">{{ p.extra_note }}</p>{% endif %}
+  {% if fresh_account_note != "" %}<p class="muted">{{ fresh_account_note }} <a href="/gui/providers">Providers page</a></p>{% endif %}
+  {% if p.has_saved_key %}<p class="muted">Leave the key box blank to keep the saved key.</p>{% endif %}
+
+  {% if err_style != "" %}<p class="notice field-error" role="alert">{{ err_style }} — check the fields below and try again.</p>{% endif %}
+  {% if saved_done %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+
+  {% if p.is_acp_claude %}
+  <p class="muted">Claude Code runs locally on this host via the claude-agent-acp adapter. If asked to sign in, do that in your local terminal, then Connect.</p>
+  <p class="bridge-status">{{ p.acp_status }}</p>
+  {% if p.acp_ready %}
+  <p class="bridge-status" role="status">Local Claude Code detected - ready to use.</p>
+  <button type="button" class="btn-quiet" data-acp-connect="claude" data-conn="{{ p.id }}">Connect again</button>
+  {% else %}
+  <button type="button" class="btn-primary" data-acp-connect="claude" data-conn="{{ p.id }}">Connect local Claude Code</button>
+  {% endif %}
+  <p class="muted" data-acp-detail>Needs the local `claude` CLI (>= 2.1.327) and the claude-agent-acp adapter on this host.</p>
+
+  {% else if p.is_acp_antigravity %}
+  <p class="muted">Google Antigravity runs locally on this host via `agy acp`. Sign in locally with `agy acp --login` if asked, then Connect.</p>
+  <p class="bridge-status">{{ p.acp_status }}</p>
+  {% if p.acp_ready %}
+  <p class="bridge-status" role="status">Local Antigravity detected - ready to use.</p>
+  <button type="button" class="btn-quiet" data-acp-connect="antigravity" data-conn="{{ p.id }}">Connect again</button>
+  {% else %}
+  <button type="button" class="btn-primary" data-acp-connect="antigravity" data-conn="{{ p.id }}">Connect local Antigravity</button>
+  {% endif %}
+  <p class="muted" data-acp-detail>Needs the local `agy` CLI on this host.</p>
+
+  {% else %}
+  <form method="post" action="/gui/wizard/setup" class="test-form wiz-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="id" value="{{ p.id }}">
+    <input type="hidden" name="kind" value="{{ selected_kind }}">
+    <input type="hidden" name="step" value="2">
+    <label><span class="wiz-field-label">Display name</span>
+      <input name="name" type="text" value="{{ name_prefill }}">
+    </label>
+    {% if p.show_base_url_field %}
+    {% if p.base_url_is_custom %}
+    <label><span class="wiz-field-label">Address</span>
+      <input name="baseUrl" type="text" value="{{ selected_base_url }}">
+    </label>
+    <label><span class="wiz-field-label">Models served</span>
+      <input name="declared_models" type="text" value="{{ p.declared_models }}" placeholder="model-a, model-b">
+    </label>
+    {% else %}
+    <label><span class="wiz-field-label">Address</span>
+      <select name="baseUrl">
+        {% for o in p.base_url_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    {% endif %}
+    {% if p.plan_options.len() > 0 %}
+    <label><span class="wiz-field-label">{{ p.plan_label }}</span>
+      <select name="plan">
+        {% for o in p.plan_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <label><span class="wiz-field-label">API key</span>
+      <input name="apiKey" type="password" autocomplete="new-password" placeholder="Paste your key">
+    </label>
+    <label><span class="wiz-field-label">Model to try (only if you want)</span>
+      <select name="test_model_pick">
+        <option value=""{% if notice == "" %} selected{% endif %}>Quick check</option>
+        {% for m in p.test_model_options %}<option value="{{ m }}">{{ m }}</option>{% endfor %}
+        <option value="__custom__">Add custom model…</option>
+      </select>
+    </label>
+    <span data-test-model-custom>
+      <input type="hidden" name="test_model_custom" value="">
+      <label><span class="wiz-field-label">Custom model</span><input name="test_model" type="text" placeholder="e.g. deepseek-v4.1-flash"></label>
+    </span>
+    <button type="submit" name="save" value="1" class="btn-primary wiz-btn" title="Save, then check it works">Save and test</button>
+  </form>
+  {% endif %}
+  {% if saved_done %}
+  <p class="wiz-actions"><a class="btn-primary wiz-btn" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}&amp;id={{ p.id }}" title="Done - choose models and your chat key">Done</a> <a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Add another provider">Add another</a></p>
+  {% else %}
+  <p class="wiz-actions"><a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Back to choose a provider">Back</a></p>
+  {% endif %}
+
+  {% else %}
+  <h2>Choose one provider first</h2>
+  <p class="muted">Pick a provider on step 1, then set that one up here.</p>
+  <p><a class="btn-primary" href="/gui/wizard?step=1" title="Back to choose a provider">Back to step 1</a></p>
+  {% endif %}
+  {% endif %}
+
+  {% if step == 3 %}
+  <h2>Models &amp; key</h2>
+  {% if notice != "" %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+  {% if err_style != "" %}<p class="notice field-error" role="alert">{{ err_style }} — check the fields below and try again.</p>{% endif %}
+  {% if auto_note != "" %}<p class="notice" role="alert">{{ auto_note }}</p>{% endif %}
+  <form method="post" action="/gui/wizard/finish">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="wizard_provider" value="{{ wizard_provider }}">
+    {% if wizard_provider != "" %}
+    <details class="wiz-models" data-wizard-models>
+      <summary class="wiz-models-summary"><span data-wizard-model-count>Models from {{ wizard_provider_label }} ({{ model_options.len() }} chosen)</span></summary>
+      <div class="wiz-models-body">
+        <label class="wiz-models-search-label"><span class="wiz-field-label">Search models</span>
+          <input type="search" name="wizard_model_search" data-wizard-model-search placeholder="Search {{ wizard_provider_label }} models" autocomplete="off">
+        </label>
+        <div class="wiz-models-list" data-wizard-ticked-first>
+          {% for m in model_options %}
+          <label class="wiz-model-row" data-wizard-model-row data-model="{{ m.label }}"><input type="checkbox" name="models" value="{{ m.value }}" {% if m.pre_ticked %} checked{% endif %}> {{ m.label }}</label>
+          {% endfor %}
+        </div>
+        <p class="muted wiz-models-note">Ticked models set up Auto once if it has no tiers yet; existing tiers stay untouched. More on Models.</p>
+      </div>
+    </details>
+    {% else %}
+    <p class="muted">Choose a provider on step 1 to see its models here.</p>
+    {% endif %}
+    <label>Chat key name (optional)
+      <input name="key_name" type="text" placeholder="wizard-chat">
+    </label>
+    <label>Key type
+      <select name="profile">
+        <option value="Chat" selected>Chat - for OpenCode/OpenChamber chat clients</option>
+        <option value="Admin">Admin - for this GUI / admin API</option>
+      </select>
+    </label>
+    <button type="submit" class="btn-primary" title="Create a chat key, then open Home">Create chat key</button>
+    <a class="btn-secondary" href="/gui/home" title="Skip key creation and open Home">Skip - open Home</a>
+  </form>
+  {% for s in seeds %}
+  <div class="tile">
+    <h3>{{ s.name }}</h3>
+    <p class="muted">{{ s.summary }}</p>
+    <p><a class="btn-secondary" href="{{ s.href }}" title="Open this starter router">Open {{ s.name }}</a></p>
+  </div>
+  {% endfor %}
+  {% if chat_key != "" %}
+  <div class="tile">
+    <h3>Your chat key - copy it now</h3>
+    <p>Key <code>{{ chat_key }}</code> ({{ chat_key_name }}). This is the only time it is shown.</p>
+    <p>Paste it into OpenChamber / OpenCode as your DuskRouter key, then pick &ldquo;Auto&rdquo; as the model.</p>
+    <p><a class="btn-quiet" href="/gui/providers" title="Done - go to Providers">Done - go to Providers</a></p>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

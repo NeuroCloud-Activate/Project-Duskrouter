@@ -1,0 +1,143 @@
+{% if show_keys_table && return_to == "/gui/settings" && !has_new_key && !has_key_error %}
+<details class="row-card" id="keys-card"{% if has_key_error || has_new_key %} open{% endif %}>
+<summary>API keys</summary>
+<p class="muted">Create, view and delete virtual keys on the API keys page.</p>
+<p><a class="btn-primary" href="/gui/api-keys">Open API keys page</a></p>
+</details>
+{% else %}
+<section class="card">
+<h2>Virtual keys</h2>
+{% endif %}
+  {% if has_key_error %}<p class="field-error" role="alert">{{ key_error }}</p>{% endif %}
+  {% if has_new_key %}
+  <div class="new-key-box">
+    <h3>New key — shown once</h3>
+    <p class="muted">Copy it now — this is the only time it is shown.</p>
+    <label>Key for {{ new_key_name }} ({{ new_key_id }})
+      <textarea id="new-key-value" rows="3" readonly>{{ new_key_value }}</textarea>
+    </label>
+    <button type="button" class="btn-secondary" data-copy-target="#new-key-value" title="Copy the new key (shown once only)">Copy new key</button>
+    <button type="button" class="btn-secondary" id="new-key-done" title="Hide this box — the key cannot be shown again">Done</button>
+    <p><a href="/gui/api-keys">Back to all keys</a></p>
+  </div>
+  {% endif %}
+  {% if show_keys_table %}
+  {% if return_to != "/gui/api-keys/new" %}<p><a class="btn-primary" href="/gui/api-keys/new">Create a key</a></p>{% endif %}
+  {% if has_new_key %}<p class="muted">Your new key is shown above — copy it now.</p>{% endif %}
+  {% if return_to != "/gui/settings" %}
+  {% if has_keys %}
+  <div class="table-wrap keys-table-wrap" tabindex="0">
+  <table class="keys-table">
+    <thead><tr><th>Name</th><th>Owner</th><th>Profile</th><th>Created (ET)</th><th>Last used (ET)</th><th>Expires (ET)</th><th>Spend cap</th><th>Spend</th></tr></thead>
+    <tbody>
+    {% for k in keys %}
+      <tr class="key-row">
+        <td data-label="Name" class="keys-name-cell"><span class="key-main"><span class="key-name keys-name-text">{% if k.is_helper_key %}Claude helper's own key{% else %}{{ k.name }}{% endif %}</span><span class="key-profile">{{ k.profile }}</span><details class="keys-menu"><summary class="keys-menu-btn" aria-label="Key actions for {{ k.name }}" title="Key actions">⋮</summary><div class="keys-menu-panel">{% if confirm_revoke_id == k.id %}<p class="keys-menu-confirm">Delete this key for good?{% if k.is_helper_key %} Warning: Claude usage updates stop until a new helper key is set up.{% endif %}</p><form method="post" action="/gui/keys/revoke" class="inline-form"><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><button type="submit" name="confirm" value="1" class="btn-danger" title="Delete this key for good">Confirm delete</button><a class="btn-secondary" href="{{ return_to }}" title="Keep this key">Cancel</a></form>{% else %}<form method="post" action="/gui/keys/revoke" class="inline-form"><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><button type="submit" class="btn-danger" title="Delete this key (asks to confirm)">Delete</button></form>{% endif %}</div></details></span><span class="key-meta">{{ k.meta_line }}</span><details class="key-models" data-key-models="{{ k.id }}"><summary>{{ k.models_label }}</summary><form method="post" action="/gui/keys/models" class="key-models-form" data-autosave><p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><p class="muted">Tick only the routers and models this key may use. Nothing ticked = all models. Changes save on their own.</p><label class="key-models-search"><input type="search" placeholder="Search routers and models" aria-label="Search routers and models" data-key-model-search></label><div class="key-models-list">{% for m in k.model_options %}<label class="check-label key-model-row" data-key-model-row="{{ m.value }}"><input type="checkbox" name="allowed_models" value="{{ m.value }}"{% if m.checked %} checked{% endif %}> {{ m.label }}</label>{% endfor %}</div><button type="submit" class="btn-secondary" title="Save which models this key may use">Save models</button></form></details></td>
+        <td data-label="Owner" class="key-col-owner">{{ k.owner }}</td>
+        <td data-label="Profile" class="key-col-profile">{{ k.profile }}</td>
+        <td data-label="Created" class="key-col-created">{{ k.created }}</td>
+        <td data-label="Last used" class="key-col-lastused">{{ k.last_used }}</td>
+        <td data-label="Expires" class="key-col-expires">{% if k.expired %}<span class="badge-expired">expired</span> {% endif %}{{ k.expires_label }}</td>
+        <td data-label="Spend cap" class="key-col-cap">{{ k.budget_label }}</td>
+        <td data-label="Spend" class="key-col-spend">{{ k.spend_label }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="muted">No virtual keys yet.</p>
+  {% endif %}
+  {% endif %}
+  {% endif %}
+  {% if show_create_form %}
+  {% if !show_keys_table %}<h2>Create a key</h2>{% else %}<h3>Create a key</h3>{% endif %}
+  <form method="post" action="/gui/keys" id="create-key-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="form_token" value="{{ create_form_token }}">
+    <input type="hidden" name="return_to" value="{{ return_to }}">
+    <label>Name <input name="name" type="text" required placeholder="e.g. laptop"></label>
+    <label>Owner (drives cost split)
+      <select name="owner_select" id="owner-select">
+        <option value="" selected>(none)</option>
+        {% for o in owners %}<option value="{{ o }}">{{ o }}</option>{% endfor %}
+        <option value="__new__">New owner…</option>
+      </select>
+    </label>
+    <label id="owner-new-wrap">New owner name <input name="owner_new" type="text" placeholder="e.g. Sam"></label>
+    <label>Profile
+      <select name="profile">
+        {% for p in profiles %}<option value="{{ p.name }}"{% if p.selected %} selected{% endif %}>{{ p.name }}{% if p.is_builtin %} (built-in){% endif %} — {{ p.perms_label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Spend cap <select name="budget_amount" title="Hard spending limit for this key; requests past it return 402"><option value="" selected>Uncapped</option><option value="1">$1</option><option value="5">$5</option><option value="10">$10</option><option value="25">$25</option><option value="50">$50</option><option value="100">$100</option><option value="250">$250</option><option value="500">$500</option></select></label>
+    <div id="budget-extra" class="budget-extra">
+    <label>Spend cap period
+      <select name="budget_period"><option value="daily">Daily</option><option value="monthly">Monthly</option></select>
+    </label>
+    <label>Spend cap basis
+      <select name="budget_basis"><option value="api">API</option><option value="actual">Actual</option></select>
+    </label>
+    </div>
+    <label>Expires <select name="expires_days"><option value="" selected>Never</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">365 days</option></select></label>
+    <details class="key-models" data-key-models="create"><summary>Models: All</summary><p class="muted">Tick only the routers and models this key may use. Nothing ticked = all models.</p><label class="key-models-search"><input type="search" placeholder="Search routers and models" aria-label="Search routers and models" data-key-model-search></label><div class="key-models-list">{% for m in create_model_options %}<label class="check-label key-model-row" data-key-model-row="{{ m.value }}"><input type="checkbox" name="allowed_models" value="{{ m.value }}"{% if m.checked %} checked{% endif %}> {{ m.label }}</label>{% endfor %}</div></details>
+    <button type="submit" class="btn-primary" title="Create a key — shown once">Create key (shown once)</button>
+  </form>
+  <p class="muted">Over the spend cap, requests are turned away until the cap period resets. Use a key from the keys list.</p>
+  <p><a href="/gui/api-keys">Back to all keys</a></p>
+  {% endif %}
+  {% if show_profiles_mcp %}
+  <details class="row-card" id="profiles-card">
+  <summary>Custom profiles</summary>
+  <p class="muted">Edits apply to the profile's keys at once. Built-in: Chat (default), Viewer, Admin.</p>
+  {% for pc in profile_cards %}
+  <div class="tile profile-tile">
+    <h4>{{ pc.name }}</h4>
+    <p class="muted">Permissions: {{ pc.perms_label }}</p>
+    <form method="post" action="/gui/profiles/save" class="inline-form" data-autosave>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+      <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+      <input type="hidden" name="profile_name" value="{{ pc.name }}">
+      <input type="hidden" name="is_edit" value="1">
+      <label class="check-label"><input type="checkbox" name="perms" value="chat"{% if pc.chat_perm %} checked{% endif %}> chat</label>
+      <label class="check-label"><input type="checkbox" name="perms" value="read"{% if pc.read_perm %} checked{% endif %}> read</label>
+      <label class="check-label"><input type="checkbox" name="perms" value="edit_routing"{% if pc.edit_perm %} checked{% endif %}> change routers</label>
+      <label class="check-label"><input type="checkbox" name="perms" value="run_tests"{% if pc.test_perm %} checked{% endif %}> run tests</label>
+      <label class="check-label"><input type="checkbox" name="perms" value="usage_push"{% if pc.usage_push_perm %} checked{% endif %}> send renewed Claude sign-in</label>
+      <button type="submit" class="btn-secondary" title="Save this profile (applies to its keys at once)">Save profile</button>
+    </form>
+    <form method="post" action="/gui/profiles/delete" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+      <input type="hidden" name="profile_name" value="{{ pc.name }}">
+      <button type="submit" name="confirm" value="1" class="btn-danger" title="Delete this custom profile">Delete profile</button>
+    </form>
+  </div>
+  {% endfor %}
+  <form method="post" action="/gui/profiles/save" id="profile-create-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="is_edit" value="0">
+    <label>New custom profile name <input name="profile_name" type="text" required placeholder="e.g. Field-phone"></label>
+    <label class="check-label"><input type="checkbox" name="perms" value="chat" checked> chat</label>
+    <label class="check-label"><input type="checkbox" name="perms" value="read"> read</label>
+    <label class="check-label"><input type="checkbox" name="perms" value="edit_routing"> change routers</label>
+    <label class="check-label"><input type="checkbox" name="perms" value="run_tests"> run tests</label>
+    <label class="check-label"><input type="checkbox" name="perms" value="usage_push"> send renewed Claude sign-in</label>
+    <button type="submit" class="btn-secondary" title="Create a new custom profile">Create profile</button>
+  </form>
+  </details>
+
+<details class="row-card" id="mcp-card">
+  <summary>MCP / API access</summary>
+  <p class="muted">Paste this address into your other program:</p>
+  <p><code>{{ mcp_url }}</code></p>
+  <button type="button" class="btn-secondary" data-copy-text="{{ mcp_url }}" title="Copy address">Copy address</button>
+  <p>Use a key from the keys list — copy it when it is created, since it is shown only then.</p>
+  <p class="muted">Details for other programs:</p>
+  <p><a href="/api/openapi.json">Open the details page</a></p>
+  <p class="muted">Setup snippet:</p>
+  <pre class="snippet-pre" tabindex="0" aria-label="MCP snippet (scrollable)">{{ mcp_snippet_pretty }}</pre>
+  <noscript><style>.snippet-fallback{display:block;width:100%}</style></noscript>
+  <textarea id="mcp-snippet-fallback" class="snippet-fallback" rows="5" readonly aria-label="MCP registration snippet (selectable fallback)">{{ mcp_snippet_pretty }}</textarea>
+  <button type="button" class="btn-secondary" data-copy-pre="#mcp-card .snippet-pre" data-copy-fallback="#mcp-snippet-fallback" title="Copy the MCP registration snippet">Copy MCP snippet</button>
+</details>
+  {% endif %}

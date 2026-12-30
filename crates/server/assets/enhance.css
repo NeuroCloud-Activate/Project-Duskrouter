@@ -1,0 +1,843 @@
+/* DuskRouter enhance pass. Tokens only from inline theme.css.
+   Warm charcoal workbench cards with a sand folder tab on every
+   section, tier signal bars, honey focus. Flat fills only:
+   no gradients, no shadows, no blur, no emoji in CSS. */
+
+/* --- Typography & base --- */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { -webkit-font-smoothing: antialiased; }
+.model-quality-note { font-size: inherit; }
+h1, h2, h3, h4 { letter-spacing: -0.01em; }
+.page-title { font-size: var(--text-xl); font-weight: var(--weight-bold); margin-top: 0; }
+.card > h2:first-child,
+.card > h3:first-child { font-size: var(--text-lg); }
+.card { overflow: visible; }
+
+/* Section cards: sand folder tab sitting on the card top edge.
+   Tabs are positioned on the card rather than inside it, so the
+   sand colour never touches a text token that cannot reach it. */
+.card:not(.auth-card) {
+  position: relative;
+  margin-top: var(--space-4);
+  padding-top: var(--space-5);
+}
+.card:not(.auth-card) > h1:first-child,
+.card:not(.auth-card) > h2:first-child {
+  position: absolute;
+  top: 0;
+  left: var(--space-4);
+  transform: translateY(-50%);
+  margin: 0;
+  background: var(--section-tab-bg);
+  color: var(--section-tab-text);
+  font-size: var(--text-md);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
+  padding: var(--space-1) var(--space-3);
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-md);
+  max-width: calc(100% - var(--space-6));
+}
+.card:not(.auth-card) > h1:first-child { font-size: var(--text-lg); }
+/* First card on a page has no card above it, so the tab only
+   needs the section gap, not a full extra margin. */
+.content > .card:first-of-type,
+.content > h1 + .card { margin-top: var(--space-5); }
+
+/* Mode card: the headline is the page title, not a section tab. */
+.mode-card > h1:first-child {
+  position: static; transform: none; background: none; border: 0;
+  color: var(--text-primary); font-size: var(--text-xl); padding: 0;
+}
+.mode-chip {
+  background: var(--section-tab-bg); color: var(--section-tab-text);
+  border: var(--border-width) solid var(--border-strong);
+  font-weight: var(--weight-bold); padding: 2px 12px;
+}
+
+/* --- Header --- */
+.top-bar { gap: var(--space-2); flex-wrap: nowrap; }
+.brand { flex: none; }
+.brand svg { flex: none; }
+.brand-sub { flex: none; white-space: nowrap; }
+.top-bar .inline-form, .top-bar .btn-quiet { flex: none; white-space: nowrap; }
+@media (max-width: 1100px) { .brand-sub { display: none; } }
+@media (max-width: 1000px) { .top-nav { gap: 0; } .nav-link { padding: 0 6px; } .nav-link svg { display: none; } }
+.brand { gap: var(--space-2); }
+.brand svg { display: block; }
+.brand-sub { color: var(--text-muted); font-weight: var(--weight-regular); font-size: var(--text-sm); margin-left: var(--space-2); }
+@media (max-width: 759px) { .brand-sub, .gear-label { display: none; } }
+.top-nav { gap: var(--space-1); }
+.nav-link {
+  gap: var(--space-1); padding: 0 var(--space-2); white-space: nowrap; flex: none;
+  border-radius: var(--radius-sm);
+  border-bottom: 4px solid transparent;
+  color: var(--text-secondary);
+  font-weight: var(--weight-medium);
+}
+.nav-link svg { width: 20px; height: 20px; flex: none; }
+@media (hover: hover) { .nav-link:hover { color: var(--accent); } }
+.nav-link.active {
+  background: transparent; color: var(--accent);
+  border-bottom-color: var(--accent); font-weight: var(--weight-bold);
+}
+.gear-btn { gap: var(--space-1); font-weight: var(--weight-medium); }
+@media (hover: hover) { .gear-btn:hover { color: var(--accent); } }
+
+/* --- Bottom nav (mobile) --- */
+.bn-item { flex-direction: column; gap: 2px; padding: var(--space-1) 2px; }
+.bn-item svg { width: 22px; height: 22px; flex: none; }
+.bn-item.active {
+  background: transparent; color: var(--accent);
+  border-top: 4px solid var(--accent); font-weight: var(--weight-bold);
+}
+
+/* --- Tiles & stats --- */
+.stat-tile { display: flex; flex-direction: column; gap: 2px; }
+.savings-tile { border-color: var(--accent); }
+@media (hover: hover) { a.savings-tile:hover { border-color: var(--tier-medium-fill); } }
+a.savings-tile { text-decoration: none; }
+
+/* --- Tier chips with signal bars --- */
+.tier-chip {
+  display: inline-flex; align-items: center; gap: var(--space-2);
+  font-weight: var(--weight-bold); padding: 3px 12px;
+  border: var(--border-width) solid transparent;
+}
+.tier-reasoning { border-color: var(--tier-reasoning-border); }
+.tier-bars { display: inline-flex; gap: 2px; align-items: flex-end; line-height: 1; }
+.tier-bars .bar { width: 4px; display: block; border-radius: 1px; background: currentColor; opacity: 0.32; }
+.tier-bars .bar:nth-child(1) { height: 5px; }
+.tier-bars .bar:nth-child(2) { height: 8px; }
+.tier-bars .bar:nth-child(3) { height: 11px; }
+.tier-bars .bar:nth-child(4) { height: 14px; }
+.tier-bars .bar.on { opacity: 1; }
+
+/* Tier cards become their tier colour (flat fields, per theme). */
+/* Tier colour sits only on the tier-name chip in the card heading. */
+.tier-card { background: var(--surface-1); border-color: var(--border-strong); }
+
+/* --- Rank lines --- */
+.rank-line { border: var(--border-width) solid var(--border-strong); }
+.rank-label { min-width: 0; }
+.rank-meta { color: var(--text-muted); font-size: var(--text-xs); }
+.cell-chip { background: var(--surface-1); }
+.cell-chip input[type="text"] { background: var(--field-bg); }
+
+/* --- Tabs & chips --- */
+.sand-tab { font-weight: var(--weight-bold); }
+@media (hover: hover) { .sand-tab:hover { background: var(--btn-primary-bg-hover); color: var(--section-tab-text); } }
+.sand-tab.active { background: var(--section-tab-bg); color: var(--section-tab-text); border-color: var(--section-tab-bg); }
+.sand-tab:not(.active) { background: var(--btn-secondary-bg); color: var(--btn-secondary-text); border-color: var(--btn-secondary-border); }
+.judge-status { margin: var(--space-2) 0; font-weight: var(--weight-bold); }
+.judge-status--ok { color: var(--status-ok); }
+.judge-status--error { color: var(--status-error); }
+.judge-presets { margin-top: var(--space-3); }
+.chip-label { font-weight: var(--weight-medium); }
+.chip-label:has(input:checked) { border-color: var(--accent); color: var(--text-primary); font-weight: var(--weight-bold); }
+
+/* --- Buttons --- */
+.btn-primary, .btn-secondary, .btn-danger { font-weight: var(--weight-bold); }
+.btn-icon { font-weight: var(--weight-bold); }
+@media (hover: hover) {
+  .btn-primary:hover { background: var(--btn-primary-bg-hover); }
+  .btn-secondary:hover { background: var(--btn-secondary-bg-hover); }
+  .btn-danger:hover { background: var(--btn-danger-bg-hover); }
+}
+.btn-primary:active { background: var(--btn-primary-bg-press); }
+
+/* --- Feed --- */
+.feed-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3);
+  background: var(--surface-2); border: var(--border-width) solid var(--border-strong);
+  border-radius: var(--radius-md); padding: var(--space-3); margin-bottom: var(--space-2);
+}
+.feed-item { border: var(--border-width) solid var(--border-strong); background: var(--surface-2); }
+.feed-top { gap: var(--space-2); }
+.feed-model { font-weight: var(--weight-bold); }
+
+/* --- Tables --- */
+table th { font-weight: var(--weight-bold); }
+.table-wrap { border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md); overflow-x: auto; background: var(--surface-1); }
+.table-wrap table { margin: 0; }
+.load-table td, .load-table th, .savings-table td, .savings-table th, .keys-table td, .keys-table th { background: transparent; }
+
+/* --- Fields --- */
+label { font-weight: var(--weight-medium); }
+input[type="text"], input[type="password"], select, textarea { caret-color: var(--accent); }
+fieldset { border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md); padding: var(--space-3); margin: 0 0 var(--space-3); }
+legend { font-weight: var(--weight-bold); padding: 0 var(--space-2); }
+
+/* --- Save bar --- */
+.save-bar { border-radius: var(--radius-lg); }
+.save-state { font-weight: var(--weight-bold); color: var(--text-secondary); }
+/* Auto-save status (2026-12-27): small line replaces the button bar. */
+.autosave-status { margin: var(--space-2) 0; font-size: var(--text-sm); color: var(--text-secondary); }
+[data-autosave-status].autosave-error { color: var(--status-error); font-weight: var(--weight-bold); }
+
+/* --- Settings jump nav --- */
+.settings-jump { margin-bottom: var(--space-4); }
+.settings-jump .sand-tab { border-radius: var(--radius-pill); border-bottom: var(--border-width) solid var(--border-strong); }
+
+/* --- QR --- */
+.qr-box { border-radius: var(--radius-lg); }
+
+/* --- Login --- */
+.auth-card { border-radius: var(--radius-lg); }
+
+/* --- Mobile tap targets (Playwright iphone invariant) ---
+   app.css already floors most controls at --touch-min, but a few
+   shapes slip through at 390px: bare <button>s without a .btn-*
+   class, <select>s (min-height only, no width floor), and the
+   inline icon-only buttons in rank lines / cell chips whose
+   content is just a glyph. Floor every measured shape the helpers
+   check (a, button, input, select, textarea, label, summary,
+   [role=tab], [role=button]) at --touch-min in both dimensions
+   under the small-width layout, mirroring app.css's media query
+   so desktop density is unchanged. Radios/checkboxes inside
+   labels are exempted by the helper (label carries the target). */
+@media (max-width: 759px) {
+  button, select, input[type="text"], input[type="password"] {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  .app-shell.frame-390 button,
+  .app-shell.frame-390 select {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+}
+
+/* --- Reduced motion --- */
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+
+/* --- Header one-liners + provider cards + compact activity (defects 3,4,6,8) --- */
+.top-bar .btn-quiet { white-space: nowrap; }
+.brand-sub, .gear-label { white-space: nowrap; }
+.provider-card .provider-usage { font-size: var(--text-sm); color: var(--text-muted); margin-top: 2px; }
+.provider-summary { cursor: pointer; min-height: var(--touch-min); display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); font-size: var(--text-lg); font-weight: var(--weight-bold); }
+.provider-summary .provider-name { margin: 0; font-size: inherit; overflow-wrap: anywhere; }
+.provider-summary .provider-usage { font-size: var(--text-sm); font-weight: var(--weight-regular); }
+.provider-summary .provider-sub, .provider-card .provider-sub { font-size: var(--text-xs); color: var(--text-muted); font-weight: var(--weight-regular); }
+.provider-details[open] .provider-body { margin-top: var(--space-3); }
+/* Auto-populated filters (2026-12-27): tags checklist + compact router line. */
+/* Override app.css/enhance <=759px input rules (width:0/min-width:160px or
+   touch-min 44px): those stretch a checkbox input across the field, pushing
+   its label text out of view. One item per row, ~18px box, ~32px row, names
+   stay visible to the right; long lists scroll inside a 240px cap. */
+.grid-filter-field { flex-wrap: wrap; align-items: flex-start; }
+.grid-filter-field > label { flex: 0 0 auto; min-width: 0; max-width: 100%; overflow: visible; text-overflow: clip; white-space: normal; }
+.grid-filter-field:has(.grid-tags-checks) > label { flex: 1 0 100%; }
+.grid-tags-checks { display: flex; flex-direction: column; flex-wrap: nowrap; gap: 0; flex: 1 1 auto; min-width: 0; width: 100%; max-height: 240px; overflow-y: auto; overflow-x: hidden; box-sizing: border-box; }
+.grid-tag-check { display: flex; align-items: center; gap: var(--space-2); min-height: var(--touch-min); height: var(--touch-min); max-height: var(--touch-min); width: 100%; box-sizing: border-box; font-weight: var(--weight-medium); cursor: pointer; margin-bottom: 0; }
+.grid-tag-check input[type="checkbox"] { width: 18px; height: 18px; min-width: 18px; min-height: 18px; flex: 0 0 18px; margin: 0; padding: 0; }
+.grid-tag-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: visible; text-overflow: clip; }
+.rank-line { row-gap: var(--space-1); }
+.line-actions { flex-wrap: nowrap; flex: 1 0 100%; margin-left: 0; }
+.cell-remove { background: var(--surface-1); flex: none; }
+.line-actions .btn-icon { flex: none; }
+/* Expand button leaves the field: model input wraps full-width
+   under it (cell-chip is flex-wrap), so long names stay visible. */
+.cell-model { display: block; min-width: 0; }
+.cell-model-btn { flex: none; }
+/* First column: auto-fit like every column. Names stay on one line;
+   only a name wider than the phone screen may wrap, and then at / - breaks.
+   (Tail block below owns the final overrides for tables + unified controls.) */
+
+.feed-compact { padding: var(--space-2) var(--space-3); }
+.feed-compact .feed-top { gap: var(--space-2); align-items: baseline; }
+.feed-compact .feed-model { font-family: var(--font-body); }
+@media (max-width: 759px) {
+  .bottom-nav { overflow-x: auto; }
+  .bn-item { flex: 1 0 auto; min-width: 52px; }
+  .feed-compact { padding: var(--space-2); }
+}
+/* Header at 360px: logo (150px) + Menu + Sign out overflowed by ~13px.
+   Shrink the logo and the header gaps/padding so they fit. */
+@media (max-width: 480px) {
+  .top-bar { gap: var(--space-1); padding-left: var(--space-1); width: 100%; box-sizing: border-box; }
+  .brand svg { width: 120px; }
+  .top-bar .btn-quiet { padding: 0 var(--space-1); }
+}
+
+/* --- D5 phone density (390px): tables use nearly the full width ---
+   app.css gives .card 32px padding and enhance.css a 24px top strip,
+   so a grid inside two nested cards ended up ~290px wide at 390.
+   On phones: slimmer card padding, narrower page gutters, closed
+   disclosures as slim one-line bars, savings tiles 2x2. Desktop
+   density is unchanged (759px media query mirrors app.css).
+   Closed activity bars: the summary alone carries the 44px tap
+   target (app.css min-height on summary); card padding/margin
+   around it would stack to ~72px, so zero them when closed.
+   Open state keeps card padding. Both activity details carry
+   .disclosure (activity.html) so this match is exact. */
+@media (max-width: 759px) {
+  .app-shell { padding: 0 var(--space-2); }
+  .app-shell.frame-390 { padding: 0 var(--space-2); }
+  .card { padding: var(--space-2); }
+  .card:not(.auth-card) { padding-top: var(--space-4); }
+  .card:not(.auth-card) > h1:first-child,
+  .card:not(.auth-card) > h2:first-child { padding: var(--space-1) var(--space-2); }
+  details.disclosure.card:not([open]) { padding: 0 var(--space-2); margin-top: var(--space-2); margin-bottom: 0; }
+  details.disclosure:not([open]) > summary { height: var(--touch-min); min-height: var(--touch-min); padding-top: 0; padding-bottom: 0; box-sizing: border-box; }
+  .content > h1 + .muted { margin: var(--space-1) 0 0; }
+  .content > h1 + .card.savings-top { margin-top: var(--space-2); padding-top: var(--space-2); }
+  .savings-ranges { margin-bottom: var(--space-1); }
+  .savings-ranges .sand-tab { min-height: var(--nav-size); height: var(--nav-size); max-height: var(--nav-size); padding-top: 0; padding-bottom: 0; box-sizing: border-box; }
+  .savings-caption { margin-top: 0; }
+  .savings-range-note { margin: var(--space-1) 0 0; }
+  #savings-live-section { margin-top: var(--space-2); }
+  .savings-tiles { grid-template-columns: repeat(2, 1fr); }
+}
+.app-shell.frame-390 .card { padding: var(--space-2); }
+.app-shell.frame-390 .card:not(.auth-card) { padding-top: var(--space-4); }
+.app-shell.frame-390 details.disclosure.card:not([open]) { padding: 0 var(--space-2); margin-top: var(--space-2); margin-bottom: 0; }
+.app-shell.frame-390 details.disclosure:not([open]) > summary { height: var(--touch-min); min-height: var(--touch-min); padding-top: 0; padding-bottom: 0; box-sizing: border-box; }
+.app-shell.frame-390 .content > h1 + .muted { margin: var(--space-1) 0 0; }
+.app-shell.frame-390 .content > h1 + .card.savings-top { margin-top: var(--space-2); padding-top: var(--space-2); }
+.app-shell.frame-390 .savings-ranges { margin-bottom: var(--space-1); }
+.app-shell.frame-390 .savings-ranges .sand-tab { min-height: var(--nav-size); height: var(--nav-size); max-height: var(--nav-size); padding-top: 0; padding-bottom: 0; box-sizing: border-box; }
+.app-shell.frame-390 .savings-caption { margin-top: 0; }
+.app-shell.frame-390 .savings-range-note { margin: var(--space-1) 0 0; }
+.app-shell.frame-390 #savings-live-section { margin-top: var(--space-2); }
+.app-shell.frame-390 .savings-tiles { grid-template-columns: repeat(2, 1fr); }
+
+/* --- Phone grid Filters panel (2026-12-26 panel fix) ---
+   The panel is a child of the flex toolbar, so as a flex item it
+   was squeezed into the one nowrap line (stubs, search crushed to
+   28px, page 450px+ wide). flex-basis:100% puts it on its own full-
+   width line below the controls; inputs keep min 160x40 inside. */
+@media (max-width: 759px) {
+  .grid-toolbar { flex-wrap: wrap; }
+  .grid-toolbar .grid-filters-panel { flex: 1 0 100%; order: 10; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .grid-toolbar .grid-search { min-width: 120px; max-width: 100%; }
+  .grid-toolbar .grid-search[type="search"] { -webkit-appearance: none; appearance: none; }
+  .grid-toolbar .grid-search { min-width: 0; max-width: 170px; }
+  .grid-toolbar .grid-sort { flex: 0 1 auto; width: 112px; max-width: 112px; min-width: 0; }
+  .grid-toolbar .grid-sort-label { flex: 0 1 auto; min-width: 0; }
+  .grid-toolbar .grid-filters-btn { flex: 0 0 auto; }
+  .grid-filters-panel .grid-filter-field input,
+  .grid-filters-panel .grid-filter-field select { flex: 1 1 0; width: 0; min-width: 160px; max-width: 100%; min-height: var(--touch-min); }
+}
+.app-shell.frame-390 .grid-toolbar { flex-wrap: wrap; }
+.app-shell.frame-390 .grid-toolbar .grid-filters-panel { flex: 1 0 100%; order: 10; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.app-shell.frame-390 .grid-toolbar .grid-search { min-width: 120px; max-width: 100%; }
+.app-shell.frame-390 .grid-toolbar .grid-search[type="search"] { -webkit-appearance: none; appearance: none; }
+.app-shell.frame-390 .grid-toolbar .grid-search { min-width: 0; max-width: 170px; }
+.app-shell.frame-390 .grid-toolbar .grid-sort { flex: 0 1 auto; width: 112px; max-width: 112px; min-width: 0; }
+.app-shell.frame-390 .grid-toolbar .grid-sort-label { flex: 0 1 auto; min-width: 0; }
+.app-shell.frame-390 .grid-toolbar .grid-filters-btn { flex: 0 0 auto; }
+.app-shell.frame-390 .grid-filters-panel .grid-filter-field input,
+.app-shell.frame-390 .grid-filters-panel .grid-filter-field select { flex: 1 1 0; width: 0; min-width: 160px; max-width: 100%; min-height: var(--touch-min); }
+.app-shell.frame-390 .grid-filters-panel .grid-tag-check input[type="checkbox"] { flex: 0 0 18px; width: 18px; min-width: 18px; max-width: 18px; height: 18px; min-height: 18px; }
+.app-shell.frame-390 .grid-filter-field > label { flex: 0 0 auto; overflow: visible; text-overflow: clip; white-space: normal; }
+.app-shell.frame-390 .grid-filter-field:has(.grid-tags-checks) > label { flex: 1 0 100%; }
+.app-shell.frame-390 .grid-tags-checks { max-height: 240px; overflow-y: auto; }
+/* Wins over <=759px input stretch (app.css/enhance) at every width. */
+.grid-filters-panel .grid-tag-check input[type="checkbox"] { flex: 0 0 18px; width: 18px; min-width: 18px; max-width: 18px; height: 18px; min-height: 18px; }
+.grid-filters-panel .grid-filter-field > label { flex: 0 0 auto; overflow: visible; text-overflow: clip; white-space: normal; }
+.grid-filters-panel .grid-filter-field:has(.grid-tags-checks) > label { flex: 1 0 100%; }
+.grid-filters-panel .grid-tags-checks { max-height: 240px; overflow-y: auto; }
+
+/* --- Layout fix (2026-12-27): auto-fit tables + unified 40px controls + router refs ---
+   Root causes measured in browser: enhance.css first-child overflow-wrap:anywhere
+   squeezed Models col to 56px (532/540 names multi-line); app.css fixed layout
+   competed with auto. Controls defaulted to content-box, so 44px min-height +
+   padding/border rendered 60-68px; anchor buttons also stretched in flex bars. */
+.table-wrap table, .grid-wrap table.grid, table.grid { table-layout: auto !important; }
+/* Phone tables (2026-12-28): the phone blocks at the end of this file
+set table-layout:fixed WITHOUT !important, so the auto rule above won
+and every phone table sized to content inside an overflow-hidden
+wrapper -- columns were simply unreachable. Phone blocks now carry
+!important; later source order wins the tie. Desktop is unaffected. */
+.grid-wrap table.grid, .table-wrap table { width: max-content; min-width: 100%; max-width: none; }
+table.grid th, table.grid td, .table-wrap th, .table-wrap td { white-space: nowrap; overflow: visible; text-overflow: clip; overflow-wrap: normal; }
+table.grid td:first-child, table.grid th:first-child,
+table.grid td:first-child code, .keys-table td.keys-name-cell, .keys-name-text {
+  white-space: nowrap; overflow-wrap: normal; overflow: visible; text-overflow: clip; max-width: none; }
+/* Only a name wider than ~60% of the screen may wrap, at / or - boundaries. */
+@media (max-width: 759px) {
+  table.grid td:first-child code, .keys-name-text { overflow-wrap: break-word; overflow: visible; }
+}
+.app-shell.frame-390 table.grid td:first-child code,
+.app-shell.frame-390 .keys-name-text { overflow-wrap: break-word; overflow: visible; }
+table.grid col.grid-col-first { width: auto; }
+/* Keys name cell: auto-fit; the three-dots menu stays pinned at the top
+   right of the cell, beside the name, even when a long name wraps. */
+.keys-name-cell { position: relative; }
+/* API keys phone rows (2026-12-27): one clearly separated row per
+   key, about two lines high — line 1 name + profile + dots menu,
+   line 2 one muted meta line. No label stacks. */
+.key-row { border-bottom: var(--border-width) solid var(--border-strong); padding: var(--space-2) 0; }
+.key-row:first-child { padding-top: 0; }
+.key-row:last-child { border-bottom: 0; }
+.key-main { display: flex; align-items: center; gap: var(--space-2); min-height: 40px; }
+.key-name { font-weight: var(--weight-bold); min-width: 0; overflow-wrap: break-word; }
+.key-profile { color: var(--text-secondary); font-size: var(--text-sm); flex: none; }
+.key-meta { color: var(--text-muted); font-size: var(--text-sm); line-height: 1.35; white-space: normal; overflow-wrap: break-word; margin-top: 2px; }
+.keys-name-cell .keys-menu:not([open]) { display: inline-flex; vertical-align: middle; margin-left: 4px; position: absolute; top: 2px; right: 2px; }
+/* keys fix4: overlay host — the ⋮ menu is absolutely anchored in
+   both states so opening it never shifts the button or grows the
+   row; the panel overlays below-right of the anchor with one
+   border. Wrapper/row must never clip it (incl. last row). */
+.keys-menu { position: absolute; top: 2px; right: 2px; }
+
+.keys-menu-panel { position: absolute; top: 0; right: calc(100% + var(--space-1)); z-index: 30; border: var(--border-width) solid var(--border-strong); }
+/* keys fix4: one thin separator between desktop rows — the row
+   draws none, cells draw it, last row draws none (no doubled
+   line against the rounded frame). */
+.key-row { border: 0; padding: var(--space-2) 0; }
+.key-row:last-child { border-bottom: 0; }
+/* keys fix4: phone-card content in the Name cell (profile echo +
+   meta line) repeats the Owner/Profile/Created/Spend columns on
+   desktop — show it only on phones. */
+@media (min-width: 760px) {
+  .keys-table .key-profile, .keys-table .key-meta { display: none; }
+.app-shell.frame-390 .key-row .key-profile { display: block; }
+  .keys-table tbody tr.key-row:last-child > td { border-bottom: 0; }
+}
+.keys-name-cell .keys-name-text { padding-right: 36px; box-sizing: border-box; }
+/* Per-key models row (12-28): closed "Models: All / N chosen" line
+   opening to a searchable bounded list. Same plain row treatment
+   everywhere; JS-off still ticks and saves via the form button. */
+.key-models { margin-top: var(--space-1); }
+.key-models > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-size: var(--text-sm); color: var(--text-secondary); }
+.key-models-search { display: block; margin: var(--space-1) 0; }
+.key-models-search input[type="search"] { width: 100%; box-sizing: border-box; }
+.key-models-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: var(--space-1) 0; }
+.key-model-row { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; font-size: var(--text-sm); }
+.key-model-row[hidden] { display: none; }
+
+/* Unified controls: 44px minimum tap target everywhere (WCAG 2.2 AA). */
+:root { --control-h: var(--touch-min); }
+.btn-primary, .btn-secondary, .btn-danger, .btn-quiet, .sand-tab, .chip-label,
+.btn-icon, .grid-filters-btn, .grid-sort, .grid-search, [role="tab"] {
+  box-sizing: border-box; height: var(--control-h); min-height: var(--control-h); max-height: var(--control-h);
+  padding-top: 0; padding-bottom: 0; align-self: center; }
+.btn-primary, .btn-secondary, .btn-danger, .btn-quiet, .sand-tab { padding-left: var(--space-3); padding-right: var(--space-3); }
+/* Wizard: full-width equal-height choice rows (name left, word right
+   with a space), same-width fields with a label above every control,
+   and equal-size buttons. Scoped to wizard classes only. */
+.wiz-choice { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); width: 100%; height: var(--control-h); min-height: var(--control-h); max-height: var(--control-h); box-sizing: border-box; margin-bottom: var(--space-2); text-align: left; }
+.wiz-choice .wiz-choice-name { min-width: 0; }
+.wiz-choice .wiz-choice-word { flex: none; }
+.wiz-form label { display: block; width: 100%; box-sizing: border-box; }
+.wiz-form label input, .wiz-form label select { display: block; width: 100%; box-sizing: border-box; }
+.wiz-form .wiz-field-label { display: block; margin-bottom: var(--space-1); }
+.wiz-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+/* Wizard step 3: one closed row for the chosen provider's
+   models; list scrolls inside a bounded box, never a wall. */
+.wiz-models { border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface-1); margin: 0 0 var(--space-3); }
+.wiz-models-summary { box-sizing: border-box; min-height: var(--touch-min); display: flex; align-items: center; padding: var(--space-2) var(--space-3); cursor: pointer; font-weight: var(--weight-medium); }
+.wiz-models-body { padding: 0 var(--space-3) var(--space-3); }
+.wiz-models-search-label { display: block; margin-bottom: var(--space-2); }
+.wiz-models-list { max-height: 320px; overflow-y: auto; border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md); padding: var(--space-1) var(--space-2); }
+.wiz-model-row { display: flex; align-items: center; gap: var(--space-2); min-height: var(--touch-min); padding: var(--space-1) 0; border-bottom: var(--border-width) solid var(--border-subtle); overflow-wrap: anywhere; }
+.wiz-model-row:last-child { border-bottom: 0; }
+.wiz-models-note { margin: var(--space-2) 0 0; }
+.wiz-btn { flex: 1 1 auto; height: var(--control-h); min-height: var(--control-h); max-height: var(--control-h); box-sizing: border-box; }
+.sand-tab { border-radius: var(--radius-md); border-bottom-width: var(--border-width); align-items: center; }
+.settings-jump .sand-tab { border-radius: var(--radius-pill); }
+.settings-jump, .tablist { gap: var(--space-2); align-items: center; }
+.tablist { overflow-x: auto; flex-wrap: nowrap; }
+.sand-tab { flex: 0 0 auto; white-space: nowrap; }
+.chip-label { height: var(--touch-min); min-height: var(--touch-min); max-height: var(--touch-min); padding-top: 0; padding-bottom: 0; }
+.chip-label input[type="checkbox"], .check-label input[type="checkbox"] { width: 18px; height: 18px; min-height: 18px; flex: 0 0 18px; }
+.check-label { min-height: var(--touch-min); height: var(--touch-min); max-height: var(--touch-min); margin-bottom: 0; align-items: center; gap: 6px; }
+.save-bar .btn-primary, .save-bar .btn-secondary, .save-bar .btn-danger,
+.inline-form .btn-primary, .inline-form .btn-secondary, .inline-form .btn-danger,
+p .btn-primary, p .btn-secondary, p .btn-quiet { align-self: center; }
+.bn-item { box-sizing: border-box; height: var(--nav-size); min-height: var(--nav-size); max-height: var(--nav-size); padding-top: 2px; padding-bottom: 2px; }
+.bn-item svg { width: 22px; height: 22px; flex: none; }
+.nav-link { box-sizing: border-box; height: var(--nav-size); min-height: var(--nav-size); max-height: var(--nav-size); padding-top: 0; padding-bottom: 0; }
+.provider-summary { box-sizing: border-box; min-height: var(--touch-min); }
+/* Collapsed rows (Providers page, 2026-12-27): one shared row shape.
+Closed rows are equal height; open rows grow. Summary is the tap
+target, at least nav size, in both states. */
+details.row-card { background: var(--surface-1); border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md); margin: 0 0 var(--space-2); }
+details.row-card > summary.row-summary { box-sizing: border-box; min-height: var(--nav-size); min-width: var(--nav-size); display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-2) var(--space-3); cursor: pointer; list-style: none; }
+details.row-card:not([open]) > summary.row-summary { flex-wrap: wrap; }
+details.row-card > summary.row-summary::-webkit-details-marker { display: none; }
+details.row-card > summary.row-summary .row-title { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); min-width: 0; font-weight: var(--weight-bold); }
+details.row-card > summary.row-summary .row-title .provider-name { min-width: 0; white-space: nowrap; overflow-wrap: normal; overflow: visible; text-overflow: clip; }
+details.row-card > summary.row-summary .row-status { margin-left: auto; color: var(--text-muted); font-size: var(--text-sm); font-weight: var(--weight-regular); white-space: nowrap; text-align: right; }
+details.row-card:not([open]) > summary.row-summary .row-title .provider-name { white-space: nowrap; overflow-wrap: normal; overflow: visible; text-overflow: clip; max-width: none; }
+details.row-card:not([open]) > summary.row-summary .row-title { flex: 1 1 auto; min-width: 0; }
+details.row-card:not([open]) > summary.row-summary .row-status { flex: 0 1 auto; white-space: normal; overflow-wrap: anywhere; text-align: left; margin-left: 0; }
+/* Open-row Settings: every label above its control, same width/spacing. */
+.provider-field { display: block; margin: 0 0 var(--space-3); }
+.provider-field > span { display: block; margin-bottom: var(--space-1); font-weight: var(--weight-medium); }
+.provider-field input, .provider-field select { width: 100%; box-sizing: border-box; }
+details.row-card:not([open]) > summary.row-summary .pill { white-space: nowrap; }
+details.row-card .row-body, details.row-card .provider-body { padding: 0 var(--space-3) var(--space-3); }
+details.row-card[open] > summary.row-summary { border-bottom: var(--border-width) solid var(--border-strong); }
+summary.kTile { box-sizing: border-box; height: auto; min-height: var(--touch-min); max-height: none; }
+.kTile .tile-hint { display: inline; margin-top: 0; }
+/* Tight radio rows (Shadow/Live, rule choices): one row per option, no stack gaps. */
+.mode-fieldset label, fieldset label { display: inline-flex; align-items: center; gap: 6px; min-height: var(--touch-min); height: var(--touch-min); max-height: var(--touch-min); margin: 0 var(--space-3) 0 0; padding-top: 0; padding-bottom: 0; box-sizing: border-box; }
+.mode-fieldset label:last-child, fieldset label:last-child { margin-right: 0; }
+fieldset { padding: var(--space-2) var(--space-3); margin: 0 0 var(--space-2); }
+.mode-fieldset, .mode-fieldset fieldset { display: block; }
+label input[type="radio"] { width: 18px; height: 18px; min-height: 18px; min-width: 18px; flex: 0 0 18px; margin: 0; padding: 0; }
+.tier-filter-chip { display: inline-flex; align-items: center; gap: 6px; min-height: var(--nav-size); height: var(--nav-size); max-height: var(--nav-size); margin: 0; padding: 0 var(--space-2); box-sizing: border-box; }
+
+/* Routers: reclaim nested padding so the ref field is as wide as possible.
+   Tier width (2026-12-27): the model input + its "v" button span the
+   full line width — the nested .cell-chip outline/padding is gone
+   (the rank line already has the border), .cell-model flexes and the
+   button stays pinned at the right edge. Inputs stay 16px (no iOS
+   zoom) and controls stay 40px. */
+.tier-card { padding: var(--space-2); }
+.rank-line { padding: var(--space-1) var(--space-2); margin-bottom: var(--space-1); gap: var(--space-1) var(--space-2); }
+.cell-chip { border: 0; padding: 0; gap: 2px 4px; background: transparent; flex-wrap: wrap; }
+.cell-chip .cell-model-btn { margin-left: auto; }
+.cell-chip input[type="text"] { width: 100% !important; padding-left: var(--space-2); padding-right: var(--space-2); height: var(--touch-min); min-height: var(--touch-min); box-sizing: border-box; font-size: 16px; }
+.cell-model { flex: 1 1 0 !important; min-width: 0; width: auto; }
+.cell-chip .ref-echo { flex: 0 1 100%; order: 3; }
+.cell-chip .cell-model-btn { order: 2; flex: 0 0 auto; }
+.cell-model-btn { flex: 0 0 auto; }
+.cells { flex: 1 0 100%; min-width: 0; }
+/* Icon-only <summary> buttons (keys three-dots): Safari draws a
+   triangle marker Chromium hides — hide it everywhere it appears. */
+.keys-menu-btn { list-style: none; }
+.keys-menu-btn::-webkit-details-marker { display: none; }
+.ref-echo { display: block; flex: 1 1 100%; min-width: 0; box-sizing: border-box;
+  font-size: var(--text-sm); line-height: 1.3; color: var(--text-secondary);
+  overflow-wrap: break-word; overflow: visible; white-space: normal;
+  padding: 0 2px; margin: 0; }
+@media (max-width: 759px) {
+  .card { padding: var(--space-2); }
+  .app-shell { padding-left: var(--space-2); padding-right: var(--space-2); }
+  .tier-grid { gap: var(--space-2); }
+}
+.app-shell.frame-390 .card { padding: var(--space-2); }
+.app-shell.frame-390 .app-shell { padding-left: var(--space-2); padding-right: var(--space-2); }
+
+/* DW2: "Order within a tier" label on its own line above the
+   dropdown on narrow screens (402px cramped one-row layout). */
+@media (max-width: 759px) {
+  .dw-stack-label { display: block; }
+  .dw-stack-label select { display: block; margin-top: var(--space-1); max-width: 100%; }
+}
+.app-shell.frame-390 .dw-stack-label { display: block; }
+.app-shell.frame-390 .dw-stack-label select { display: block; margin-top: var(--space-1); max-width: 100%; }
+
+/* Phone name-column cap (2026-12-27 fix2): longest model id sized the
+   first column to ~343px of 390, hiding every other column. Cap name
+   columns at 58vw; <wbr> hints (app.js) break long ids at / - : only,
+   short names stay one line. Applies to grid + keys + savings tables. */
+@media (max-width: 759px) {
+table.grid td:first-child, table.grid th:first-child,
+.keys-table td.keys-name-cell, .keys-table th:first-child {
+white-space: normal; overflow-wrap: break-word; max-width: 58vw; box-sizing: border-box; }
+table.grid td:first-child code, .keys-name-text { overflow-wrap: break-word; }
+/* Activity: Model/Provider are name columns too (not first). Cap them. */
+table.grid td:nth-child(3), table.grid th:nth-child(3),
+table.grid td:nth-child(6), table.grid th:nth-child(6) {
+white-space: normal; overflow-wrap: break-word; max-width: 58vw; box-sizing: border-box; }
+table.grid td:nth-child(3) code { display: inline; overflow-wrap: break-word; white-space: normal; }
+table.grid td code { display: inline; }
+.keys-name-text { display: inline; white-space: normal; overflow-wrap: break-word; }
+}
+.app-shell.frame-390 table.grid td:first-child,
+.app-shell.frame-390 table.grid th:first-child,
+.app-shell.frame-390 .keys-table td.keys-name-cell,
+.app-shell.frame-390 .keys-table th:first-child {
+white-space: normal; overflow-wrap: break-word; max-width: 58vw; box-sizing: border-box; }
+.app-shell.frame-390 table.grid td:first-child code,
+.app-shell.frame-390 .keys-name-text { overflow-wrap: break-word; }
+.app-shell.frame-390 table.grid td:nth-child(3), .app-shell.frame-390 table.grid th:nth-child(3),
+.app-shell.frame-390 table.grid td:nth-child(6), .app-shell.frame-390 table.grid th:nth-child(6) {
+white-space: normal; overflow-wrap: break-word; max-width: 58vw; box-sizing: border-box; }
+.app-shell.frame-390 table.grid td:nth-child(3) code { display: inline; overflow-wrap: break-word; white-space: normal; }
+.app-shell.frame-390 table.grid td code { display: inline; }
+.app-shell.frame-390 .keys-name-text { display: inline; white-space: normal; overflow-wrap: break-word; }
+
+/* Sign-in: fields full width, normal label spacing, button own line. */
+.auth-card form { display: flex; flex-direction: column; gap: var(--space-3); }
+.auth-card form input[type="text"], .auth-card form input[type="password"] { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; }
+.auth-card label { min-height: 0; margin-bottom: 0; }
+.auth-card form .btn-primary { display: block; width: 100%; margin-top: 0; }
+
+/* API keys, phones (2026-12-27 fix3): only the key row shows —
+   no header, no side columns, full width, clear separation.
+   Line 1 name + profile + dots far right; line 2 short muted
+   meta. Desktop (>759px) table unchanged. */
+/* The panel tab sits half over the panel top edge; give the
+   keys panel extra top margin after the page heading so the
+   tab clears the heading instead of crowding it. */
+.content > h1 + .card#keys-card { margin-top: var(--space-6); }
+@media (max-width: 759px) {
+  /* No second box: clear the wrapper's own border/background/
+     radius so only the panel and each key card carry a border.
+     Cards then inset evenly from the panel, aligned with the
+     "Create a key" button above them. */
+  .keys-table-wrap { overflow-x: visible; border: 0; background: transparent; border-radius: 0; }
+  .keys-table { display: block; width: 100% !important; min-width: 0 !important; max-width: 100% !important; }
+  .keys-table thead { display: none; }
+  .keys-table tbody { display: block; }
+  .keys-table tbody tr.key-row { display: block; box-sizing: border-box; width: 100%;
+    border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md);
+    padding: var(--space-3); margin: 0 0 var(--space-3); }
+  .keys-table tbody tr.key-row:last-child { margin-bottom: 0; }
+  .keys-table tbody tr.key-row > td { display: none; }
+  .keys-table tbody tr.key-row > td.keys-name-cell { display: block; border-bottom: 0; padding: 0; max-width: none; }
+  .key-row .key-main { display: flex; align-items: center; gap: var(--space-2); min-height: 40px; }
+  .key-row .key-name { flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; }
+  .key-row .key-profile { flex: 0 0 auto; margin-right: 52px; }
+  .key-row .keys-menu { margin-left: auto; flex: 0 0 auto; }
+  .key-row .keys-name-cell .keys-menu:not([open]) { position: absolute; top: 2px; right: 2px; }
+  .key-row .keys-name-text { padding-right: 0; }
+  .key-row .key-meta { display: block; margin-top: var(--space-1); }
+}
+.app-shell.frame-390 .keys-table-wrap { overflow-x: visible; border: 0; background: transparent; border-radius: 0; }
+.app-shell.frame-390 .keys-table { display: block; width: 100% !important; min-width: 0 !important; max-width: 100% !important; }
+.app-shell.frame-390 .keys-table thead { display: none; }
+.app-shell.frame-390 .keys-table tbody { display: block; }
+.app-shell.frame-390 .keys-table tbody tr.key-row { display: block; box-sizing: border-box; width: 100%;
+  border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md);
+  padding: var(--space-3); margin: 0 0 var(--space-3); }
+.app-shell.frame-390 .keys-table tbody tr.key-row:last-child { margin-bottom: 0; }
+.app-shell.frame-390 .keys-table tbody tr.key-row > td { display: none; }
+.app-shell.frame-390 .keys-table tbody tr.key-row > td.keys-name-cell { display: block; border-bottom: 0; padding: 0; max-width: none; }
+.app-shell.frame-390 .key-row .key-main { display: flex; align-items: center; gap: var(--space-2); min-height: 40px; }
+.app-shell.frame-390 .key-row .key-name { flex: 1 1 auto; min-width: 0; overflow-wrap: break-word; }
+.app-shell.frame-390 .key-row .key-profile { flex: 0 0 auto; margin-right: 52px; }
+.app-shell.frame-390 .key-row .keys-menu { margin-left: auto; flex: 0 0 auto; }
+.app-shell.frame-390 .key-row .keys-name-cell .keys-menu:not([open]) { position: absolute; top: 2px; right: 2px; }
+.app-shell.frame-390 .key-row .keys-name-text { padding-right: 0; }
+.app-shell.frame-390 .key-row .key-meta { display: block; margin-top: var(--space-1); }
+/* Decision polish (2026-12-27): WebKit renders native <select> pale
+   (light UA popup/button) unless color-scheme: dark is declared; the
+   closed control then follows the dark field colours. */
+select, select option { color-scheme: dark; }
+select { background: var(--field-bg); color: var(--text-primary); }
+select option { background: var(--surface-1); color: var(--text-primary); }
+select option:checked { background: var(--surface-3); color: var(--text-primary); }
+/* Decision judge table at 390px: model + provider + Composite must be
+   readable without sideways hunting. Cap the pinned model column
+   (long ids wrap >759px rule) and keep only those three columns
+   visible initially; the rest stay behind the row tap (data-detail).
+   The inner <code> is the overflow culprit: app.css pins it
+   inline-block/nowrap with max-width:none, so its min-content (the
+   whole id) sizes the column despite the td cap above. Scope the
+   wrap to this table's first column + its code/span children only:
+   display:inline + overflow-wrap:anywhere lets long unbroken ids
+   (e.g. antdigital/lingdt-decision-fast-1.0:free) break inside the
+   cell, while Provider (2nd col) and Composite (7th col, 3rd
+   visible) keep their widths and stay fully on screen. */
+@media (max-width: 759px) {
+  #grid-decision td:first-child, #grid-decision th:first-child { max-width: 15ch; box-sizing: border-box; }
+  #grid-decision td:first-child code, #grid-decision td:first-child span { display: inline; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; max-width: none; }
+}
+.app-shell.frame-390 #grid-decision td:first-child,
+.app-shell.frame-390 #grid-decision th:first-child { max-width: 15ch; box-sizing: border-box; }
+.app-shell.frame-390 #grid-decision td:first-child code,
+.app-shell.frame-390 #grid-decision td:first-child span { display: inline; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; max-width: none; }
+
+/* frame-390 tablists: equal-width wrap (never the app.css nowrap scroll bar). */
+.app-shell.frame-390 .tablist { flex-wrap: wrap; overflow-x: visible; }
+.app-shell.frame-390 .tablist .sand-tab { flex: 1 1 0; }
+.app-shell.frame-390 .bottom-nav .bn-item { flex: 1 1 0; min-width: 0; overflow: visible; }
+.app-shell.frame-390 .top-nav .nav-link { flex: 1 1 0; min-width: 0; }
+
+/* Settings tabs + one nav size everywhere (task: tabs + same-size nav). */
+.sand-tab, .tier-filter-chip, .settings-tabs [role="tab"], .top-nav .nav-link, .bottom-nav .bn-item { box-sizing: border-box; height: var(--nav-size); min-height: var(--nav-size); max-height: var(--nav-size); }
+.settings-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-4); }
+.settings-tabs [role="tab"] { box-sizing: border-box; height: var(--nav-size); min-height: var(--nav-size); max-height: var(--nav-size); padding: 0 var(--space-3); white-space: nowrap; font-family: var(--font-body); font-size: var(--text-sm); cursor: pointer; background: var(--btn-secondary-bg); color: var(--btn-secondary-text); border: var(--border-width) solid var(--btn-secondary-border); border-radius: var(--radius-md); }
+.settings-tabs [role="tab"][aria-selected="true"] { background: var(--section-tab-bg); color: var(--section-tab-text); border-color: var(--section-tab-bg); font-weight: var(--weight-bold); }
+.settings-tabs [role="tab"]:focus-visible { outline: var(--focus-width) solid var(--focus-ring); outline-offset: var(--focus-offset); }
+.settings-panel { display: flex; flex-direction: column; gap: var(--section-gap); }
+.settings-panel .card { margin-bottom: 0; }
+.settings-panel form > label { display: block; margin-bottom: var(--space-3); }
+.settings-panel form .btn-primary, .settings-panel form .btn-secondary, .settings-panel form .btn-danger { margin-bottom: var(--space-2); }
+@media (max-width: 759px) {
+  .backup-export-form { flex-direction: column; align-items: stretch; }
+  .backup-export-form > label, .backup-export-form > p, .backup-export-form > button { flex: 1 1 auto; }
+}
+.app-shell.frame-390 .backup-export-form { flex-direction: column; align-items: stretch; }
+.gear-btn { box-sizing: border-box; height: var(--nav-size); min-height: var(--nav-size); max-height: var(--nav-size); }
+.menu-panel a { box-sizing: border-box; height: var(--nav-size); min-height: var(--nav-size); max-height: var(--nav-size); }
+.bn-item span, .nav-link span { white-space: nowrap; overflow: visible; text-overflow: clip; }
+
+/* Equal-width nav groups: every item in a group shares one width and
+   height; flex:1 1 0 splits the row evenly, labels stay nowrap so
+   nothing clips or wraps mid-word. Settings tabs wrap 2x2 on phones. */
+.tablist .sand-tab, .savings-ranges .sand-tab, .top-nav .nav-link, .bottom-nav .bn-item { flex: 1 1 0; min-width: 0; justify-content: center; white-space: nowrap; }
+.tablist { flex-wrap: nowrap; }
+.settings-tabs [role="tab"] { flex: 1 1 0; min-width: 0; justify-content: center; }
+.tier-chip-row .tier-filter-chip { flex: 1 1 0; min-width: 0; justify-content: center; white-space: nowrap; }
+@media (max-width: 759px) {
+.settings-tabs [role="tab"] { flex: 1 1 calc((100% - var(--space-2)) / 2); }
+.tablist { flex-wrap: wrap; }
+.tablist .sand-tab { flex: 1 1 calc((100% - var(--space-2) * 2) / 3); min-width: 0; padding-left: var(--space-2); padding-right: var(--space-2); font-size: var(--text-xs); }
+.tier-chip-row { flex-wrap: wrap; }
+.tier-chip-row > .chip-label { flex: 1 1 100%; }
+.tier-chip-row .tier-filter-chip:last-of-type { flex: none; width: calc((100% - var(--space-2)) / 2); }
+.tier-chip-row .tier-filter-chip { flex: 1 1 calc((100% - var(--space-2)) / 2); min-width: 0; margin: 0; }
+.tier-chip-row .tier-filter-chip:last-of-type { flex-basis: calc((100% - var(--space-2)) / 2); }
+}
+.app-shell.frame-390 .settings-tabs [role="tab"] { flex: 1 1 calc((100% - var(--space-2)) / 2); }
+
+/* New API key: period/basis only matter once a spend cap is chosen. */
+.budget-extra.is-hidden { display: none; }
+
+/* Phone grids (2026-12-28, generic rule):
+   app.js keeps only the first four non-detail columns in the row
+   on narrow widths and every column not visible at the current
+   width rides the tapped row, labelled. No per-grid column
+   numbers here: this CSS only keeps the grid-detail-row cell
+   wrapping so long values stay readable, plus the activity
+   tap hint. Desktop unchanged. */
+@media (max-width: 759px) {
+  .grid-more-hint { display: block; }
+  table.grid .grid-detail-row td { white-space: normal; overflow-wrap: anywhere; }
+}
+.app-shell.frame-390 .grid-more-hint { display: block; }
+.app-shell.frame-390 table.grid .grid-detail-row td { white-space: normal; overflow-wrap: anywhere; }
+
+/* Login labels are tap targets for their inputs. */
+.auth-card label { min-height: var(--touch-min); display: flex; align-items: center; }
+
+/* Router mode: Shadow and Live side by side, equal size. */
+.router-mode-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.router-mode-line label {
+  display: inline-flex; flex: 1 1 0; align-items: center; justify-content: center; gap: var(--space-1);
+  min-width: 0; height: var(--touch-min); min-height: var(--touch-min); margin: 0;
+  border: var(--border-width) solid var(--btn-secondary-border); border-radius: var(--radius-md);
+  background: var(--btn-secondary-bg); cursor: pointer; box-sizing: border-box;
+}
+.router-mode-line label:has(input:checked) { background: var(--section-tab-bg); color: var(--section-tab-text); border-color: var(--section-tab-bg); font-weight: var(--weight-bold); }
+@media (max-width: 759px) { .router-mode-line > strong { flex: 1 0 100%; } }
+.app-shell.frame-390 .router-mode-line > strong { flex: 1 0 100%; }
+
+/* sv-2026-12-28 + fc: phone rows show only the first four non-detail
+   columns (app.js sheds the rest into the tapped row for EVERY grid);
+   long cell text wraps instead of clipping. Wrapper never scrolls
+   sideways on phones. Desktop keeps scrollable full-width tables. */
+@media (max-width: 759px) {
+  .grid-wrap { max-width: 100%; overflow-x: hidden; }
+  table.grid { table-layout: fixed !important; width: 100% !important; min-width: 0 !important; max-width: 100% !important; }
+  table.grid th, table.grid td { overflow: hidden; white-space: normal; overflow-wrap: break-word; }
+  table.grid td:first-child code, table.grid td:first-child .tier-chip, table.grid td:first-child .act-status { display: inline; overflow-wrap: break-word; white-space: normal; }
+  .grid-toolbar .grid-sort { flex: 0 1 auto; width: auto; min-width: 0; max-width: 44vw; }
+  .grid-toolbar .grid-search { max-width: 38vw; }
+}
+.app-shell.frame-390 .grid-wrap { max-width: 100%; overflow-x: hidden; }
+.app-shell.frame-390 table.grid { table-layout: fixed !important; width: 100% !important; min-width: 0 !important; max-width: 100% !important; }
+.app-shell.frame-390 table.grid th, .app-shell.frame-390 table.grid td { overflow: hidden; white-space: normal; overflow-wrap: break-word; }
+.app-shell.frame-390 table.grid td:first-child code, .app-shell.frame-390 table.grid td:first-child .tier-chip, .app-shell.frame-390 table.grid td:first-child .act-status { display: inline; overflow-wrap: break-word; white-space: normal; }
+.app-shell.frame-390 .grid-toolbar .grid-sort { flex: 0 1 auto; width: auto; min-width: 0; max-width: 44vw; }
+.app-shell.frame-390 .grid-toolbar .grid-search { max-width: 38vw; }
+@media (max-width: 759px) {
+  .grid-wrap[data-grid-scroll] { overflow-x: auto; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .grid-wrap[data-grid-scroll] table.grid { table-layout: auto !important; width: max-content !important; min-width: 100% !important; max-width: none !important; }
+  .grid-wrap[data-grid-scroll] table.grid th, .grid-wrap[data-grid-scroll] table.grid td { overflow: visible; white-space: nowrap; }
+}
+.app-shell.frame-390 .grid-wrap[data-grid-scroll] { overflow-x: auto; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll] table.grid { table-layout: auto !important; width: max-content !important; min-width: 100% !important; max-width: none !important; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll] table.grid th, .app-shell.frame-390 .grid-wrap[data-grid-scroll] table.grid td { overflow: visible; white-space: nowrap; }
+/* Phone tables (2026-12-28): the 759px block above already carries
+!important on table-layout (it tied with and, being later, beat the
+auto-layout rule near the top of this file). Same states here for the
+frame-390 mirror so embedded phone frames fit identically: visible
+columns fit the width, hidden detail columns ride the tapped row. */
+.app-shell.frame-390 table.grid { table-layout: fixed !important; }
+.grid-detail-line { margin: 2px 0; overflow-wrap: break-word; }
+.grid-detail-row td { white-space: normal; overflow: visible; }
+
+/* Phones never scroll sideways (fc): every grid sheds 5th+ columns
+   into the tapped row, so there is no scroll cue or hint to show. */
+/* Tapped-row detail text wraps on phones (long values never clip). */
+.grid-detail-row td { white-space: normal; overflow-wrap: break-word; }
+.app-shell.frame-390 .grid-detail-row td { white-space: normal; overflow-wrap: break-word; }
+
+/* Interactive per-model details carried into the expanded grid row. */
+.grid-detail-block { margin-top: var(--space-2); overflow-x: auto; max-width: 100%; }
+.grid-detail-label { font-weight: var(--weight-medium); }
+.grid-detail-row .mini { width: 100%; min-width: 620px; border-collapse: collapse; }
+.grid-detail-row .mini th, .grid-detail-row .mini td { padding: 4px 6px; text-align: left; }
+
+/* Phones: model dropdown gets the full row so long refs are readable. */
+@media (max-width: 759px) {
+  .cell-model { flex: 1 1 100% !important; width: 100% !important; }
+}
+.app-shell.frame-390 .cell-model { flex: 1 1 100% !important; width: 100% !important; }
+
+/* Routers page: clear separation between the tier list and the settings. */
+.router-section + .router-section { margin-top: var(--space-4); padding-top: var(--space-3); border-top: var(--border-width) solid var(--border-strong); }
+.router-section-title { margin: 0 0 var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-bold); color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+form#router-form + details.row-card { margin-top: var(--space-4); }
+
+/* Plain <summary> card cards (Routers settings, Models, Settings, Savings)
+   used the native header and looked cramped; give them the same padded
+   tap-target header as row-summary cards. */
+details.row-card > summary:not(.row-summary):not(.wiz-models-summary) {
+  box-sizing: border-box; min-height: var(--nav-size); display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--space-1) var(--space-2); padding: var(--space-2) var(--space-3); cursor: pointer;
+}
+details.row-card > summary:not(.row-summary):not(.wiz-models-summary)::-webkit-details-marker { display: none; }
+
+/* Routers tier summary (2026-12-28): chip on its own line, full model
+   list below it, wrapping as whole tokens at any phone width. */
+details.row-card > summary:has(.tier-model-list) { flex-direction: column; align-items: flex-start; row-gap: var(--space-2); padding: var(--space-3); }
+.tier-model-list { display: block; flex: 1 1 100%; min-width: 0; max-width: 100%; box-sizing: border-box; white-space: normal; overflow-wrap: break-word; overflow: visible; text-overflow: clip; line-height: 1.5; font-size: var(--text-sm); }
+
+/* Model combobox (2026-12-28): typeable search input + toggle over the
+   native select (kept in the form as the submitted field, hidden
+   accessibly). Mirror .combo-menu in app.css; fills .cell-model and
+   field-grid cells without overflowing phone widths. */
+.model-combo { position: relative; display: inline-flex; align-items: stretch; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.model-combo-input { flex: 1 1 auto; min-width: 0; width: auto; min-height: var(--touch-min); }
+.model-combo-toggle { flex: 0 0 auto; min-width: var(--touch-min); min-height: var(--touch-min); margin-left: var(--space-1); padding: 0 var(--space-2); }
+.model-combo-menu { position: absolute; top: calc(100% + var(--space-1)); left: 0; right: 0; z-index: 30; max-height: 300px; overflow: auto; overflow-x: hidden; background: var(--surface-3); border: var(--border-width) solid var(--border-strong); border-radius: var(--radius-md); box-sizing: border-box; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; touch-action: pan-y; }
+.model-combo-menu[hidden] { display: none; }
+.model-combo-option { min-height: var(--touch-min); display: flex; align-items: center; padding: var(--space-1) var(--space-3); cursor: pointer; overflow-wrap: anywhere; white-space: normal; box-sizing: border-box; -webkit-user-select: none; user-select: none; touch-action: pan-y; }
+.model-combo-option.is-active, .model-combo-option[aria-selected="true"] { background: var(--section-tab-bg); color: var(--section-tab-text); }
+.model-combo-none { padding: var(--space-2) var(--space-3); color: var(--text-secondary); font-size: var(--text-sm); }
+.model-select-native { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.cell-model .model-combo { display: flex; }
+.judge-pick-grid .model-combo, .field-grid .model-combo { display: flex; width: 100%; }
+
+/* Tab labels keep space inside the pill so text never runs to the edge. */
+.tablist .sand-tab { padding-left: var(--space-3); padding-right: var(--space-3); }
+@media (max-width: 759px) {
+  .tablist .sand-tab { white-space: normal; text-align: center; line-height: 1.2; height: auto; min-height: var(--nav-size); max-height: none; padding: var(--space-2) var(--space-3); }
+}
+
+/* --- Navigation spacing (2026-12-28): appended override layer ---
+   Wins by specificity/order over earlier rules; existing gui.rs-asserted
+   rule strings above stay untouched. Top nav links keep intrinsic width
+   (0,3,0 beats .top-nav .nav-link 0,2,0 at line 666) so icons/labels never
+   collide; the nav row scrolls horizontally only as a fallback. Header
+   side padding is 0 so brand and page cards share the .app-shell gutter
+   (16px desktop, 8px <=759px). Icons stay hidden <=1000px (existing rule). */
+.top-bar .top-nav .nav-link { flex: 0 0 auto; min-width: max-content; justify-content: center; padding: 0 var(--space-2); gap: var(--space-2); white-space: nowrap; }
+.top-bar .top-nav { gap: var(--space-1); min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+.top-bar { gap: var(--space-3); padding-left: 0; padding-right: 0; }
+@media (max-width: 1280px) { .brand-sub { display: none; } }
+.content { padding-top: var(--space-4); }
+.content > .page-title, .content > h1 { margin-bottom: var(--space-3); }
+.tablist, .settings-tabs { gap: var(--space-2); margin-bottom: var(--space-4); }
+@media (max-width: 759px) { .top-bar { gap: var(--space-2); } }
+@media (max-width: 480px) { .top-bar { gap: var(--space-1); } }
+
+/* Phone table scroll (2026-12-28): scroll grids scroll fully on phones;
+   sticky first column released so Model never covers scrolled cells. */
+@media (max-width: 759px) {
+.grid-wrap[data-grid-scroll] table.grid thead th:first-child { position: static; left: auto; box-shadow: none; }
+.grid-wrap[data-grid-scroll] table.grid tbody td:first-child { position: static; left: auto; box-shadow: none; }
+}
+.app-shell.frame-390 .grid-wrap[data-grid-scroll] table.grid thead th:first-child { position: static; left: auto; box-shadow: none; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll] table.grid tbody td:first-child { position: static; left: auto; box-shadow: none; }
+
+/* Audio chains (2026-12-29): every row is model label first line, action
+   buttons in one row below it at all widths; list markers off (manual
+   number span remains). Same full-width second-line idiom as .line-actions. */
+.audio-chain-list { list-style: none; padding-left: 0; }
+.audio-chain-row { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-2); row-gap: var(--space-1); }
+.audio-chain-num { flex: 0 0 auto; }
+.audio-chain-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.audio-chain-actions { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }

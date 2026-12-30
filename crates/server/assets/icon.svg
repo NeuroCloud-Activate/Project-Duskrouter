@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="DuskRouter">
+  <rect width="64" height="64" rx="14" fill="#181716"/>
+  <rect x="10" y="34" width="9" height="20" rx="2" fill="#78a5a3"/>
+  <rect x="22" y="26" width="9" height="28" rx="2" fill="#e1b16a"/>
+  <rect x="34" y="18" width="9" height="36" rx="2" fill="#dd8c89"/>
+  <rect x="46" y="10" width="8" height="44" rx="2" fill="#abaeb6"/>
+</svg>

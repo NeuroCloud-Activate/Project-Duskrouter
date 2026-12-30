@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Activity</h1>
+<p class="muted">One row per request. Tap a row for details. Times are Eastern (ET).</p>
+<details class="card activity-filter disclosure">
+<summary>All history and export</summary>
+<form method="get" action="/gui/activity" id="activity-filter-form">
+<div class="chip-row tier-chip-row" aria-label="Difficulty filter">
+<span class="chip-label">Difficulty</span>
+{% for t in tier_filters %}
+<label class="tier-filter-chip"><input type="radio" name="tier" value="{{ t.key }}"{% if t.active %} checked{% endif %}> {{ t.label }}</label>
+{% endfor %}
+</div>
+<div class="field-grid">
+<label>Router
+<select name="router">
+{% for o in router_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+</select>
+</label>
+<label>Result
+<select name="result">
+{% for o in result_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+</select>
+</label>
+<label>Search
+<input name="q" type="text" value="{{ f_q }}">
+</label>
+</div>
+<button type="submit" class="btn-primary">Apply filters</button>
+</form>
+{% if has_paired %}
+<p><strong>{{ paired_savings }}</strong> saved across {{ paired_count }} priced requests. Rows with an <span class="est-mark">est.</span> mark were not really sent, so their saving is just a guess.</p>{% endif %}
+<p><a class="btn-secondary" href="{{ csv_href }}" title="Download filtered rows as CSV">Export CSV</a> <a class="btn-secondary" href="{{ jsonl_href }}" title="Download filtered rows as a plain-text list">Download text list</a></p>
+</details>
+
+<details class="card disclosure">
+<summary>Sharing in groups</summary>
+<table>
+<thead><tr><th>Router / difficulty</th><th>Model</th><th>Sharing</th></tr></thead>
+<tbody id="activity-weights-body" hx-get="/gui/activity/weights" hx-trigger="every 60s" hx-swap="innerHTML">
+{% if weight_routers.len() > 1 %}
+<tr><th colspan="3">Sharing in groups</th></tr>
+{% endif %}
+{% if weight_routers.len() > 0 %}
+{% for wr in weight_routers %}
+{% for tier in wr.tiers %}
+{% for group in tier.groups %}
+<tr><td>{{ wr.router_label }} / {{ tier.label }}</td><td>{{ group.model }}</td><td>{% for entry in group.entries %}<span class="weights-entry">{{ entry.label }} {{ entry.percent }}%{% if entry.note.len() > 0 %} <em>({{ entry.note }})</em>{% endif %}</span>{% if !loop.last %}, {% endif %}{% endfor %}</td></tr>
+{% endfor %}
+{% endfor %}
+{% endfor %}
+{% else %}
+<tr><td colspan="3">No weighting to show yet.</td></tr>
+{% endif %}
+</tbody>
+</table>
+</details>
+
+<div class="card">
+<div class="grid-wrap" data-grid-scroll tabindex="0">
+<table class="grid" id="grid-activity" data-grid>
+<thead><tr><th data-type="num">Time</th><th data-type="text" data-filter="select">Caller</th><th data-type="text" data-filter="text">Model</th><th data-type="text" data-filter="select">Level</th><th data-type="text" data-filter="select">Result</th><th data-type="text" data-filter="select">Provider</th><th data-type="num" data-filter="min">Tokens</th><th data-type="num" data-filter="max">API list</th><th data-type="num" data-filter="max">Actual cost</th><th data-type="num" data-filter="max">Saved</th><th data-detail data-type="text" data-filter="select">Why</th><th data-detail data-type="text" data-filter="text">Judge</th><th data-detail data-type="text" data-filter="select">How it was picked</th><th data-detail data-type="text" data-filter="text">What was tried</th><th data-detail data-type="text" data-filter="text">Time to first reply</th><th data-detail data-type="text" data-filter="select">Router</th><th data-detail data-type="text" data-filter="text">Tokens in/out</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr class="act-row"><td data-sort="{{ rows.len() - loop.index0 }}">{{ row.short_time }}</td><td>{% if row.caller_label != "" %}{{ row.caller_label }}{% else %}—{% endif %}</td><td data-sort="{{ row.model }}"><code>{{ row.model }}</code></td><td>{% if row.tier_label != "" %}<span class="tier-chip tier-{{ row.tier_css }}">{{ row.tier_label }}</span>{% else %}—{% endif %}</td><td><span class="act-status act-status-{{ row.status_color }}">{{ row.status_word }}</span></td><td>{% if row.provider_label != "" %}{{ row.provider_label }}{% else %}—{% endif %}</td><td>{% if row.is_direct %}—{% else %}{{ row.tokens_short }}{% endif %}</td><td>{% if row.list_label != "" %}{{ row.list_label }}{% else %}—{% endif %}</td><td>{% if row.actual_label != "" %}{{ row.actual_label }}{% else %}—{% endif %}{% if row.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td><td>{% if row.savings_label != "" %}{{ row.savings_label }}{% else %}—{% endif %}</td><td>{% if row.why != "" %}{{ row.why }}{% else %}—{% endif %}</td><td>{% if row.prob_note != "" %}{{ row.prob_note }}{% else %}—{% endif %}</td><td>{% if row.rule_label != "" %}{{ row.rule_label }}{% else %}—{% endif %}</td><td>{% if row.attempts_chain != "" && row.attempts_chain != "not recorded" && row.attempts_chain != "no attempts recorded" %}{{ row.attempts_chain }}{% else %}—{% endif %}</td><td>{% if row.ttft_label != "-" %}{{ row.ttft_label }}{% else %}—{% endif %}</td><td>{{ row.router }}</td><td>{% if row.tokens_label != "" %}{{ row.tokens_label }}{% else %}—{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+<p class="muted grid-more-hint">Tap a row to see its result, provider, costs and full reason.</p>
+{% if show_more %}<p class="act-more"><a class="btn-secondary" href="{{ show_more_href }}">Show more</a></p>{% endif %}
+{% if !has_rows %}<p class="muted">No activity matches. Loosen the filters, or send a chat completion and it will appear here.</p>{% endif %}
+</div>
+{% endblock %}

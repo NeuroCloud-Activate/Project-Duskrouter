@@ -1,0 +1,12 @@
+[package]
+name = "autorouter-core"
+version = "0.5.0"
+edition = "2021"
+
+[lib]
+name = "autorouter_core_impl"
+crate-type = ["rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

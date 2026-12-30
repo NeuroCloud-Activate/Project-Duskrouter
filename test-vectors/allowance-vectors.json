@@ -1,0 +1,452 @@
+{
+  "version": 1,
+  "description": "Frozen golden vectors for allowance balancing (spec 2026-12-22-allowance-balancing-design.md sections 4-8, plan Task 0). Two router implementations (Auto Router Rust core + Model Selector selector.mjs) must reproduce these exact sequences from the same pure-pick inputs. Shadow no-consume is Auto-only and pinned in plan Task 5, not here.",
+  "algorithm": {
+    "name": "deterministic-deficit-round-robin",
+    "deficitFormula": "deficit_p = share_p * (counter + 1) - served_p",
+    "share": "share_p = w_p / sum(w) over the candidate providers for this pick",
+    "counter": "counter = sum of served_p for this group, observed before this pick (per-group; never shared across groups)",
+    "servedIncrement": "After a weighted pick, served_winner += 1 (and counter therefore increases by 1 for the next pick). Sequences pin the returned provider/ref per successive call.",
+    "tieBreak": "Argmax deficit; ties go to the earliest provider in ladder order (first appearance of that provider among the group's rows).",
+    "providerRowChoice": "After the provider is picked, the ref is the first eligible row of that provider in ladder order.",
+    "candidateSteps": [
+      "1. Drop ineligible rows (cooled rows in these vectors; callers also drop inactive/error-cooled rows and fresh-exhausted providers).",
+      "2. Free-first: if any eligible free provider remains, candidates are the free providers only, weighted equal (known-equal; no usage entry needed, planScale does not apply). Paid providers are candidates only when every free provider is ineligible.",
+      "3. Otherwise candidates are paid providers with a usable weight. A paid provider with weight null/absent is unknown and is excluded, without disabling the group.",
+      "4. If no candidate has usable data and no free provider is eligible, order fallback: first eligible row in ladder order, every call.",
+      "5. Fresh-exhausted providers are excluded at step 1. If every provider is fresh-exhausted, the pick falls through (expected provider/ref are null)."
+    ],
+    "servedReset": "When the group's eligible provider set changes, served (and therefore counter, its sum) resets to zero for the group before the next pick; the sequence restarts. See served_reset_on_provider_join."
+  },
+  "inputShapes": {
+    "selectorPickPinOpts": {
+      "groups": "Array<Array<string>> canonical refs, one entry per validated group of this route",
+      "weights": "Map/object providerID -> number|null; weight = tightestRemaining * planScale precomputed by caller; null/absent = unknown",
+      "isFree": "(ref) => boolean, derived from the provider's kind; in these vectors providers.<id>.isFree",
+      "isExhausted": "(ref) => boolean, fresh-snapshot predicate; in these vectors providers.<id>.isExhausted",
+      "counter": "number: total picks for the group being picked (= sum of served for that group)",
+      "served": "Map/object providerID -> number: per-group served counts; winner incremented",
+      "current": "Ref|undefined, affinity calls only",
+      "warm": "boolean, affinity calls only (undefined on cold/global calls)"
+    },
+    "autoInput": {
+      "shareTierGroups": "string[][][]: [tierIndex][groupIndex] = canonical ref strings (validated, kept order)",
+      "shareWeights": "object providerID -> number; absent provider = unknown",
+      "shareFreeRefs": "string[] canonical refs classified free (member isFree iff ref in set)",
+      "shareCounters": "object '<tierIdx>.<groupIdx>' -> number",
+      "shareServed": "object '<tierIdx>.<groupIdx>|<providerID>' -> number",
+      "pinWarm": "boolean; absent = warm (today's unconditional pin preserved)"
+    },
+    "allowanceJsonSchemaExample": "allowance.schema.example.jsonc (same directory as the AUTO copy of this file)"
+  },
+  "fieldNotes": {
+    "rows[].cooled": "Row-level ineligibility (error-cooled/inactive in real callers).",
+    "providers.<id>.weight": "tightestRemaining * planScale, precomputed by caller; null = unknown (no fresh usable snapshot). Free providers carry null here and are still known-equal candidates.",
+    "providers.<id>.isExhausted": "Fresh-snapshot exhaustion predicate only; never true from a stale snapshot.",
+    "expectedProviders/expectedRefs": "Exact sequence, one entry per successive call against the same unchanged inputs, applying servedIncrement after each weighted pick. null entries mean fallthrough (no candidate)."
+  },
+  "cases": [
+    {
+      "id": "equal_weights_1_to_1_x20",
+      "kind": "sequence",
+      "description": "Equal provider weights 1:1 alternate A,B,A,B... for 20 picks (10 each). The first pick is a deficit tie and goes to the earliest ladder provider.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.5, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.5, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "picks": 20,
+      "expectedProviders": ["prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b"],
+      "expectedRefs": ["prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max"]
+    },
+    {
+      "id": "plan_scale_2_to_1_x30",
+      "kind": "sequence",
+      "description": "planScale 2:1 (equal tightestRemaining 0.5; prov-a planScale 2.0 gives weight 1.0, prov-b planScale 1.0 gives weight 0.5) repeats A,B,A for 30 picks (20 A, 10 B).",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 1.0, "tightestRemaining": 0.5, "planScale": 2.0, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.5, "tightestRemaining": 0.5, "planScale": 1.0, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "picks": 30,
+      "expectedProviders": ["prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-b", "prov-a"],
+      "expectedRefs": ["prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max"]
+    },
+    {
+      "id": "weights_0_8_to_0_2_x20",
+      "kind": "sequence",
+      "description": "Weights 0.8/0.2 (4:1) repeat A,A,B,A,A for 20 picks (16 A, 4 B).",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.8, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.2, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "picks": 20,
+      "expectedProviders": ["prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a", "prov-a", "prov-a", "prov-b", "prov-a", "prov-a"],
+      "expectedRefs": ["prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-a/model-a#max"]
+    },
+    {
+      "id": "distinct_provider_collapse_x10",
+      "kind": "sequence",
+      "description": "Distinct-provider collapse: two rows from prov-a vs one row from prov-b at equal provider weights still balance 1:1 by provider (not 2:1 by row). The prov-a row is its first eligible row every time it wins.",
+      "rows": [
+        { "ref": "prov-a/model-a1#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-a/model-a2#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.5, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.5, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "picks": 10,
+      "expectedProviders": ["prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b"],
+      "expectedRefs": ["prov-a/model-a1#max", "prov-b/model-b#max", "prov-a/model-a1#max", "prov-b/model-b#max", "prov-a/model-a1#max", "prov-b/model-b#max", "prov-a/model-a1#max", "prov-b/model-b#max", "prov-a/model-a1#max", "prov-b/model-b#max"]
+    },
+    {
+      "id": "distinct_provider_first_eligible_row_x6",
+      "kind": "sequence",
+      "description": "Distinct-provider collapse with prov-a's first row cooled: prov-a still wins half the picks, and the ref is prov-a's first eligible row (model-a2), never the cooled model-a1.",
+      "rows": [
+        { "ref": "prov-a/model-a1#max", "provider": "prov-a", "cooled": true },
+        { "ref": "prov-a/model-a2#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.5, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.5, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "picks": 6,
+      "expectedProviders": ["prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b"],
+      "expectedRefs": ["prov-a/model-a2#max", "prov-b/model-b#max", "prov-a/model-a2#max", "prov-b/model-b#max", "prov-a/model-a2#max", "prov-b/model-b#max"]
+    },
+    {
+      "id": "tie_break_earliest_provider_x12",
+      "kind": "sequence",
+      "description": "Tie-break: three equal-weight providers rotate A,B,C because every deficit tie goes to the earliest provider in ladder order among those tied (pick 1: all tied -> A; pick 2: B and C tied -> B; pick 4: all tied again -> A).",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false },
+        { "ref": "prov-c/model-c#max", "provider": "prov-c", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 1.0, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 1.0, "isFree": false, "isExhausted": false },
+        "prov-c": { "weight": 1.0, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0, "prov-c": 0 },
+      "initialCounter": 0,
+      "picks": 12,
+      "expectedProviders": ["prov-a", "prov-b", "prov-c", "prov-a", "prov-b", "prov-c", "prov-a", "prov-b", "prov-c", "prov-a", "prov-b", "prov-c"],
+      "expectedRefs": ["prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max"]
+    },
+    {
+      "id": "free_partition_paid_never_x10",
+      "kind": "sequence",
+      "description": "Free partition: the paid row is first in ladder order and carries the largest weight, yet while any free provider is eligible paid is never picked. Free providers are known-equal (weight null here), so they round-robin equally: free-a, free-b alternating.",
+      "rows": [
+        { "ref": "prov-paid/model-paid#max", "provider": "prov-paid", "cooled": false },
+        { "ref": "prov-free-a/model-free-a#max", "provider": "prov-free-a", "cooled": false },
+        { "ref": "prov-free-b/model-free-b#max", "provider": "prov-free-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-paid": { "weight": 2.0, "isFree": false, "isExhausted": false },
+        "prov-free-a": { "weight": null, "isFree": true, "isExhausted": false },
+        "prov-free-b": { "weight": null, "isFree": true, "isExhausted": false }
+      },
+      "initialServed": { "prov-paid": 0, "prov-free-a": 0, "prov-free-b": 0 },
+      "initialCounter": 0,
+      "picks": 10,
+      "expectedProviders": ["prov-free-a", "prov-free-b", "prov-free-a", "prov-free-b", "prov-free-a", "prov-free-b", "prov-free-a", "prov-free-b", "prov-free-a", "prov-free-b"],
+      "expectedRefs": ["prov-free-a/model-free-a#max", "prov-free-b/model-free-b#max", "prov-free-a/model-free-a#max", "prov-free-b/model-free-b#max", "prov-free-a/model-free-a#max", "prov-free-b/model-free-b#max", "prov-free-a/model-free-a#max", "prov-free-b/model-free-b#max", "prov-free-a/model-free-a#max", "prov-free-b/model-free-b#max"]
+    },
+    {
+      "id": "free_partition_all_free_cooled_paid_by_weight_x12",
+      "kind": "sequence",
+      "description": "Free partition release: every free row is cooled, so paid providers become candidates and balance by weight (prov-paid-a weight 1.0 = 0.5 tightest * 2.0 planScale vs prov-paid-b weight 0.5), repeating paid-a, paid-b, paid-a.",
+      "rows": [
+        { "ref": "prov-free-a/model-free-a#max", "provider": "prov-free-a", "cooled": true },
+        { "ref": "prov-free-b/model-free-b#max", "provider": "prov-free-b", "cooled": true },
+        { "ref": "prov-paid-a/model-paid-a#max", "provider": "prov-paid-a", "cooled": false },
+        { "ref": "prov-paid-b/model-paid-b#max", "provider": "prov-paid-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-free-a": { "weight": null, "isFree": true, "isExhausted": false },
+        "prov-free-b": { "weight": null, "isFree": true, "isExhausted": false },
+        "prov-paid-a": { "weight": 1.0, "tightestRemaining": 0.5, "planScale": 2.0, "isFree": false, "isExhausted": false },
+        "prov-paid-b": { "weight": 0.5, "tightestRemaining": 0.5, "planScale": 1.0, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-free-a": 0, "prov-free-b": 0, "prov-paid-a": 0, "prov-paid-b": 0 },
+      "initialCounter": 0,
+      "picks": 12,
+      "expectedProviders": ["prov-paid-a", "prov-paid-b", "prov-paid-a", "prov-paid-a", "prov-paid-b", "prov-paid-a", "prov-paid-a", "prov-paid-b", "prov-paid-a", "prov-paid-a", "prov-paid-b", "prov-paid-a"],
+      "expectedRefs": ["prov-paid-a/model-paid-a#max", "prov-paid-b/model-paid-b#max", "prov-paid-a/model-paid-a#max", "prov-paid-a/model-paid-a#max", "prov-paid-b/model-paid-b#max", "prov-paid-a/model-paid-a#max", "prov-paid-a/model-paid-a#max", "prov-paid-b/model-paid-b#max", "prov-paid-a/model-paid-a#max", "prov-paid-a/model-paid-a#max", "prov-paid-b/model-paid-b#max", "prov-paid-a/model-paid-a#max"]
+    },
+    {
+      "id": "unknown_paid_excluded_x20",
+      "kind": "sequence",
+      "description": "Unknown paid member excluded: prov-b sits between the two known providers in ladder order with weight null, is never picked, and does not disable balancing between prov-a (0.6) and prov-c (0.4), which repeat A,C,A,C,A (3:2).",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false },
+        { "ref": "prov-c/model-c#max", "provider": "prov-c", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.6, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": null, "isFree": false, "isExhausted": false },
+        "prov-c": { "weight": 0.4, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0, "prov-c": 0 },
+      "initialCounter": 0,
+      "picks": 20,
+      "expectedProviders": ["prov-a", "prov-c", "prov-a", "prov-c", "prov-a", "prov-a", "prov-c", "prov-a", "prov-c", "prov-a", "prov-a", "prov-c", "prov-a", "prov-c", "prov-a", "prov-a", "prov-c", "prov-a", "prov-c", "prov-a"],
+      "expectedRefs": ["prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-c/model-c#max", "prov-a/model-a#max"]
+    },
+    {
+      "id": "all_unknown_first_eligible_x5",
+      "kind": "sequence",
+      "description": "All-unknown order fallback: no provider has usable data and none is free, so today's order applies - the first eligible row (prov-b, because prov-a's only row is cooled) on every call.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": true },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false },
+        { "ref": "prov-c/model-c#max", "provider": "prov-c", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": null, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": null, "isFree": false, "isExhausted": false },
+        "prov-c": { "weight": null, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0, "prov-c": 0 },
+      "initialCounter": 0,
+      "picks": 5,
+      "expectedProviders": ["prov-b", "prov-b", "prov-b", "prov-b", "prov-b"],
+      "expectedRefs": ["prov-b/model-b#max", "prov-b/model-b#max", "prov-b/model-b#max", "prov-b/model-b#max", "prov-b/model-b#max"]
+    },
+    {
+      "id": "fresh_exhausted_excluded_x10",
+      "kind": "sequence",
+      "description": "Fresh-exhausted excluded: prov-a is fresh-exhausted (weight 0.0, isExhausted true) and is never picked while siblings have weight; prov-b (0.8) and prov-c (0.2) repeat B,B,C,B,B.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false },
+        { "ref": "prov-c/model-c#max", "provider": "prov-c", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.0, "isFree": false, "isExhausted": true },
+        "prov-b": { "weight": 0.8, "isFree": false, "isExhausted": false },
+        "prov-c": { "weight": 0.2, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0, "prov-c": 0 },
+      "initialCounter": 0,
+      "picks": 10,
+      "expectedProviders": ["prov-b", "prov-b", "prov-c", "prov-b", "prov-b", "prov-b", "prov-b", "prov-c", "prov-b", "prov-b"],
+      "expectedRefs": ["prov-b/model-b#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-b/model-b#max", "prov-b/model-b#max", "prov-b/model-b#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-b/model-b#max", "prov-b/model-b#max"]
+    },
+    {
+      "id": "all_exhausted_fallthrough",
+      "kind": "single_pick",
+      "description": "All-exhausted fallthrough: every provider is fresh-exhausted, so the group pick returns no candidate (null) and the caller falls through to the next rung/row. Exactly one pick.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.0, "isFree": false, "isExhausted": true },
+        "prov-b": { "weight": 0.0, "isFree": false, "isExhausted": true }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "picks": 1,
+      "fallthrough": true,
+      "expectedProviders": [null],
+      "expectedRefs": [null]
+    },
+    {
+      "id": "stale_boundary_age_240_fresh",
+      "kind": "snapshot_freshness",
+      "description": "Stale boundary, inclusive side: poll interval 120 s, fresh window 240 s. Age exactly 240 s (and resetsAt null/absent) is still fresh, so the caller emits weight = tightestRemaining * planScale.",
+      "provider": "prov-a",
+      "pollIntervalSeconds": 120,
+      "freshWindowSeconds": 240,
+      "usage": { "ageSeconds": 240, "resetsAtOffsetSeconds": null, "tightestRemaining": 0.42, "status": "ok" },
+      "planScale": 1.0,
+      "expected": { "fresh": true, "weight": 0.42, "exhausted": false }
+    },
+    {
+      "id": "stale_boundary_age_241_unknown",
+      "kind": "snapshot_freshness",
+      "description": "Stale boundary, past side: age 241 s exceeds two poll intervals, so the snapshot is unknown - the caller emits no weight (null) and the provider is unknown-excluded, never exhausted from stale data.",
+      "provider": "prov-a",
+      "pollIntervalSeconds": 120,
+      "freshWindowSeconds": 240,
+      "usage": { "ageSeconds": 241, "resetsAtOffsetSeconds": null, "tightestRemaining": 0.42, "status": "ok" },
+      "planScale": 1.0,
+      "expected": { "fresh": false, "weight": null, "exhausted": false }
+    },
+    {
+      "id": "stale_past_resets_at_unknown",
+      "kind": "snapshot_freshness",
+      "description": "Past resetsAt wins over a young age: fetched 60 s ago but resetsAt is already in the past (offset -60 s), so the snapshot is unknown (weight null). Even with tightestRemaining 0.0 a stale/past-reset snapshot is never exhausted.",
+      "provider": "prov-a",
+      "pollIntervalSeconds": 120,
+      "freshWindowSeconds": 240,
+      "usage": { "ageSeconds": 60, "resetsAtOffsetSeconds": -60, "tightestRemaining": 0.0, "status": "ok" },
+      "planScale": 1.0,
+      "expected": { "fresh": false, "weight": null, "exhausted": false }
+    },
+    {
+      "id": "snapshot_fresh_exhausted",
+      "kind": "snapshot_freshness",
+      "description": "Fresh exhausted derivation: a fresh snapshot with tightestRemaining 0.0 yields weight 0.0 and exhausted true (the predicate excluded at pick step 1).",
+      "provider": "prov-a",
+      "pollIntervalSeconds": 120,
+      "freshWindowSeconds": 240,
+      "usage": { "ageSeconds": 10, "resetsAtOffsetSeconds": null, "tightestRemaining": 0.0, "status": "ok" },
+      "planScale": 1.0,
+      "expected": { "fresh": true, "weight": 0.0, "exhausted": true }
+    },
+    {
+      "id": "served_reset_on_provider_join",
+      "kind": "phased_sequence",
+      "description": "Served reset: phase 1 balances prov-a/prov-b equally (A,B,A,B; served A2 B2). Prov-c then joins the eligible provider set, so served and counter reset to zero before phase 2 and the sequence restarts at A (all deficits tie at 1/3, earliest wins) instead of bursting to the newcomer C, which is what an un-reset deficit would pick first. Phase 2 repeats A,B,C,A,B,C.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false },
+        { "ref": "prov-c/model-c#max", "provider": "prov-c", "cooled": false }
+      ],
+      "resetEvent": "Eligible provider set gains prov-c between phases; served/counter for the group reset to zero.",
+      "phases": [
+        {
+          "label": "before_join",
+          "eligibleProviders": ["prov-a", "prov-b"],
+          "providers": {
+            "prov-a": { "weight": 1.0, "isFree": false, "isExhausted": false },
+            "prov-b": { "weight": 1.0, "isFree": false, "isExhausted": false }
+          },
+          "initialServed": { "prov-a": 0, "prov-b": 0 },
+          "initialCounter": 0,
+          "picks": 4,
+          "expectedProviders": ["prov-a", "prov-b", "prov-a", "prov-b"],
+          "expectedRefs": ["prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max"]
+        },
+        {
+          "label": "after_join_served_reset",
+          "eligibleProviders": ["prov-a", "prov-b", "prov-c"],
+          "providers": {
+            "prov-a": { "weight": 1.0, "isFree": false, "isExhausted": false },
+            "prov-b": { "weight": 1.0, "isFree": false, "isExhausted": false },
+            "prov-c": { "weight": 1.0, "isFree": false, "isExhausted": false }
+          },
+          "initialServed": { "prov-a": 0, "prov-b": 0, "prov-c": 0 },
+          "initialCounter": 0,
+          "picks": 6,
+          "expectedProviders": ["prov-a", "prov-b", "prov-c", "prov-a", "prov-b", "prov-c"],
+          "expectedRefs": ["prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max"]
+        }
+      ],
+      "picks": 10,
+      "expectedProviders": ["prov-a", "prov-b", "prov-a", "prov-b", "prov-a", "prov-b", "prov-c", "prov-a", "prov-b", "prov-c"],
+      "expectedRefs": ["prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max", "prov-a/model-a#max", "prov-b/model-b#max", "prov-c/model-c#max"]
+    },
+    {
+      "id": "affinity_warm_current",
+      "kind": "single_pick",
+      "description": "Affinity warm: current is in the group and warm (within 1 hour of last use), so the pick stays on current even though prov-b weighs more (0.8 vs 0.2) and a cold weighted pick at counter 0 would take prov-b.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.2, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.8, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "current": "prov-a/model-a#max",
+      "warm": true,
+      "picks": 1,
+      "expectedProviders": ["prov-a"],
+      "expectedRefs": ["prov-a/model-a#max"]
+    },
+    {
+      "id": "affinity_warm_exhausted_current",
+      "kind": "single_pick",
+      "description": "Affinity warm but fresh-exhausted current: eligibility runs before affinity, so warm current (prov-a, fresh-exhausted) is NOT returned; the weighted pick among prov-b (0.8) and prov-c (0.2) at counter 0 takes prov-b.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false },
+        { "ref": "prov-c/model-c#max", "provider": "prov-c", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.0, "isFree": false, "isExhausted": true },
+        "prov-b": { "weight": 0.8, "isFree": false, "isExhausted": false },
+        "prov-c": { "weight": 0.2, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0, "prov-c": 0 },
+      "initialCounter": 0,
+      "current": "prov-a/model-a#max",
+      "warm": true,
+      "picks": 1,
+      "expectedProviders": ["prov-b"],
+      "expectedRefs": ["prov-b/model-b#max"]
+    },
+    {
+      "id": "affinity_cold_weighted",
+      "kind": "single_pick",
+      "description": "Affinity cold: current is in the group but warm is false, so the caller withholds the pin and the weighted pick at counter 0 moves to prov-b (0.8 vs current prov-a 0.2).",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.2, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.8, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "current": "prov-a/model-a#max",
+      "warm": false,
+      "picks": 1,
+      "expectedProviders": ["prov-b"],
+      "expectedRefs": ["prov-b/model-b#max"]
+    },
+    {
+      "id": "affinity_cold_repicks_current",
+      "kind": "single_pick",
+      "description": "Affinity cold re-pick: the weighted pick may land back on current. Current is prov-b (0.8) and warm is false, so the cold weighted pick at counter 0 returns prov-b again - cold does not force a move.",
+      "rows": [
+        { "ref": "prov-a/model-a#max", "provider": "prov-a", "cooled": false },
+        { "ref": "prov-b/model-b#max", "provider": "prov-b", "cooled": false }
+      ],
+      "providers": {
+        "prov-a": { "weight": 0.2, "isFree": false, "isExhausted": false },
+        "prov-b": { "weight": 0.8, "isFree": false, "isExhausted": false }
+      },
+      "initialServed": { "prov-a": 0, "prov-b": 0 },
+      "initialCounter": 0,
+      "current": "prov-b/model-b#max",
+      "warm": false,
+      "picks": 1,
+      "expectedProviders": ["prov-b"],
+      "expectedRefs": ["prov-b/model-b#max"]
+    }
+  ]
+}
