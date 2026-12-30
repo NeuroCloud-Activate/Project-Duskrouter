@@ -12053,10 +12053,13 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         }
         let prior_path = std::env::var_os("PATH");
         let prior_fake = std::env::var_os("DUSKROUTER_ACP_FAKE_AGENT");
-        let mut path_val = dir.to_string_lossy().into_owned();
-        if let Some(p) = &prior_path {
-            path_val = format!("{};{}", dir.display(), p.to_string_lossy());
-        }
+        let path_val = match &prior_path {
+            Some(p) => std::env::join_paths(
+                std::iter::once(dir.clone()).chain(std::env::split_paths(p)),
+            )
+            .expect("join PATH"),
+            None => dir.clone().into_os_string(),
+        };
         // SAFETY: serialized by the test process; restored below.
         unsafe { std::env::set_var("PATH", &path_val) };
         unsafe { std::env::set_var("DUSKROUTER_ACP_FAKE_AGENT", "ok") };
