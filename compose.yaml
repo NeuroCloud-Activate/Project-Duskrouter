@@ -131,4 +131,7 @@ services:
 
 volumes:
   duskrouter-data:
+    # Pin the live data volume: plain `docker compose up` would otherwise
+    # create an empty project-darkrouter_duskrouter-data and boot with no config.
+    name: duskrouter-rebrand-data-20261230
   claude-creds:
