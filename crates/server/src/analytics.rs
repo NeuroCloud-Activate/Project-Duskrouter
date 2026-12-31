@@ -739,6 +739,31 @@ pub fn provider_model_details_metered(
     now_ms: i64,
     meters: &[(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)],
 ) -> Vec<ProviderModelDetail> {
+    provider_model_details_inner(rows, rates, conn_cfg, now_ms, Some(meters), None)
+}
+
+/// Per-connection meter variant for multi-provider batches (#29): each
+/// row's connection uses ONLY its own monthly meter (keyed by connection
+/// id, case-insensitive) and never a meter inherited from another
+/// provider that happens to serve a model with the same name.
+pub fn provider_model_details_metered_by_conn(
+    rows: &[SavingsRow],
+    rates: &HashMap<(String, String), AnalyticsRates>,
+    conn_cfg: &Map<String, Value>,
+    now_ms: i64,
+    meters_by_conn: &BTreeMap<String, Vec<(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)>>,
+) -> Vec<ProviderModelDetail> {
+    provider_model_details_inner(rows, rates, conn_cfg, now_ms, None, Some(meters_by_conn))
+}
+
+fn provider_model_details_inner(
+    rows: &[SavingsRow],
+    rates: &HashMap<(String, String), AnalyticsRates>,
+    conn_cfg: &Map<String, Value>,
+    now_ms: i64,
+    shared_meters: Option<&[(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)]>,
+    meters_by_conn: Option<&BTreeMap<String, Vec<(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)>>>,
+) -> Vec<ProviderModelDetail> {
     #[derive(Default)]
     struct Acc {
         tasks: i64,
@@ -781,6 +806,19 @@ pub fn provider_model_details_metered(
     let mut out = Vec::new();
     for ((conn, model), a) in accs {
         let cfg = conn_cfg.get(&conn);
+        // #29: a connection's used/remaining derives only from its own
+        // monthly meter, never the first meter in a flattened batch.
+        let conn_meters: &[(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)] = match meters_by_conn {
+            Some(map) => match map.get(&conn) {
+                Some(v) => v.as_slice(),
+                None => map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&conn))
+                    .map(|(_, v)| v.as_slice())
+                    .unwrap_or(&[]),
+            },
+            None => shared_meters.unwrap_or(&[]),
+        };
         let rt = rates_for(rates, &conn, &model);
         let mix = if a.prompt > 0 {
             let scale = 1_000_000.0 / a.prompt as f64;
@@ -826,8 +864,8 @@ pub fn provider_model_details_metered(
         // otherwise settled-row spend inside the caller's window is the
         // estimate. Unknown stays None, never 0.
         let (_win_start, win_label, measured) =
-            usage_allowance_window(meters, now_ms);
-        let meter_frac = meters.iter().find_map(|(w, used_pct, rem_pct, reset_ms, fetched_ms)| {
+            usage_allowance_window(conn_meters, now_ms);
+        let meter_frac = conn_meters.iter().find_map(|(w, used_pct, rem_pct, reset_ms, fetched_ms)| {
             if !w.trim().eq_ignore_ascii_case("monthly") {
                 return None;
             }
@@ -1155,6 +1193,47 @@ fn od_fee_line(cfg: Option<&Value>) -> Option<(Option<f64>, bool, String, Option
     let credit_cap = typed_cap.or_else(|| builtin.and_then(|(_, c)| c));
     let estimated = typed_fee.is_none();
     Some((fee, estimated, plan, credit_cap))
+}
+
+/// #15: free credit grant on a non-OD connection (ElevenLabs-style
+/// 10,000 free credits/month): `creditCap` is the allowance in USD,
+/// `monthlyCap` is USD or credits × `creditUnitUsd` when that is set,
+/// and `monthlyPrice` defaults to $0. A positive typed fee on a
+/// non-OD type stays pay-per-use (type-first), and Go/Claude types are
+/// never credit grants.
+fn free_credit_grant(cfg: Option<&Value>) -> Option<(Option<f64>, bool, String, Option<f64>)> {
+    let cfg = cfg?;
+    let ty = conn_explicit_type(cfg)?;
+    if is_od_type(&ty) || is_go_type(&ty) || is_claude_subscription_type(&ty) {
+        return None;
+    }
+    if cfg.get("monthlyPrice").and_then(Value::as_f64).is_some_and(|p| p.is_finite() && p > 0.0) {
+        return None;
+    }
+    let usd_cap = cfg.get("creditCap").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let cap_usd = usd_cap.or_else(|| {
+        // A bare `monthlyCap` is a spend cap, not a credit allowance:
+        // only an explicit `creditUnitUsd` turns it into USD credits.
+        let unit = cfg.get("creditUnitUsd").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0)?;
+        cfg.get("monthlyCap")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|c| c * unit)
+    })?;
+    let plan = cfg
+        .get("plan")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Free credits")
+        .to_string();
+    Some((Some(0.0), false, plan, Some(cap_usd)))
+}
+
+/// Credit-plan line: OpenDesign plans keep their builtin/typed charge,
+/// other explicit types may declare a free credit grant (`#15`).
+fn credit_fee_line(cfg: Option<&Value>) -> Option<(Option<f64>, bool, String, Option<f64>)> {
+    od_fee_line(cfg).or_else(|| free_credit_grant(cfg))
 }
 
 pub fn go_actual_factor(conn_cfg: Option<&Value>, caps: &HashMap<String, f64>) -> Option<(f64, bool, f64)> {
@@ -1525,7 +1604,8 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
         // Task C: OD credit plan — rows consume credits at face, so
         // their actual is the list cost (no factor amortization);
         // the prepaid fee is the subscription line, counted once.
-        let od = is_open_design_conn(cfg);
+        // #15: free credit grants are plan-like credit lines too.
+        let credit_plan = credit_fee_line(cfg).is_some();
 
         let mut actual = stored_actual_cost(r);
         let mut estimated = false;
@@ -1617,7 +1697,8 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
                     // OD rows are plan rows too: face-value actuals go
                     // to the attributed estimate, never the billed split
                     // (the fee is the plan_share, counted once).
-                    let is_plan_row = go.is_some() || claude || od;
+                    // #15: free-credit rows are credit-covered too.
+                    let is_plan_row = go.is_some() || claude || credit_plan;
                     if let Some(split) = class_actual_split(&c, a) {
                         if stored_actual_cost(r).is_some() && r.actual_basis.as_deref() == Some("api") {
                             sum_opt4(
@@ -1898,10 +1979,11 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
                 Some((p, e)) => Some((Some(p), e, plan, acct.clone(), None)),
                 None => Some((None, true, plan, acct.clone(), None)),
             }
-        } else if let Some((fee, est, plan, credit_cap)) = od_fee_line(cfg) {
+        } else if let Some((fee, est, plan, credit_cap)) = credit_fee_line(cfg) {
             // Task C: OD credit plan — typed monthlyPrice wins the
             // fee, else builtin fee from plan_charge; unknown plan
             // with no typed price lists unknown (None, never $0).
+            // #15: free credit grants carry a $0 fee + typed credit cap.
             Some((fee, est, plan, acct.clone(), credit_cap))
         } else {
             None
@@ -1930,8 +2012,8 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
         // Claude its provider week; OD keeps flat legacy math.
         // No new input: resets come from the meters. Missing/stale
         // reset keeps today's flat fee, flagged estimated.
-        let is_od_line = credit_cap.is_some() || plan_charge_kind_is_od(cfg);
-        let (period_usd, days_line, cycle_bounds, window_est, est_line, fee_clipped) = if is_od_line {
+        let is_credit_line = credit_cap.is_some() || plan_charge_kind_is_od(cfg);
+        let (period_usd, days_line, cycle_bounds, window_est, est_line, fee_clipped) = if is_credit_line {
             (price.map(|p| p * days / 30.0), days, None, false, est, false)
         } else if let Some(p) = price {
             let range_start = input.from_ms.unwrap_or_else(|| live.iter().map(|r| r.ts_ms).min().unwrap_or(input.now_ms));
@@ -2045,8 +2127,11 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
                 // typed monthlyCap basis is exact; builtin is est.
                 if cap > 0.0 && cap.is_finite() {
                     let typed_cap = line.conns.iter().any(|c| {
-                        input.conn_cfg.get(c).and_then(|g| g.get("monthlyCap")).and_then(Value::as_f64)
-                            .is_some_and(|v| v.is_finite() && v > 0.0)
+                        input.conn_cfg.get(c).is_some_and(|g| {
+                            ["monthlyCap", "creditCap"].iter().any(|k| {
+                                g.get(*k).and_then(Value::as_f64).is_some_and(|v| v.is_finite() && v > 0.0)
+                            })
+                        })
                     });
                     line.utilization = Some((spent / cap).clamp(0.0, 1.0));
                     line.utilization_estimated = !typed_cap;
@@ -2144,6 +2229,204 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
         }
     }
     out
+}
+
+#[cfg(test)]
+mod lane_us_tests {
+    use super::*;
+
+    fn us_row(id: i64, ts_ms: i64, conn: &str, model: &str, list_usd: f64) -> SavingsRow {
+        SavingsRow {
+            id,
+            ts_ms,
+            request_id: format!("us{id}"),
+            key_id: None,
+            conn: Some(conn.to_string()),
+            model: Some(model.to_string()),
+            model_requested: Some(format!("{conn}/{model}")),
+            tier: Some("SIMPLE".to_string()),
+            cause: Some("SIMPLE".to_string()),
+            prompt_tokens: 1000,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            completion_tokens: 0,
+            est_cost: Some(list_usd),
+            baseline_cost: None,
+            is_shadow: false,
+            overhead_ms: None,
+            ttft_ms: None,
+            jev_ms: None,
+            attempts_json: "{}".to_string(),
+            router_key: "auto".to_string(),
+            status: "ok".to_string(),
+            actual_cost: None,
+            actual_basis: None,
+            reasoning_tokens: None,
+        }
+    }
+
+    fn us_rates(conn: &str, model: &str) -> HashMap<(String, String), AnalyticsRates> {
+        let mut h = HashMap::new();
+        h.insert((conn.to_string(), model.to_string()), AnalyticsRates {
+            input_per_m: Some(1.0),
+            output_per_m: Some(2.0),
+            cached_input_per_m: None,
+            cache_write_per_m: None,
+            caps: HashMap::new(),
+            peak_multiplier: 1.0,
+        });
+        h
+    }
+
+    // #15: pay-per-use rows always contribute list + actual; a free-credit
+    // grant (ElevenLabs-style $0 fee, credit allowance) subtracts the credit
+    // allowance from what is actually paid, so savings = list - overage.
+    #[test]
+    fn pay_per_use_and_free_credit_grant_count_list_and_actual() {
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        // Pay-per-use (custom API) — no plan: billed at list, zero saved.
+        cfgs.insert("custom-ppu".to_string(), json!({"type": "custom", "baseUrl": "http://sidecar.test/v1"}));
+        // ElevenLabs-style free credits: 10,000 credits/month at $0.001 each
+        // ($10 allowance), $0 monthly fee.
+        cfgs.insert("el".to_string(), json!({
+            "type": "elevenlabs", "plan": "Free credits",
+            "monthlyCap": 10000.0, "creditUnitUsd": 0.001
+        }));
+        // Type-first stays: a pay-per-use type carrying a stray go plan and
+        // typed price/cap is never a subscription or a credit line.
+        cfgs.insert("stray".to_string(), json!({"type": "custom", "plan": "go-plus", "monthlyPrice": 40.0, "monthlyCap": 100.0}));
+        let rows = vec![
+            us_row(1, now - 2 * 86_400_000, "custom-ppu", "some-model", 10.0),
+            us_row(2, now - 2 * 86_400_000, "el", "tts-1", 10.0),
+            us_row(3, now - 2 * 86_400_000, "stray", "other-model", 3.0),
+        ];
+        let rates = us_rates("el", "tts-1");
+        let s = summarize(&rows, "7d", &AnalyticsInputs {
+            rates: &rates, conn_cfg: &cfgs, from_ms: None, to_ms: None,
+            now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+        });
+        let subs: Vec<&str> = s.subscriptions.iter().map(|l| l.conn.as_str()).collect();
+        assert_eq!(subs, vec!["el"], "only the explicit credit grant is a credit line: {subs:?} {:?}", s.subscriptions);
+        let line = &s.subscriptions[0];
+        assert_eq!(line.plan, "Free credits");
+        assert_eq!(line.monthly_price_usd, Some(0.0), "free credits cost $0 per month");
+        assert_eq!(line.credit_cap_usd, Some(10.0), "10,000 credits x $0.001 = $10 allowance");
+        assert_eq!(line.period_usd, Some(0.0), "period fee $0");
+        // Type-first: neither the credit-grant conn nor the stray config gets a Go/Claude factor.
+        assert!(go_actual_factor(cfgs.get("el"), &HashMap::new()).is_none());
+        assert!(go_actual_factor(cfgs.get("stray"), &HashMap::new()).is_none());
+        assert!(!is_claude_conn(cfgs.get("el")));
+        // The credit-covered usage is plan-attributed, not billed cash.
+        assert_eq!(s.classes.actual_total_usd, None, "credit-covered usage is not billed cash");
+        assert!(s.classes.actual_attribution_usd.unwrap_or(0.0) >= 10.0, "usage value attributed: {:?}", s.classes.actual_attribution_usd);
+        // End-to-end through the Savings page calc: list $10, paid $0, saved $10.
+        let j = summary_json(&s);
+        let calc = crate::gui::savings_calc_from_summary(&j, "7d", "api", &json!({}));
+        let el = calc.sub_by_conn.iter().find(|r| r.0 == "el").expect("credit row on savings table");
+        assert_eq!(el.2, Some(10.0), "API list price for free-credit usage, got {:?}", calc.sub_by_conn);
+        assert_eq!(el.3, Some(0.0), "actually paid $0 under free credits, got {:?}", calc.sub_by_conn);
+        let ppu = calc.sub_by_conn.iter().find(|r| r.0 == "custom-ppu").expect("pay-per-use row on savings table");
+        assert_eq!(ppu.2, Some(10.0), "pay-per-use list counted, got {:?}", calc.sub_by_conn);
+        assert_eq!(ppu.3, Some(10.0), "pay-per-use actually paid counted, got {:?}", calc.sub_by_conn);
+        let stray = calc.sub_by_conn.iter().find(|r| r.0 == "stray").expect("stray row stays pay-per-use");
+        assert_eq!(stray.1, "Pay per use", "stray go plan on custom type stays pay-per-use");
+        assert_eq!(calc.sub_api_list_usd, Some(23.0), "table totals include pay-per-use + credit list");
+        assert_eq!(calc.sub_actual_usd, Some(13.0), "table totals: ppu 10 + credit 0 + stray 3");
+        assert_eq!(calc.sub_saved_usd, Some(10.0), "savings = API list minus actually paid");
+    }
+
+    #[test]
+    fn credit_grant_requires_explicit_usd_allowance() {
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        cfgs.insert("cap-only".to_string(), json!({"type": "custom", "monthlyCap": 50.0}));
+        cfgs.insert("credit-cap".to_string(), json!({"type": "elevenlabs", "creditCap": 10.0}));
+        cfgs.insert("cap-unit".to_string(), json!({"type": "elevenlabs", "monthlyCap": 10000.0, "creditUnitUsd": 0.001}));
+        cfgs.insert("paid-plan".to_string(), json!({"type": "elevenlabs", "creditCap": 10.0, "monthlyPrice": 20.0}));
+        assert_eq!(free_credit_grant(cfgs.get("cap-only")), None,
+            "bare monthlyCap is a spend cap, never a $0-fee free credit grant");
+        assert_eq!(free_credit_grant(cfgs.get("credit-cap")).map(|x| (x.0, x.3)), Some((Some(0.0), Some(10.0))));
+        assert_eq!(free_credit_grant(cfgs.get("cap-unit")).map(|x| (x.0, x.3)), Some((Some(0.0), Some(10.0))));
+        assert_eq!(free_credit_grant(cfgs.get("paid-plan")), None, "positive monthlyPrice stays a paid plan");
+        let mut rates = us_rates("credit-cap", "m");
+        for conn in ["cap-only", "cap-unit", "paid-plan"] {
+            for (k, v) in us_rates(conn, "m") { rates.insert(k, v); }
+        }
+        let rows = vec![
+            us_row(1, now - 86_400_000, "cap-only", "m", 5.0),
+            us_row(2, now - 86_400_000, "credit-cap", "m", 4.0),
+            us_row(3, now - 86_400_000, "cap-unit", "m", 12.0),
+            us_row(4, now - 86_400_000, "paid-plan", "m", 3.0),
+        ];
+        let s = summarize(&rows, "7d", &AnalyticsInputs {
+            rates: &rates, conn_cfg: &cfgs, from_ms: None, to_ms: None,
+            now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+        });
+        let j = summary_json(&s);
+        let calc = crate::gui::savings_calc_from_summary(&j, "7d", "api", &json!({}));
+        let paid = |c: &str| calc.sub_by_conn.iter().find(|r| r.0 == c).map(|r| r.3).unwrap();
+        assert_eq!(paid("cap-only"), Some(5.0), "bare monthlyCap stays pay-per-use");
+        assert_eq!(paid("credit-cap"), Some(0.0), "$4 usage within $10 free credit");
+        assert_eq!(paid("cap-unit"), Some(2.0), "$12 usage minus $10 credit grant");
+        assert_eq!(paid("paid-plan"), Some(3.0), "paid plan does not get free credit");
+    }
+
+    #[test]
+    fn fresh_credit_meter_caps_remaining_allowance_without_double_count() {
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        cfgs.insert("el".to_string(), json!({"type": "elevenlabs", "creditCap": 10.0}));
+        cfgs.insert("or-credits".to_string(), json!({"type": "openrouter", "creditCap": 10.0}));
+        let remaining = HashMap::from([("el".to_string(), 0.75), ("or-credits".to_string(), 0.1)]);
+        let adjusted = credit_meter_adjusted_cfg(&cfgs, &remaining);
+        assert_eq!(adjusted["el"]["creditCap"], json!(7.5), "$10 grant with 25% consumed");
+        assert_eq!(adjusted["or-credits"]["creditCap"], json!(10.0), "other credits meters do not override");
+        assert_eq!(credit_meter_adjusted_cfg(&cfgs, &HashMap::new())["el"]["creditCap"], json!(10.0));
+        let rates = us_rates("el", "tts-1");
+        let calc_for = |usd: f64| {
+            let rows = vec![us_row(1, now - 86_400_000, "el", "tts-1", usd)];
+            let s = summarize(&rows, "7d", &AnalyticsInputs {
+                rates: &rates, conn_cfg: &adjusted, from_ms: None, to_ms: None,
+                now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+            });
+            crate::gui::savings_calc_from_summary(&summary_json(&s), "7d", "api", &json!({}))
+        };
+        let within = calc_for(4.0);
+        let row = within.sub_by_conn.iter().find(|r| r.0 == "el").unwrap();
+        assert_eq!(row.2, Some(4.0), "API list counted");
+        assert_eq!(row.3, Some(0.0), "$4 within $7.50 remaining credit -> $0 paid");
+        let over = calc_for(12.0);
+        let row2 = over.sub_by_conn.iter().find(|r| r.0 == "el").unwrap();
+        assert_eq!(row2.2, Some(12.0));
+        assert_eq!(row2.3, Some(4.5), "only overage above remaining credit is billed");
+        assert_eq!(over.sub_saved_usd, Some(7.5), "savings = remaining credit, never double-counted");
+    }
+
+    // #15: unknown price stays unknown (never $0) in the summary rollups
+    // and the Savings calc excludes it from both sides.
+    #[test]
+    fn unpriced_pay_per_use_row_stays_unknown_not_zero() {
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        cfgs.insert("unpriced".to_string(), json!({"type": "custom"}));
+        let mut r = us_row(7, now - 86_400_000, "unpriced", "no-price", 0.0);
+        r.est_cost = None;
+        let s = summarize(&[r], "7d", &AnalyticsInputs {
+            rates: &HashMap::new(), conn_cfg: &cfgs, from_ms: None, to_ms: None,
+            now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+        });
+        let j = summary_json(&s);
+        let bp = j["by_provider"].as_array().unwrap().iter().find(|r| r["key"] == "unpriced").expect("rollup row");
+        assert!(bp["list_usd"].is_null(), "unknown list is null, never 0: {bp}");
+        assert!(bp["actual_usd"].is_null(), "unknown actual is null, never 0: {bp}");
+        let calc = crate::gui::savings_calc_from_summary(&j, "7d", "api", &json!({}));
+        let row = calc.sub_by_conn.iter().find(|r| r.0 == "unpriced").expect("unpriced row");
+        assert_eq!(row.2, None, "unknown list stays dash");
+        assert_eq!(row.3, None, "unknown paid stays dash");
+        assert!(calc.sub_api_list_usd.is_none(), "no fake $0.00 headline");
+        assert!(calc.sub_actual_usd.is_none(), "no fake $0.00 paid");
+    }
 }
 
 static EMPTY_CAPS: std::sync::OnceLock<HashMap<String, f64>> = std::sync::OnceLock::new();
@@ -2419,6 +2702,57 @@ pub fn load_resets(store: &Store) -> HashMap<(String, String), (i64, i64)> {
     out
 }
 
+/// Fresh `credits` allowance rows as `conn -> remaining fraction (0..=1)`.
+/// Only fresh meters (within `RESET_FRESH_MS`) count; stale ones never
+/// rewrite a connection's credit grant.
+pub fn load_credit_remaining(store: &Store, now_ms: i64) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    let _ = store.with_read(|c| {
+        let mut stmt = c.prepare(
+            "SELECT conn, remaining_pct, fetched_ms FROM allowance_windows \
+             WHERE window = 'credits' AND remaining_pct IS NOT NULL AND fetched_ms IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows.flatten() {
+            let age = now_ms.saturating_sub(row.2);
+            if row.2 > 0 && age >= 0 && age <= RESET_FRESH_MS && row.1.is_finite() {
+                out.insert(canon_conn(&row.0), row.1.clamp(0.0, 1.0));
+            }
+        }
+        Ok(())
+    });
+    out
+}
+
+/// #15: for free-credit connections with a fresh meter, cap the grant
+/// used by the Savings calc at the still-remaining credit value. Credits
+/// already spent are never counted again as coverage; no meter leaves
+/// the full `creditCap` intact.
+pub fn credit_meter_adjusted_cfg(
+    conn_cfg: &Map<String, Value>,
+    remaining: &HashMap<String, f64>,
+) -> Map<String, Value> {
+    let mut out = conn_cfg.clone();
+    for (conn, cfg) in out.iter_mut() {
+        let Some(&frac) = remaining.get(&canon_conn(conn)) else { continue };
+        if cfg.get("type").and_then(Value::as_str) != Some("elevenlabs") {
+            continue;
+        }
+        if free_credit_grant(Some(cfg)).is_some() {
+            let grant = cfg.get("creditCap").and_then(Value::as_f64).unwrap_or_else(|| {
+                cfg.get("monthlyCap").and_then(Value::as_f64).unwrap_or(0.0)
+                    * cfg.get("creditUnitUsd").and_then(Value::as_f64).unwrap_or(0.0)
+            });
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("creditCap".to_string(), json!(grant * frac));
+            }
+        }
+    }
+    out
+}
+
 /// Convenience: bounds + rows + summarize for a store/config/range.
 /// `config` is the full merged doc (baseline picks need `/auto`);
 /// baselines are recomputed read-time from its COMPLEX tiers.
@@ -2434,12 +2768,14 @@ pub fn summarize_store(
     let rates = load_rates(store);
     let baselines = pick_baselines(config, &rates);
     let resets = load_resets(store);
+    let remaining = load_credit_remaining(store, now_ms);
+    let cfg = credit_meter_adjusted_cfg(conn_cfg, &remaining);
     Ok(summarize(
         &rows,
         range,
         &AnalyticsInputs {
             rates: &rates,
-            conn_cfg,
+            conn_cfg: &cfg,
             from_ms,
             to_ms,
             now_ms,
@@ -4514,6 +4850,51 @@ fn non_claude_missing_write_rate_is_estimated() {
         assert!((d.remaining_usd.unwrap() - 99.0).abs() < 1e-9, "remaining {:?}", d.remaining_usd);
         assert!(d.remaining_usd.unwrap() > 0.0, "remaining must not stick at 0");
         assert_eq!(d.usage_window_label, "monthly, estimated");
+    }
+
+    #[test]
+    fn provider_model_details_metered_uses_matching_conn_meter_only() {
+        // #29: each connection's used/remaining derives from its own
+        // monthly meter. A flattened all-connection meter slice (the old
+        // GUI batch) gave opencode-go's $200 plan opencode's 78% ($156)
+        // instead of its own 56% ($112), and billed opendesign the same
+        // 78% ($171.60) though it has no meter row at all.
+        let now = ms_utc(2026, 12, 30, 0);
+        let reset = ms_utc(2027, 1, 3, 0);
+        let mut rates: HashMap<(String, String), AnalyticsRates> = HashMap::new();
+        for conn in ["opencode", "opencode-go"] {
+            rates.insert((conn.to_string(), "deepseek-v4.1-flash".to_string()), AnalyticsRates {
+                input_per_m: Some(1.0), output_per_m: Some(1.0),
+                cached_input_per_m: Some(1.0), cache_write_per_m: Some(1.0),
+                caps: [("go".to_string(), 100.0), ("go-plus".to_string(), 200.0)].into_iter().collect(),
+                peak_multiplier: 1.0,
+            });
+        }
+        let mk = |id: i64, conn: &str| {
+            let mut r = window_row(id, ms_utc(2026, 12, 10, 0), 1000);
+            r.request_id = format!("r29-{conn}");
+            r.conn = Some(conn.to_string());
+            r.model = Some("deepseek-v4.1-flash".to_string());
+            r
+        };
+        let rows = vec![mk(9301, "opencode"), mk(9302, "opencode-go"), mk(9303, "opendesign")];
+        let cfg: Map<String, Value> = [
+            ("opencode".to_string(), json!({"type": "opencode-go", "plan": "go"})),
+            ("opencode-go".to_string(), json!({"type": "opencode-go", "plan": "go-plus"})),
+            ("opendesign".to_string(), json!({"type": "open-design", "plan": "od-go"})),
+        ].into_iter().collect();
+        let mut meters_by_conn: BTreeMap<String, Vec<(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)>> = BTreeMap::new();
+        meters_by_conn.insert("opencode".to_string(), vec![("monthly".to_string(), Some(78.0), Some(0.22), Some(reset), Some(now))]);
+        meters_by_conn.insert("opencode-go".to_string(), vec![("monthly".to_string(), Some(56.0), Some(0.44), Some(reset), Some(now))]);
+        let details = provider_model_details_metered_by_conn(&rows, &rates, &cfg, now, &meters_by_conn);
+        let go = details.iter().find(|d| d.conn == "opencode-go").expect("opencode-go detail");
+        assert!((go.used_usd.unwrap() - 112.0).abs() < 1e-9, "opencode-go uses its own 56% meter ($112), never opencode's 78% ($156): {:?}", go.used_usd);
+        assert_eq!(go.usage_window_label, "monthly, measured");
+        let op = details.iter().find(|d| d.conn == "opencode").expect("opencode detail");
+        assert!((op.used_usd.unwrap() - 78.0).abs() < 1e-9, "opencode uses its own 78% meter: {:?}", op.used_usd);
+        let od = details.iter().find(|d| d.conn == "opendesign").expect("opendesign detail");
+        assert!(od.used_usd.is_none(), "opendesign has no own meter -> unknown, never another conn's 78%: {:?}", od.used_usd);
+        assert_ne!(od.usage_window_label, "monthly, measured", "no measured label without its own meter: {}", od.usage_window_label);
     }
 
     #[test]

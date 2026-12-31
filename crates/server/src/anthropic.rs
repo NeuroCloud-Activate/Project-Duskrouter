@@ -56,7 +56,7 @@ pub struct AnthropicTool {
 
 /// OpenAI-only body keys stripped before forwarding (spec §7.9). Remaining keys
 /// (sampling params and unknown non-OpenAI extras) ride in `rest` (`flatten`).
-const OPENAI_ONLY_KEYS: [&str; 35] = [
+const OPENAI_ONLY_KEYS: [&str; 37] = [
     "model",
     "messages",
     "max_tokens",
@@ -71,6 +71,8 @@ const OPENAI_ONLY_KEYS: [&str; 35] = [
     "reasoning",
     "stream_options",
     "prompt_cache_key",
+    "prompt_cache_retention",
+    "prompt_cache_options",
     "presence_penalty",
     "frequency_penalty",
     "logit_bias",
@@ -302,7 +304,59 @@ fn requested_effort<'a>(body: &'a Value, target: &'a Candidate) -> Option<&'a st
         })
 }
 
-fn map_effort(raw: &str, target: &Candidate, explicit_map: Option<&HashMap<String, String>>) -> String {
+/// Applies a non-default tier effort variant (`model#effort`) to a native
+/// Anthropic `/v1/messages` request body: overrides any harness/device
+/// `reasoning_effort` / `reasoning.effort`, preferring `output_config.effort`
+/// on models that support it and falling back to a thinking budget. Also
+/// runs before OpenAI→Anthropic translation, which recomputes the same
+/// fields idempotently from the same variant.
+pub(crate) fn apply_native_effort_override(body: &mut Value, target: &Candidate, variant: &str) {
+    let raw = variant.trim();
+    if raw.is_empty() || raw == "default" {
+        return;
+    }
+    let mapped = map_effort(raw, target, None);
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    obj.remove("reasoning_effort");
+    let mut reasoning_empty = false;
+    if let Some(r) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+        r.remove("effort");
+        reasoning_empty = r.is_empty();
+    }
+    if reasoning_empty {
+        obj.remove("reasoning");
+    }
+    if meta_flag(&target.meta, "supports_output_config_effort", "supportsOutputConfigEffort") {
+        let mut oc = obj
+            .get("output_config")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        oc.insert("effort".into(), json!(mapped));
+        obj.insert("output_config".into(), Value::Object(oc));
+        // output_config.effort replaces thinking; a leftover client
+        // thinking object can 400 on newer models.
+        obj.remove("thinking");
+        return;
+    }
+    let model_limit = if target.max_output_tokens > 0 {
+        target.max_output_tokens
+    } else {
+        DEFAULT_MAX_OUTPUT_TOKENS
+    };
+    let requested = obj
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("max_completion_tokens").and_then(Value::as_u64));
+    let cap = requested.map_or(model_limit, |r| r.min(model_limit)).max(1);
+    if let Some(b) = thinking_budget(&mapped, raw, cap, target) {
+        obj.insert("thinking".into(), json!({"type": "enabled", "budget_tokens": b}));
+    }
+}
+
+pub(crate) fn map_effort(raw: &str, target: &Candidate, explicit_map: Option<&HashMap<String, String>>) -> String {
     if let Some(map) = explicit_map {
         if let Some(m) = map.get(raw).map(String::as_str).filter(|s| !s.is_empty()) {
             return m.to_string();
@@ -1338,6 +1392,8 @@ mod tests {
             "stream": true,
             "stream_options": {"include_usage": true},
             "prompt_cache_key": "affinity-key",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"ttl": "12h"},
             "presence_penalty": 0.5,
             "top_k": 40,
             "messages": [
@@ -1381,6 +1437,8 @@ mod tests {
             "reasoning_effort",
             "stream_options",
             "prompt_cache_key",
+            "prompt_cache_retention",
+            "prompt_cache_options",
             "presence_penalty",
             "max_completion_tokens",
         ] {

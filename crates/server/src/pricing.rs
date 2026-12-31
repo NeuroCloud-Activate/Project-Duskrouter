@@ -761,6 +761,153 @@ pub struct PriceBook {
     caps: HashMap<String, HashMap<String, f64>>,
 }
 
+/// OpenRouter `/models` `pricing` object (per-token USD strings). Shared by
+/// the catalog parser and this PriceBook loader so units cannot drift.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OrPricing {
+    pub input_per_m: Option<f64>,
+    pub output_per_m: Option<f64>,
+    pub cached_input_per_m: Option<f64>,
+    pub cache_write_per_m: Option<f64>,
+    pub request_usd: Option<f64>,
+    pub image_usd: Option<f64>,
+    pub image_output_usd: Option<f64>,
+    pub image_token_usd: Option<f64>,
+    pub audio_usd: Option<f64>,
+    pub audio_output_usd: Option<f64>,
+    pub input_audio_cache_usd: Option<f64>,
+    pub web_search_usd: Option<f64>,
+    pub internal_reasoning_usd: Option<f64>,
+    pub dynamic: bool,
+    pub audio_basis: bool,
+    pub basis: &'static str,
+    pub raw_prompt: Option<String>,
+    pub raw_completion: Option<String>,
+    /// (above_tokens, input_per_m, output_per_m, cached_per_m, cache_write_per_m)
+    pub steps: Vec<(u64, f64, f64, f64, f64)>,
+}
+
+fn or_num(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+    .filter(|x| x.is_finite())
+}
+
+fn or_nonneg(v: Option<&Value>) -> Option<f64> {
+    or_num(v).filter(|x| *x >= 0.0)
+}
+
+pub(crate) fn parse_openrouter_pricing(entry: &Value) -> Option<OrPricing> {
+    let pricing = entry.get("pricing")?;
+    if !pricing.is_object() {
+        return None;
+    }
+    let raw = |k: &str| match pricing.get(k) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let tok = |k: &str| or_nonneg(pricing.get(k)).map(|v| v * 1_000_000.0);
+    let mut p = OrPricing::default();
+    p.raw_prompt = raw("prompt");
+    p.raw_completion = raw("completion");
+    p.request_usd = or_nonneg(pricing.get("request"));
+    p.image_usd = or_nonneg(pricing.get("image"));
+    p.image_output_usd = or_nonneg(pricing.get("image_output"));
+    p.image_token_usd = or_nonneg(pricing.get("image_token"));
+    p.audio_usd = or_nonneg(pricing.get("audio"));
+    p.audio_output_usd = or_nonneg(pricing.get("audio_output"));
+    p.input_audio_cache_usd = or_nonneg(pricing.get("input_audio_cache"));
+    p.web_search_usd = or_nonneg(pricing.get("web_search"));
+    p.internal_reasoning_usd = or_nonneg(pricing.get("internal_reasoning"));
+    let prompt = tok("prompt");
+    let completion = tok("completion");
+    let cached = tok("input_cache_read");
+    let write = tok("input_cache_write").or_else(|| tok("input_cache_write_1h"));
+    let negative = ["prompt", "completion", "request", "image", "image_output", "audio", "audio_output"]
+        .iter()
+        .any(|k| or_num(pricing.get(*k)).is_some_and(|x| x < 0.0));
+    let audio_model = entry
+        .pointer("/architecture/output_modalities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| matches!(v.as_str(), Some("speech") | Some("transcription"))));
+    let unit_nonzero = |x: Option<f64>| x.is_some_and(|v| v > 0.0);
+    let has_unit = unit_nonzero(p.request_usd)
+        || unit_nonzero(p.image_usd)
+        || unit_nonzero(p.image_output_usd)
+        || unit_nonzero(p.image_token_usd)
+        || unit_nonzero(p.audio_usd)
+        || unit_nonzero(p.audio_output_usd);
+    let unit_basis = if unit_nonzero(p.request_usd) {
+        "request"
+    } else if unit_nonzero(p.image_usd) || unit_nonzero(p.image_output_usd) || unit_nonzero(p.image_token_usd) {
+        "image"
+    } else {
+        "audio"
+    };
+    let parse_steps = |base_in: f64, base_out: f64, base_cached: Option<f64>, base_write: Option<f64>| -> Vec<(u64, f64, f64, f64, f64)> {
+        let mut steps = Vec::new();
+        let Some(arr) = pricing.get("overrides").and_then(Value::as_array) else {
+            return steps;
+        };
+        for ov in arr {
+            let Some(above) = or_nonneg(ov.get("min_prompt_tokens")).map(|x| x as u64) else {
+                continue;
+            };
+            let input = or_nonneg(ov.get("prompt")).map(|v| v * 1_000_000.0).unwrap_or(base_in);
+            let output = or_nonneg(ov.get("completion")).map(|v| v * 1_000_000.0).unwrap_or(base_out);
+            let step_cached = or_nonneg(ov.get("input_cache_read")).map(|v| v * 1_000_000.0).or(base_cached).unwrap_or(0.0);
+            let step_write = or_nonneg(ov.get("input_cache_write")).map(|v| v * 1_000_000.0).or(base_write).unwrap_or(0.0);
+            steps.push((above, input, output, step_cached, step_write));
+        }
+        steps.sort_by_key(|s| s.0);
+        steps
+    };
+    if negative {
+        p.dynamic = true;
+        p.basis = "dynamic";
+        return Some(p);
+    }
+    if audio_model {
+        p.audio_basis = true;
+        p.basis = "audio";
+        return Some(p);
+    }
+    let prompt_zero = prompt == Some(0.0);
+    let completion_zero = completion == Some(0.0);
+    if prompt_zero && (completion_zero || completion.is_none()) && has_unit {
+        p.basis = unit_basis;
+        return Some(p);
+    }
+    if prompt_zero && completion_zero {
+        p.input_per_m = Some(0.0);
+        p.output_per_m = Some(0.0);
+        p.cached_input_per_m = cached;
+        p.cache_write_per_m = write;
+        p.basis = "free";
+        p.steps = parse_steps(0.0, 0.0, cached, write);
+        return Some(p);
+    }
+    if prompt.is_some() || completion.is_some() {
+        p.input_per_m = prompt;
+        p.output_per_m = completion;
+        p.cached_input_per_m = cached;
+        p.cache_write_per_m = write;
+        p.basis = "token";
+        p.steps = parse_steps(prompt.unwrap_or(0.0), completion.unwrap_or(0.0), cached, write);
+        return Some(p);
+    }
+    if has_unit {
+        p.basis = unit_basis;
+        return Some(p);
+    }
+    p.basis = "";
+    Some(p)
+}
+
 impl PriceBook {
     pub fn new() -> Self {
         Self::default()
@@ -805,24 +952,53 @@ impl PriceBook {
                             .filter(|v| v.is_finite())
                     })
             };
-            let (Some(input), Some(output)) =
-                (src("input_cost_per_token"), src("output_cost_per_token"))
-            else {
+            if let (Some(input), Some(output)) = (src("input_cost_per_token"), src("output_cost_per_token")) {
+                let cached = src("cache_read_input_token_cost");
+                let write = src("cache_creation_input_token_cost");
+                self.models.insert(
+                    format!("{conn}/{}", model.to_ascii_lowercase()),
+                    ModelRates {
+                        input_per_m: input * 1_000_000.0,
+                        output_per_m: output * 1_000_000.0,
+                        cached_input_per_m: cached.map(|c| c * 1_000_000.0),
+                        cache_write_per_m: write.map(|c| c * 1_000_000.0),
+                        steps: Vec::new(),
+                        step_inherited: false,
+                    },
+                );
                 continue;
-            };
-            let cached = src("cache_read_input_token_cost");
-            let write = src("cache_creation_input_token_cost");
-            self.models.insert(
-                format!("{conn}/{}", model.to_ascii_lowercase()),
-                ModelRates {
-                    input_per_m: input * 1_000_000.0,
-                    output_per_m: output * 1_000_000.0,
-                    cached_input_per_m: cached.map(|c| c * 1_000_000.0),
-                    cache_write_per_m: write.map(|c| c * 1_000_000.0),
-                    steps: Vec::new(),
-                    step_inherited: false,
-                },
-            );
+            }
+            // OpenRouter string pricing: seed only token/free bases; request/
+            // image/audio/dynamic stay unpriced (None cost, never $0).
+            if let Some(p) = parse_openrouter_pricing(entry) {
+                let usable = matches!(p.basis, "token" | "free")
+                    && (p.input_per_m.is_some() || p.output_per_m.is_some());
+                if !usable {
+                    continue;
+                }
+                let steps = p
+                    .steps
+                    .iter()
+                    .map(|&(above_tokens, input_per_m, output_per_m, cached, write)| PriceStep {
+                        above_tokens,
+                        input_per_m,
+                        output_per_m,
+                        cached_input_per_m: cached,
+                        cache_write_per_m: write,
+                    })
+                    .collect();
+                self.models.insert(
+                    format!("{conn}/{}", model.to_ascii_lowercase()),
+                    ModelRates {
+                        input_per_m: p.input_per_m.unwrap_or(0.0),
+                        output_per_m: p.output_per_m.unwrap_or(0.0),
+                        cached_input_per_m: p.cached_input_per_m,
+                        cache_write_per_m: p.cache_write_per_m,
+                        steps,
+                        step_inherited: false,
+                    },
+                );
+            }
         }
     }
 
@@ -2138,5 +2314,81 @@ mod tests {
         assert!((c - 3.0).abs() < 1e-9, "mixed-case conn/model key must match, got {c}");
         let bare = b.usd_cost_opt(1_000_000, 0, 0, "custom", "gpt-5-test").unwrap();
         assert!((bare - 1.0).abs() < 1e-9, "mixed-case bare key must match, got {bare}");
+    }
+}
+
+#[cfg(test)]
+mod lane_cat_pricing_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn openrouter_pricing_strings_seed_price_book() {
+        let fixture = json!({"data": [
+            {"id":"anthropic/claude-opus-4.5",
+             "pricing":{"prompt":"0.000005","completion":"0.000025",
+                        "input_cache_read":"0.0000005","input_cache_write":"0.00000625"}},
+            {"id":"some/free-model:free","pricing":{"prompt":"0","completion":"0"}},
+            {"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
+            {"id":"google/lyria-4","pricing":{"prompt":"0","completion":"0","request":"0.1"}},
+            {"id":"elevenlabs/eleven-v4",
+             "architecture":{"output_modalities":["speech"]},
+             "pricing":{"prompt":"0.00004","completion":"0"}},
+            {"id":"img/model","pricing":{"prompt":"0","completion":"0","image_output":"0.02"}},
+            {"id":"openai/gpt-6.2-cyber",
+             "pricing":{"prompt":"0.00004","completion":"0.0002",
+                        "overrides":[{"min_prompt_tokens":272000,"prompt":"0.00008","completion":"0.0003"}]}}
+        ]});
+        let mut book = PriceBook::new();
+        book.load_from_models_payload("openrouter", &fixture);
+        let c = book.usd_cost_w(1_000_000, 0, 0, 0, "openrouter", "anthropic/claude-opus-4.5");
+        assert_eq!(c, Some(5.0), "prompt per-1M from string pricing");
+        assert_eq!(core_cost_per_1k(5.0), 0.005);
+        assert_eq!(
+            book.usd_cost_w(0, 1_000_000, 0, 0, "openrouter", "anthropic/claude-opus-4.5"),
+            Some(0.5),
+            "cache read rate seeded"
+        );
+        assert_eq!(
+            book.usd_cost_w(0, 0, 0, 1_000_000, "openrouter", "anthropic/claude-opus-4.5"),
+            Some(25.0),
+            "completion rate seeded"
+        );
+        assert_eq!(
+            book.usd_cost_w(1_000_000, 0, 0, 0, "openrouter", "some/free-model:free"),
+            Some(0.0),
+            "free model seeds a 0.0 entry"
+        );
+        assert_eq!(
+            book.usd_cost_w(1_000_000, 0, 0, 0, "openrouter", "openrouter/auto"),
+            None,
+            "dynamic -1 sentinel is unpriced"
+        );
+        assert_eq!(
+            book.usd_cost_w(1_000_000, 0, 0, 0, "openrouter", "google/lyria-4"),
+            None,
+            "request-only model is unpriced"
+        );
+        assert_eq!(
+            book.usd_cost_w(1_000_000, 0, 0, 0, "openrouter", "elevenlabs/eleven-v4"),
+            None,
+            "speech model token rate is metadata, not token cost"
+        );
+        assert_eq!(
+            book.usd_cost_w(1_000_000, 0, 0, 0, "openrouter", "img/model"),
+            None,
+            "image-priced model is unpriced"
+        );
+        // Override applies at >= min_prompt_tokens; base below it.
+        assert_eq!(
+            book.usd_cost_w(100_000, 0, 0, 0, "openrouter", "openai/gpt-6.2-cyber"),
+            Some(4.0),
+            "base rate below override threshold"
+        );
+        assert_eq!(
+            book.usd_cost_w(300_000, 0, 0, 0, "openrouter", "openai/gpt-6.2-cyber"),
+            Some(24.0),
+            "override rate at 300k prompt tokens"
+        );
     }
 }

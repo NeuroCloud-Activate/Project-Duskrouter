@@ -5,7 +5,7 @@
   <div class="tablist" role="tablist" aria-label="Wizard steps">
     {% if step == 1 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=1" class="sand-tab active" title="Step 1 - choose one provider to add">1 - Choose</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=1" class="sand-tab" title="Step 1 - choose one provider to add">1 - Choose</a>{% endif %}
     {% if step == 2 && selected.is_some() %}<a role="tab" aria-selected="true" href="/gui/wizard?step=2&kind={{ selected_kind }}" class="sand-tab active" title="Step 2 - set this one up">2 - Set up</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=1" class="sand-tab" title="Step 2 - set this one up">2 - Set up</a>{% endif %}
-    {% if step == 3 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab active" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% endif %}
+    {% if selected_kind != "custom" %}{% if step == 3 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab active" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% endif %}{% endif %}
   </div>
 
   {% if needs_setup %}
@@ -33,15 +33,21 @@
   {% if saved_done %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
 
   {% if p.is_acp_claude %}
-  <p class="muted">Claude Code runs locally on this host via the claude-agent-acp adapter. If asked to sign in, do that in your local terminal, then Connect.</p>
-  <p class="bridge-status">{{ p.acp_status }}</p>
-  {% if p.acp_ready %}
-  <p class="bridge-status" role="status">Local Claude Code detected - ready to use.</p>
-  <button type="button" class="btn-quiet" data-acp-connect="claude" data-conn="{{ p.id }}">Connect again</button>
-  {% else %}
-  <button type="button" class="btn-primary" data-acp-connect="claude" data-conn="{{ p.id }}">Connect local Claude Code</button>
-  {% endif %}
-  <p class="muted" data-acp-detail>Needs the local `claude` CLI (>= 2.1.327) and the claude-agent-acp adapter on this host.</p>
+  <p class="muted">Sign in to Claude in your browser (works from iOS and other devices - no local CLI needed).</p>
+  <div class="claude-sidecar-box" data-claude-sidecar>
+    <p class="bridge-status" role="status" data-sidecar-status>Connect Claude in your browser to sign in.</p>
+    <div class="claude-sidecar-actions">
+      <button type="button" class="btn-primary" data-sidecar-start>Connect Claude in browser</button>
+      <a href="#" target="_blank" rel="noopener noreferrer" class="btn-secondary" data-sidecar-open hidden>Open Claude sign-in</a>
+    </div>
+    <div data-sidecar-code-row hidden>
+      <label><span class="wiz-field-label">Sign-in code</span>
+        <input type="text" data-sidecar-code autocomplete="off" inputmode="text" placeholder="Paste code from Claude" maxlength="512">
+      </label>
+      <button type="button" class="btn-primary" data-sidecar-finish>Finish sign-in</button>
+      <button type="button" class="btn-quiet" data-sidecar-abandon>Cancel</button>
+    </div>
+  </div>
 
   {% else if p.is_acp_antigravity %}
   <p class="muted">Google Antigravity runs locally on this host via `agy acp`. Sign in locally with `agy acp --login` if asked, then Connect.</p>
@@ -53,6 +59,14 @@
   <button type="button" class="btn-primary" data-acp-connect="antigravity" data-conn="{{ p.id }}">Connect local Antigravity</button>
   {% endif %}
   <p class="muted" data-acp-detail>Needs the local `agy` CLI on this host.</p>
+
+  {% else if selected_kind == "torchcast" %}
+  <p class="muted">Sets the local JEV judge at <code>http://127.0.0.1:8013/v1/systemone</code> with model <code>torchcast-decision-4b-v1.3</code>. No API key or chat connection needed.</p>
+  <form method="post" action="/gui/wizard/setup" class="test-form wiz-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <input type="hidden" name="kind" value="torchcast">
+    <button type="submit" name="save" value="1" class="btn-primary wiz-btn" title="Save the local JEV judge settings">Configure Torchcast judge</button>
+  </form>
 
   {% else %}
   <form method="post" action="/gui/wizard/setup" class="test-form wiz-form">
@@ -69,7 +83,7 @@
       <input name="baseUrl" type="text" value="{{ selected_base_url }}">
     </label>
     <label><span class="wiz-field-label">Models served</span>
-      <input name="declared_models" type="text" value="{{ p.declared_models }}" placeholder="model-a, model-b">
+      <textarea name="declared_models" rows="3" placeholder="model-a, model-b (comma or new line)">{{ p.declared_models }}</textarea>
     </label>
     {% else %}
     <label><span class="wiz-field-label">Address</span>
@@ -89,6 +103,13 @@
     <label><span class="wiz-field-label">API key</span>
       <input name="apiKey" type="password" autocomplete="new-password" placeholder="Paste your key">
     </label>
+    <fieldset class="dw-wizard-fieldset">
+      <legend>Sharing &amp; ranking</legend>
+      <input type="hidden" name="dw_opts_present" value="1">
+      <label class="check-label"><input type="checkbox" name="dw_advertise" value="1"{% if dw_advertise %} checked{% endif %}> Advertise (show this provider's models)</label>
+      <label class="check-label"><input type="checkbox" name="dw_auto_group" value="1"{% if dw_auto_group %} checked{% endif %}> Auto group (share load across checked providers)</label>
+      <label class="check-label"><input type="checkbox" name="dw_last_resort" value="1"{% if dw_last_resort %} checked{% endif %}> Always rank last (only after the others)</label>
+    </fieldset>
     <label><span class="wiz-field-label">Model to try (only if you want)</span>
       <select name="test_model_pick">
         <option value=""{% if notice == "" %} selected{% endif %}>Quick check</option>
@@ -104,7 +125,7 @@
   </form>
   {% endif %}
   {% if saved_done %}
-  <p class="wiz-actions"><a class="btn-primary wiz-btn" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}&amp;id={{ p.id }}" title="Done - choose models and your chat key">Done</a> <a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Add another provider">Add another</a></p>
+  <p class="wiz-actions">{% if selected_kind == "custom" %}<a class="btn-primary wiz-btn" href="/gui/providers" title="Done - go to Providers">Done</a>{% else %}<a class="btn-primary wiz-btn" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}&amp;id={{ p.id }}" title="Done - choose models and your chat key">Done</a>{% endif %} <a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Add another provider">Add another</a></p>
   {% else %}
   <p class="wiz-actions"><a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Back to choose a provider">Back</a></p>
   {% endif %}
@@ -116,7 +137,7 @@
   {% endif %}
   {% endif %}
 
-  {% if step == 3 %}
+  {% if step == 3 && selected_kind != "custom" %}
   <h2>Models &amp; key</h2>
   {% if notice != "" %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
   {% if err_style != "" %}<p class="notice field-error" role="alert">{{ err_style }} — check the fields below and try again.</p>{% endif %}

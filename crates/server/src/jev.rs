@@ -819,6 +819,23 @@ impl JevModelTarget {
     }
 }
 
+/// #27: decision models (System One / Decisions API) accept no reasoning
+/// effort. Recognises the decision-model naming families and the JevBench
+/// decision-model catalogue; ordinary LLM fallbacks keep their effort.
+fn is_decision_model_id(model_id: &str) -> bool {
+    let key = crate::decision_models::normalize_benchmark_key(model_id);
+    if key.is_empty() {
+        return false;
+    }
+    key.starts_with("jev-")
+        || key.contains("decider")
+        || key.contains("decision")
+        || key == "openai-decisions"
+        || key == "span-02"
+        || key == "classify-1"
+        || crate::decision_models::benchmark_for(model_id).is_some()
+}
+
 /// Resolve saved `duskrouter.jevFallbacks` into callable targets in
 /// saved order, de-duplicated by `identity()` (first wins).
 ///
@@ -977,6 +994,8 @@ pub struct HttpJevClient {
     /// Last serving judge target (fallback failover descriptor).
     /// `Mutex<Option<JudgeServing>>` so `last_serving()` is a sync read.
     last_serving: Mutex<Option<JudgeServing>>,
+    /// Ordered outcome chain of the latest live judge walk (#32c).
+    last_chain: Mutex<Vec<String>>,
 }
 
 enum Role {
@@ -1023,6 +1042,7 @@ impl HttpJevClient {
             routing_idle_gate: Arc::new(AtomicBool::new(true)),
             routing_last_end: Arc::new(Mutex::new(Instant::now())),
             last_serving: Mutex::new(None),
+            last_chain: Mutex::new(Vec::new()),
         }
     }
 
@@ -1037,15 +1057,30 @@ impl HttpJevClient {
             .clone()
     }
 
-    fn note_serving(&self, serving: JudgeServing) {
+    /// Ordered outcomes of the latest live judge walk; empty until a
+    /// live walk runs and cleared with `last_serving` on all-fail.
+    pub fn last_chain(&self) -> Vec<String> {
+        self.last_chain
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn note_serving(&self, serving: JudgeServing, chain: Vec<String>) {
         if let Ok(mut g) = self.last_serving.lock() {
             *g = Some(serving);
+        }
+        if let Ok(mut g) = self.last_chain.lock() {
+            *g = chain;
         }
     }
 
     fn clear_serving(&self) {
         if let Ok(mut g) = self.last_serving.lock() {
             *g = None;
+        }
+        if let Ok(mut g) = self.last_chain.lock() {
+            g.clear();
         }
     }
 
@@ -1355,6 +1390,33 @@ impl HttpJevClient {
         }
     }
 
+    /// Short, sanitized failure class for the judge walk chain (#32c):
+    /// only HTTP status or known fixed classes, never URLs/bodies/keys.
+    fn chain_error_reason(reason: &str) -> String {
+        if let Some(code) = reason.strip_prefix("http ") {
+            if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+                return format!("http {code}");
+            }
+        }
+        match reason {
+            "transport error" | "non-json body" | "missing answers" | "invalid answer"
+            | "missing tier answer" | "struggle unavailable" => reason.to_string(),
+            _ => "error".to_string(),
+        }
+    }
+
+    fn push_chain_entry(chain: &mut Vec<String>, entry: String) {
+        if entry.len() <= 140 {
+            chain.push(entry);
+            return;
+        }
+        let mut cut = 140;
+        while cut > 0 && !entry.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        chain.push(entry[..cut].to_string());
+    }
+
     /// Leader work (B47): ONE POST carrying tier [+ struggle] questions
     /// in a single `{model,state,questions}` body (the Decisions API
     /// answers both per state). A missing/invalid half degrades only
@@ -1363,6 +1425,7 @@ impl HttpJevClient {
     async fn run_pair(&self, req: &JevRequest, start: Instant) -> TierVerdict {
         let latency = |start: Instant| start.elapsed().as_millis() as u64;
         self.note_routing_start();
+        self.clear_serving();
         let _permit = self.sem.acquire().await.ok();
         let deadline = Instant::now()
             + Duration::from_millis(self.timeout_ms.saturating_mul(2).max(self.timeout_ms));
@@ -1465,9 +1528,11 @@ impl HttpJevClient {
 
         let mut last_attempt_error: Option<String> = None;
         let mut last_serving_snapshot: Option<JudgeServing> = None;
+        let mut chain: Vec<String> = Vec::new();
         let mut served_verdict: Option<TierVerdict> = None;
         for target in walk_targets.iter() {
             if crate::rest::JEV_REST.is_resting(&target.rest_key) {
+                Self::push_chain_entry(&mut chain, format!("{} skipped (resting)", target.label));
                 continue;
             }
             let now = Instant::now();
@@ -1484,11 +1549,16 @@ impl HttpJevClient {
                 "state": shared_state,
                 "questions": questions,
             });
-            // I3: per-fallback reasoning effort, LLM fallbacks only —
+            // I3/#27: per-fallback reasoning effort, LLM fallbacks only —
             // never the primary, never the local-judge TorchCast shim
-            // (provider "shim" here; classifier protocol), and omitted
-            // entirely when unset.
-            if target.fallback && !target.reasoning.trim().is_empty() && target.provider != "shim" {
+            // (provider "shim" here; classifier protocol), never a
+            // decision model (no reasoning capability; System One /
+            // Decisions API), and omitted entirely when unset.
+            if target.fallback
+                && !target.reasoning.trim().is_empty()
+                && target.provider != "shim"
+                && !is_decision_model_id(&target.model)
+            {
                 attempt_body["reasoning_effort"] = json!(target.reasoning);
             }
             let res = tokio::time::timeout(
@@ -1529,13 +1599,14 @@ impl HttpJevClient {
                             None
                         };
                     crate::rest::JEV_REST.clear(&target.rest_key);
+                    Self::push_chain_entry(&mut chain, format!("{} answered", target.label));
                     let snapshot = JudgeServing {
                         provider: target.provider.clone(),
                         model: target.model.clone(),
                         label: target.label.clone(),
                         fallback: target.fallback,
                     };
-                    self.note_serving(snapshot.clone());
+                    self.note_serving(snapshot.clone(), std::mem::take(&mut chain));
                     last_serving_snapshot = Some(snapshot);
                     served_verdict = Some(TierVerdict {
                         tier: Some(p.tier),
@@ -1555,6 +1626,12 @@ impl HttpJevClient {
                         (None, Some(_)) => "invalid answer".to_string(),
                         (None, None) => "missing tier answer".to_string(),
                     };
+                    let entry = if reason == "timeout" {
+                        format!("{} timed out", target.label)
+                    } else {
+                        format!("{} failed ({})", target.label, Self::chain_error_reason(&reason))
+                    };
+                    Self::push_chain_entry(&mut chain, entry);
                     crate::rest::JEV_REST.mark_reason(&target.rest_key, &reason);
                     last_attempt_error = Some(reason);
                 }
@@ -3901,6 +3978,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn judge_walk_chain_records_resting_skip_and_fallback_answer() {
+        let primary = MockServer::start().await;
+        let fallback_srv = MockServer::start().await;
+        let primary_url = format!("{}/v1/systemone", primary.uri());
+        let fallback_url = format!("{}/v1/systemone", fallback_srv.uri());
+        mount_walk_ok(&fallback_srv, "MEDIUM").await;
+        let fb = walk_target(fallback_url, "chain-fb-a", "Fallback A", true);
+        let fb_identity = fb.identity();
+        let client = new_isolated(JevClientConfig {
+            url: primary_url.clone(),
+            model: "chain-rest-primary-a".to_string(),
+            timeout_ms: 1000,
+            fallbacks: vec![fb],
+            ..Default::default()
+        });
+        let primary_key = crate::rest::target_rest_key(&primary_url, "chain-rest-primary-a");
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+        crate::rest::JEV_REST.mark_reason(&primary_key, "rested by test");
+
+        let v = client.classify(walk_request("chain resting skip a")).await;
+        assert_eq!(v.source, JevSource::Server);
+        assert_eq!(client.last_serving().map(|s| s.label), Some("Fallback A".to_string()));
+        assert_eq!(
+            client.last_chain(),
+            vec!["chain-rest-primary-a skipped (resting)", "Fallback A answered"]
+        );
+        assert_eq!(primary.received_requests().await.unwrap().len(), 0, "resting primary not called");
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+    }
+
+    #[tokio::test]
+    async fn judge_walk_chain_records_sanitized_error_and_fallback_answer() {
+        let primary = MockServer::start().await;
+        let fallback_srv = MockServer::start().await;
+        let primary_url = format!("{}/v1/systemone", primary.uri());
+        let fallback_url = format!("{}/v1/systemone", fallback_srv.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("http://secret.example/sk-key"))
+            .mount(&primary)
+            .await;
+        mount_walk_ok(&fallback_srv, "COMPLEX").await;
+        let fb = walk_target(fallback_url, "chain-fb-b", "Fallback B", true);
+        let fb_identity = fb.identity();
+        let client = new_isolated(JevClientConfig {
+            url: primary_url.clone(),
+            model: "chain-fail-primary-b".to_string(),
+            timeout_ms: 1000,
+            fallbacks: vec![fb],
+            ..Default::default()
+        });
+        let primary_key = crate::rest::target_rest_key(&primary_url, "chain-fail-primary-b");
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+
+        let v = client.classify(walk_request("chain error b")).await;
+        assert_eq!(v.source, JevSource::Server);
+        let chain = client.last_chain();
+        assert_eq!(chain, vec!["chain-fail-primary-b failed (http 500)", "Fallback B answered"]);
+        assert!(chain.iter().all(|e| !e.contains("://") && e.len() <= 140));
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+    }
+
+    #[tokio::test]
+    async fn judge_walk_chain_records_timeout_and_fallback_answer() {
+        let primary = MockServer::start().await;
+        let fallback_srv = MockServer::start().await;
+        let primary_url = format!("{}/v1/systemone", primary.uri());
+        let fallback_url = format!("{}/v1/systemone", fallback_srv.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(400)).set_body_json(walk_verdict_json("MEDIUM")))
+            .mount(&primary)
+            .await;
+        mount_walk_ok(&fallback_srv, "MEDIUM").await;
+        let fb = walk_target(fallback_url, "chain-fb-t", "Fallback T", true);
+        let fb_identity = fb.identity();
+        let client = new_isolated(JevClientConfig {
+            url: primary_url.clone(),
+            model: "chain-timeout-primary-t".to_string(),
+            timeout_ms: 100,
+            fallbacks: vec![fb],
+            ..Default::default()
+        });
+        let primary_key = crate::rest::target_rest_key(&primary_url, "chain-timeout-primary-t");
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+
+        let v = client.classify(walk_request("chain timeout t")).await;
+        assert_eq!(v.source, JevSource::Server);
+        assert_eq!(client.last_chain(), vec!["chain-timeout-primary-t timed out", "Fallback T answered"]);
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+    }
+
+    #[tokio::test]
+    async fn judge_walk_chain_clears_on_all_fail() {
+        let primary = MockServer::start().await;
+        let fallback_srv = MockServer::start().await;
+        let primary_url = format!("{}/v1/systemone", primary.uri());
+        let fallback_url = format!("{}/v1/systemone", fallback_srv.uri());
+        for srv in [&primary, &fallback_srv] {
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(503))
+                .mount(srv)
+                .await;
+        }
+        let fb = walk_target(fallback_url, "chain-fb-c", "Fallback C", true);
+        let fb_identity = fb.identity();
+        let client = new_isolated(JevClientConfig {
+            url: primary_url.clone(),
+            model: "chain-allfail-primary-c".to_string(),
+            timeout_ms: 1000,
+            fallbacks: vec![fb],
+            ..Default::default()
+        });
+        let primary_key = crate::rest::target_rest_key(&primary_url, "chain-allfail-primary-c");
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+
+        let v = client.classify(walk_request("chain all fail c")).await;
+        assert_eq!(v.source, JevSource::Heuristic);
+        assert!(client.last_serving().is_none(), "all-fail clears serving");
+        assert!(client.last_chain().is_empty(), "all-fail clears chain");
+        crate::rest::JEV_REST.clear(&primary_key);
+        crate::rest::JEV_REST.clear(&fb_identity);
+    }
+
+    #[tokio::test]
     async fn judge_walk_sends_reasoning_effort_only_for_llm_fallbacks() {
         // I3: a fallback with non-empty reasoning gets
         // `reasoning_effort` in its attempt body; the local-judge
@@ -3957,6 +4167,64 @@ mod tests {
         // Empty reasoning: field omitted entirely.
         let (_, f) = run_walk("empty", JevProvider::OpenRouter, "").await;
         assert!(f.get("reasoning_effort").is_none(), "empty reasoning omits field: {f}");
+    }
+
+    #[tokio::test]
+    async fn judge_walk_omits_reasoning_for_decision_model_fallbacks() {
+        // Issue #27: decision models (System One / Decisions API) have no
+        // reasoning/effort capability. A decision-model fallback must never
+        // receive `reasoning_effort` (nor a nested `reasoning`) even when a
+        // legacy config carries one; LLM fallbacks keep the effort (pinned
+        // by the test above).
+        for (tag, provider, model) in [
+            ("or-decider", JevProvider::OpenRouter, "~perplexity/pplx-decider-latest"),
+            ("zen-jev", JevProvider::Custom, "jev-1.14"),
+            ("zen-gemini", JevProvider::Custom, "gemini-decision-2"),
+            ("local-torchcast", JevProvider::Shim, "torchcast-decision-4b-v1.3"),
+        ] {
+            let primary = MockServer::start().await;
+            let fallback_srv = MockServer::start().await;
+            let primary_url = format!("{}/v1/systemone", primary.uri());
+            let fallback_url = format!("{}/v1/systemone", fallback_srv.uri());
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("primary down"))
+                .mount(&primary)
+                .await;
+            mount_walk_ok(&fallback_srv, "COMPLEX").await;
+            let mut fb = walk_target(fallback_url, model, "Decision Judge", true);
+            fb.provider = provider;
+            fb.reasoning = "high".to_string();
+            let fb_identity = fb.identity();
+            let client = new_isolated(JevClientConfig {
+                url: primary_url.clone(),
+                model: "primary-model".to_string(),
+                timeout_ms: 1000,
+                fallbacks: vec![fb],
+                ..Default::default()
+            });
+            let primary_key = crate::rest::target_rest_key(&primary_url, "primary-model");
+            crate::rest::JEV_REST.clear(&primary_key);
+            crate::rest::JEV_REST.clear(&fb_identity);
+            let v = client
+                .classify(walk_request(&format!("Classify message:\ndecision reasoning {tag}")))
+                .await;
+            assert_eq!(v.source, JevSource::Server, "case {tag} fallback verdict: {:?}", v.error);
+            let fallback_reqs = fallback_srv.received_requests().await.unwrap();
+            assert_eq!(fallback_reqs.len(), 1, "case {tag} one fallback attempt");
+            let fallback_body: Value = serde_json::from_slice(&fallback_reqs[0].body).unwrap();
+            assert!(
+                fallback_body.get("reasoning_effort").is_none(),
+                "case {tag} decision model must not receive reasoning_effort: {fallback_body}"
+            );
+            assert!(
+                fallback_body.get("reasoning").is_none(),
+                "case {tag} decision model must not receive reasoning: {fallback_body}"
+            );
+            assert_eq!(fallback_body["model"], json!(model));
+            crate::rest::JEV_REST.clear(&primary_key);
+            crate::rest::JEV_REST.clear(&fb_identity);
+        }
     }
 
     #[tokio::test]

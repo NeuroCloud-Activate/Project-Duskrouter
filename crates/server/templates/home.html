@@ -39,8 +39,7 @@
     <h2>Your routers</h2>
     {% for r in routers %}
     <div class="tile router-row">
-      <h3>{{ r.name }}</h3>
-      <p class="muted"><span class="mode-chip">{{ r.mode_label }}</span></p>
+      <div class="router-row-head"><h3>{{ r.name }}</h3><span class="mode-chip">{{ r.mode_label }}</span></div>
       <p class="muted">{{ r.tiers_summary }}</p>
     </div>
     {% endfor %}

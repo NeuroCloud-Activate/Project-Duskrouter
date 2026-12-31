@@ -781,7 +781,7 @@ assert.equal(typeof core.drKeyInForm, "function", "crossform: drKeyInForm export
   const opts = core.modelSelectOptionsFor("prov/current-model", ["prov/a-model", "prov/current-model", "prov/a-model"]);
   assert.equal(opts.filter((o) => o.value === "prov/a-model").length, 1, "dedup catalog refs");
   assert.ok(opts.some((o) => o.value === "prov/current-model" && o.selected), "current always listed+selected");
-  assert.ok(opts.some((o) => o.value === "__custom__"), "custom sentinel present");
+  assert.ok(!opts.some((o) => o.value === "__custom__"), "custom sentinel removed from tier pickers");
   assert.equal(core.customModelVisible("__custom__"), true, "custom input shown only for sentinel");
   assert.equal(core.customModelVisible("prov/a-model"), false, "catalog pick hides custom input");
   const blank = core.modelSelectOptionsFor("", ["prov/a-model"]);
@@ -799,13 +799,13 @@ assert.equal(typeof core.drKeyInForm, "function", "crossform: drKeyInForm export
   assert.ok(g0 >= 0 && g1 > g0, "B5: group guard located");
   assert.ok(srcB1.slice(g0, g1).indexOf("select[name^='line.']") >= 0,
     "B5: group guard reads select[name^='line.'] values (cells are selects)");
-  assert.ok(srcB1.indexOf("customcell:") >= 0, "B1: tier actions handle customcell in page (typed entry persists, no blank-only submit)");
+  assert.ok(srcB1.indexOf("effort_") >= 0, "B1: tier actions renumber effort selects");
   const w0 = srcB1.indexOf("function wireModelSelects");
-  const w1 = srcB1.indexOf("function customModelVisible", w0);
+  const w1 = srcB1.indexOf("/* Model-picker combobox", w0);
   assert.ok(w0 >= 0 && w1 > w0, "B1: wireModelSelects located");
   const wireSeg = srcB1.slice(w0, w1);
-  assert.ok(wireSeg.indexOf('"Enter"') >= 0 && wireSeg.indexOf("commitCustom") >= 0 && wireSeg.indexOf('addEventListener("blur", commitCustom)') >= 0,
-    "B1: Enter in the custom box commits like blur");
+  assert.ok(wireSeg.indexOf("commitCustom") < 0 && wireSeg.indexOf("__custom__") < 0,
+    "B1: wireModelSelects no longer reveals/commits custom models (#23 removed)");
 }
 // --- Polish (2026-12-27): nav icons, judge card, snippet fallbacks ---
 {
@@ -944,7 +944,8 @@ assert.equal(typeof core.drKeyInForm, "function", "crossform: drKeyInForm export
   assert.ok(presetIdx >= 0 && /<details[^>]*judge-presets/.test(modelsPg.slice(Math.max(0, presetIdx - 120), presetIdx + 40)), "pg3: wait/jobs/fallback inside one collapsed details");
   assert.ok(modelsPg.indexOf('name="jev_timeout_ms"') > presetIdx && modelsPg.indexOf('name="jev_max_in_flight"') > presetIdx, "pg3: wait/jobs inside collapsed row");
 assert.ok(modelsPg.indexOf('name="jev_fallback_tier"') > modelsPg.indexOf("Automatic failover"), "pg3: fallback tier below automatic failover");
-  assert.ok(modelsPg.indexOf('name="judge_provider"') < presetIdx && modelsPg.indexOf('name="judge_model"') < presetIdx, "pg3: Provider and Model stay visible above collapsed row");
+  assert.ok(modelsPg.indexOf('name="judge_provider"') < 0, "pg3: judge provider dropdown removed (auto-screened model list)");
+  assert.ok(modelsPg.indexOf('name="judge_model"') >= 0 && modelsPg.indexOf('name="judge_model"') < presetIdx, "pg3: Model stays visible above collapsed row");
   assert.ok(guiRsPg.indexOf('"not responding"') < 0 && guiRsPg.indexOf('"Not reachable"') < 0, "pg3: duplicate unreachable wording gone from gui.rs");
   assert.ok(guiRsPg.indexOf("The judge is not responding.") >= 0, "pg3: one plain unreachable sentence in gui.rs");
   // 4. All rows closed by default; error/anchor opens; JS aids only.

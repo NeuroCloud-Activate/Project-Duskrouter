@@ -18,10 +18,10 @@
   }
 
   /* Local ACP one-click connect: "Connect" buttons (data-acp-connect =
-     "claude" | "antigravity") POST /api/acp/connect with
-     {"harness": "<kind>"}; status comes from GET /api/acp/harnesses
-     (kind "claude" | "antigravity"). JS-off pages still render the
-     server-detected status; the button is inert without JS. */
+     "antigravity" | "claude") POST /api/acp/connect with
+     {"harness": "<kind>"}; status comes from GET /api/acp/harnesses.
+     The wizard Claude card uses the browser sidecar flow below instead
+     (data-acp-connect stays for local harnesses such as Antigravity). */
   function acpConnect(kind) {
     return fetch("/api/acp/connect", {
       method: "POST",
@@ -51,9 +51,110 @@
         return data;
       });
   }
+  /* #18 browser Claude sign-in via the internal claude-sidecar service:
+     start -> show https link + code row -> finish posts the pasted code.
+     Status text is always written with textContent (never innerHTML). */
+  function sidecarPost(path, body) {
+    return fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "Accept": "application/json", "X-CSRF-Token": csrf },
+      body: JSON.stringify(body || {})
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (data) {
+        if (!r.ok) throw new Error((data && data.error) || ("Request failed (HTTP " + r.status + ")"));
+        return data;
+      });
+    });
+  }
+  function wireClaudeSidecar(scope) {
+    var root = scope || (typeof document !== "undefined" ? document : null);
+    if (!root || !root.querySelectorAll) return;
+    var boxes = [];
+    if (root.matches && root.matches("[data-claude-sidecar]")) boxes.push(root);
+    root.querySelectorAll("[data-claude-sidecar]").forEach(function (b) { boxes.push(b); });
+    boxes.forEach(function (box) {
+      if (!box || (box.dataset && box.dataset.sidecarWired)) return;
+      if (box.dataset) box.dataset.sidecarWired = "1";
+      var statusEl = box.querySelector("[data-sidecar-status]");
+      var startBtn = box.querySelector("[data-sidecar-start]");
+      var openLink = box.querySelector("[data-sidecar-open]");
+      var codeRow = box.querySelector("[data-sidecar-code-row]");
+      var codeInput = box.querySelector("[data-sidecar-code]");
+      var finishBtn = box.querySelector("[data-sidecar-finish]");
+      var abandonBtn = box.querySelector("[data-sidecar-abandon]");
+      function setStatus(text) { if (statusEl) statusEl.textContent = text; }
+      function setBusy(busy) {
+        [startBtn, finishBtn, abandonBtn].forEach(function (b) { if (b) b.disabled = busy; });
+      }
+      function resetFlow() {
+        if (codeRow) codeRow.hidden = true;
+        if (openLink) { openLink.hidden = true; openLink.setAttribute("href", "#"); }
+        if (codeInput) codeInput.value = "";
+        if (startBtn) startBtn.textContent = "Connect Claude in browser";
+      }
+      function renderStatus(data) {
+        if (data && data.logged_in === true) {
+          setStatus("Claude sidecar connected - ready to use.");
+          if (startBtn) startBtn.textContent = "Reconnect Claude";
+        } else {
+          setStatus("Not connected. Tap Connect Claude in browser.");
+        }
+      }
+      function refresh() {
+        return fetch("/gui/claude-sidecar/status", { credentials: "same-origin", headers: { "Accept": "application/json" } })
+          .then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (d) {
+              if (!r.ok) throw new Error((d && d.error) || ("Status failed (HTTP " + r.status + ")"));
+              return d;
+            });
+          })
+          .then(renderStatus)
+          .catch(function (e) { setStatus((e && e.message) || "Claude sidecar unavailable."); });
+      }
+      if (startBtn) startBtn.addEventListener("click", function () {
+        setBusy(true);
+        setStatus("Starting Claude sign-in...");
+        sidecarPost("/gui/claude-sidecar/login/start", {}).then(function (data) {
+          var url = data && data.url;
+          if (!url) throw new Error("No sign-in link returned.");
+          if (openLink) { openLink.setAttribute("href", url); openLink.hidden = false; }
+          if (codeRow) codeRow.hidden = false;
+          setStatus("Tap Open Claude sign-in, then paste the code below.");
+        }).catch(function (e) {
+          setStatus((e && e.message) || "Could not start Claude sign-in.");
+        }).then(function () { setBusy(false); });
+      });
+      if (finishBtn) finishBtn.addEventListener("click", function () {
+        var code = ((codeInput && codeInput.value) || "").trim();
+        if (!code) { setStatus("Paste the sign-in code first."); return; }
+        setBusy(true);
+        setStatus("Finishing Claude sign-in...");
+        sidecarPost("/gui/claude-sidecar/login/code", { code: code }).then(function (data) {
+          if (!data || data.logged_in !== true) throw new Error((data && data.error) || "Claude sign-in not confirmed.");
+          resetFlow();
+          setStatus("Claude connected and saved as a provider.");
+          if (startBtn) startBtn.textContent = "Reconnect Claude";
+        }).catch(function (e) {
+          setStatus((e && e.message) || "Claude sign-in failed.");
+        }).then(function () { setBusy(false); });
+      });
+      if (abandonBtn) abandonBtn.addEventListener("click", function () {
+        setBusy(true);
+        sidecarPost("/gui/claude-sidecar/login/abandon", {}).then(function () {
+          resetFlow();
+          setStatus("Claude sign-in cancelled.");
+        }).catch(function (e) {
+          setStatus((e && e.message) || "Could not cancel Claude sign-in.");
+        }).then(function () { setBusy(false); });
+      });
+      refresh();
+    });
+  }
+  if (isNode) { Object.assign(module.exports, { wireClaudeSidecar: wireClaudeSidecar }); }
   function wireAcpConnect(scope) {
-    var root = scope || document;
-    if (!root.querySelectorAll) return;
+    var root = scope || (typeof document !== "undefined" ? document : null);
+    if (!root || !root.querySelectorAll) return;
     root.querySelectorAll("[data-acp-connect]").forEach(function (btn) {
       if (btn.dataset && btn.dataset.acpWired) return;
       if (btn.dataset) btn.dataset.acpWired = "1";
@@ -68,6 +169,7 @@
         }).then(function () { btn.disabled = false; });
       });
     });
+    wireClaudeSidecar(root);
   }
 
   /* Providers status poll: while the Providers page stays open, refresh
@@ -109,6 +211,88 @@
     // same document; a full unload clears timers anyway).
     window.addEventListener("beforeunload", function () { if (timer) clearInterval(timer); });
   }
+
+  function showProviderTestError(form, msg) {
+    var card = form.closest ? form.closest("details.provider-details") : null;
+    var out = card && card.querySelector("[data-test-result]");
+    if (out) {
+      out.className = "field-error";
+      out.setAttribute("role", "alert");
+      out.textContent = msg;
+      out.hidden = false;
+    }
+    announce(msg);
+  }
+
+  /* #17: provider Test button posts via fetch and updates the tested card
+     in place — no reload, no scroll reset, other cards untouched. */
+  function wireProviderTest(scope) {
+    var root = scope || document;
+    if (!root.querySelectorAll) return;
+    root.querySelectorAll("form.test-form").forEach(function (form) {
+      if ((form.getAttribute("action") || "") !== "/gui/providers/test") return;
+      if (form.dataset && form.dataset.testWired) return;
+      if (form.dataset) form.dataset.testWired = "1";
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        var btn = form.querySelector("button[type='submit']") || form.querySelector("button");
+        if (btn && btn.disabled) return;
+        if (btn) btn.disabled = true;
+        var body = new URLSearchParams(new FormData(form)).toString();
+        fetch(form.getAttribute("action") || "/gui/providers/test", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "X-CSRF-Token": csrf,
+            "X-Requested-With": "XMLHttpRequest"
+          },
+          body: body
+        }).then(function (r) {
+          var status = r.status || 0;
+          var httpOk = r.ok !== undefined ? r.ok : (status ? (status >= 200 && status < 300) : true);
+          return r.json().then(function (data) {
+            return { ok: httpOk, status: status, data: data, parseFailed: false };
+          }, function () {
+            return { ok: httpOk, status: status, data: null, parseFailed: true };
+          });
+        }).then(function (res) {
+          var data = res.data;
+          if (res.parseFailed) {
+            showProviderTestError(form, res.ok ? "Test failed: invalid response from server" : ("Test failed (HTTP " + (res.status || 0) + ")"));
+            return;
+          }
+          if (!data || (res.ok === false && !data.result)) {
+            showProviderTestError(form, !data ? "Test failed: empty response" : ((data.error && data.error.message) || ("Test failed (HTTP " + (res.status || 0) + ")")));
+            return;
+          }
+          var card = form.closest ? form.closest("details.provider-details") : null;
+          var out = card && card.querySelector("[data-test-result]");
+          if (out) {
+            out.className = data.ok ? "test-ok" : "field-error";
+            out.setAttribute("role", data.ok ? "status" : "alert");
+            out.textContent = data.result || "";
+            out.hidden = false;
+          }
+          if (card && data.ready_label !== undefined) {
+            var st = card.querySelector(".row-status");
+            if (st) st.textContent = (data.ready_label || "") + (data.summary_usage_label ? " · " + data.summary_usage_label : "");
+          }
+          announce((data.ok ? "Test passed: " : "Test failed: ") + (data.result || ""));
+        }).catch(function (err) {
+          showProviderTestError(form, "Test failed: " + (err && err.message ? err.message : "network error"));
+        }).then(function () { if (btn) btn.disabled = false; });
+      });
+    });
+  }
+  if (!isNode) {
+    document.addEventListener("DOMContentLoaded", function () { wireProviderTest(document); });
+    document.addEventListener("htmx:afterSwap", function (ev) {
+      wireProviderTest((ev.detail && ev.detail.target) || document);
+    });
+  }
+  if (isNode) { Object.assign(module.exports, { wireProviderTest: wireProviderTest }); }
 
   // Task 12: refresh each tier's model-count summary in place from
   // autosave reply summaries; never reloads or collapses open cards.
@@ -295,8 +479,18 @@ function currentRouterKey() {
   var bootRouter = boot && boot.selectedRouter;
   return bootRouter ? String(bootRouter) : "";
 }
+function wireRouterPicker() {
+  if (isNode) return;
+  var picker = document.getElementById("router-picker");
+  if (!picker || picker.getAttribute("data-router-picker-wired") === "1") return;
+  picker.setAttribute("data-router-picker-wired", "1");
+  picker.addEventListener("change", function () {
+    if (picker.value) window.location.assign(picker.value);
+  });
+}
 function wireRouterRows(scope) {
   if (isNode) return;
+  wireRouterPicker();
   var root = scope || document;
   if (!root.querySelectorAll) return;
   var routerKey = currentRouterKey();
@@ -724,7 +918,7 @@ function judgeFallbackReasoning(value) {
 function judgeFallbackNormalize(list) {
   if (!Array.isArray(list)) return [];
   return list.filter(function (e) { return e && String(e.provider || "").trim() && String(e.model || "").trim(); }).map(function (e) {
-    return { provider: String(e.provider), model: String(e.model), name: String(e.name || ""), reasoning: judgeFallbackReasoning(e.reasoning) };
+    return { provider: String(e.provider), model: String(e.model), name: String(e.name || "") };
   });
 }
 function judgeFallbackLabel(entry) {
@@ -748,7 +942,7 @@ function judgeFallbackFromOption(value) {
   var provider = value.slice(0, at);
   var model = value.slice(at + 1);
   if (!provider.trim() || !model.trim()) return null;
-  return { provider: provider, model: model, name: "", reasoning: "" };
+  return { provider: provider, model: model, name: "" };
 }
 function judgeFallbackMove(list, index, dir) {
   var src = Array.isArray(list) ? list.slice() : [];
@@ -814,10 +1008,10 @@ function wireJudgeFallbacks(scope) {
     } catch (e) { return []; }
   }
   function activePair() {
-    var provSel = document.getElementById("judge-provider-sel");
     var modelSel = document.getElementById("judge-model-sel");
-    var ap = provSel ? provSel.value : "";
-    var prov = ap === "openrouter" ? "openrouter" : "local-judge";
+    var opt = modelSel && modelSel.options ? modelSel.options[modelSel.selectedIndex] : null;
+    var dprov = opt && opt.getAttribute ? (opt.getAttribute("data-provider") || "") : "";
+    var prov = dprov === "openrouter" ? "openrouter" : "local-judge";
     return { provider: prov, model: modelSel ? modelSel.value : "" };
   }
   function writeList(list) {
@@ -852,21 +1046,6 @@ function wireJudgeFallbacks(scope) {
         li.appendChild(document.createTextNode(" "));
         li.appendChild(mod);
         li.appendChild(document.createTextNode(" "));
-        var rlab = document.createElement("label");
-        rlab.textContent = "Reasoning ";
-        var rsel = document.createElement("select");
-        rsel.className = "judge-fallback-reasoning";
-        rsel.setAttribute("data-fallback-reasoning", "");
-        rsel.setAttribute("aria-label", "Reasoning for fallback " + label);
-        ["", "low", "medium", "high", "xhigh", "max"].forEach(function (v) {
-          var o = document.createElement("option");
-          o.value = v;
-          o.textContent = v === "" ? "Default" : v;
-          if (judgeFallbackReasoning(entry.reasoning) === v) o.selected = true;
-          rsel.appendChild(o);
-        });
-        rlab.appendChild(rsel);
-        li.appendChild(rlab);
         var up = document.createElement("button");
         up.type = "button";
         up.className = "btn-icon";
@@ -923,25 +1102,6 @@ function wireJudgeFallbacks(scope) {
       addSel.value = "";
     });
   }
-  form.addEventListener("change", function reasoningChange(ev) {
-    var sel = ev.target && ev.target.closest ? ev.target.closest("[data-fallback-reasoning]") : null;
-    if (!sel) return;
-    var lstElR = form.querySelector("#judge-fallback-list");
-    if (!lstElR || !lstElR.contains(sel)) return;
-    var liveHiddenR = form.querySelector("#judge-fallbacks-json");
-    if (!liveHiddenR) return;
-    var rowsR = Array.prototype.slice.call(lstElR.querySelectorAll(".judge-fallback-row"));
-    var rowR = sel.closest ? sel.closest(".judge-fallback-row") : null;
-    var idxR = rowR ? rowsR.indexOf(rowR) : -1;
-    if (idxR < 0) return;
-    var listR;
-    try { listR = judgeFallbackNormalize(JSON.parse(liveHiddenR.value || "[]")); } catch (e) { listR = []; }
-    if (idxR >= listR.length) return;
-    listR[idxR] = { provider: listR[idxR].provider, model: listR[idxR].model, name: listR[idxR].name, reasoning: judgeFallbackReasoning(sel.value) };
-    liveHiddenR.value = JSON.stringify(listR);
-    liveHiddenR.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-
   // Delegated row clicks: guard on the (persistent) form so repeated
   // wiring cannot stack listeners; the handler reads the current
   // hidden input + list live from the DOM on each click, so it stays
@@ -1007,21 +1167,6 @@ function wireJudgeFallbacks(scope) {
           li.appendChild(document.createTextNode(" "));
           li.appendChild(modEl);
           li.appendChild(document.createTextNode(" "));
-          var rlabEl = document.createElement("label");
-          rlabEl.textContent = "Reasoning ";
-          var rselEl = document.createElement("select");
-          rselEl.className = "judge-fallback-reasoning";
-          rselEl.setAttribute("data-fallback-reasoning", "");
-          rselEl.setAttribute("aria-label", "Reasoning for fallback " + label);
-          ["", "low", "medium", "high", "xhigh", "max"].forEach(function (v) {
-            var o = document.createElement("option");
-            o.value = v;
-            o.textContent = v === "" ? "Default" : v;
-            if (judgeFallbackReasoning(entry.reasoning) === v) o.selected = true;
-            rselEl.appendChild(o);
-          });
-          rlabEl.appendChild(rselEl);
-          li.appendChild(rlabEl);
           var upEl = document.createElement("button");
           upEl.type = "button"; upEl.className = "btn-icon";
           upEl.setAttribute("data-fallback-move", "up");
@@ -1227,9 +1372,8 @@ function wireJudgePick() {
     var form = document.getElementById("judge-pick-form");
     if (!form || form.getAttribute("data-judge-pick-wired") === "1") return;
     form.setAttribute("data-judge-pick-wired", "1");
-    var provSel = document.getElementById("judge-provider-sel");
     var modelSel = document.getElementById("judge-model-sel");
-    if (!provSel || !modelSel) return;
+    if (!modelSel) return;
     var opts = [];
     try {
       var el = form.querySelector("[data-judge-options]");
@@ -1238,60 +1382,46 @@ function wireJudgePick() {
     var zdrMap = {};
     (opts || []).forEach(function (o) { if (o && o.value) zdrMap[o.value] = !!o.zdrPrivate; });
     var zdrOnlyCb = form.querySelector("[data-zdr-only]");
-    function syncFromProvider() {
-      var p = provSel.value;
-      var allowed = judgeModelsForProvider(opts, p);
+    function syncZdr() {
       var zdrOnly = zdrOnlyCb ? !!zdrOnlyCb.checked : false;
       Array.prototype.forEach.call(modelSel.options, function (o) {
-        var providerOk = allowed.indexOf(o.value) !== -1;
         var domPrivate = o.getAttribute && o.getAttribute("data-zdr-private") === "1";
         var priv = domPrivate || !!zdrMap[o.value];
-        o.hidden = !providerOk || (zdrOnly && !priv && o.value !== modelSel.value);
+        o.hidden = zdrOnly && !priv && o.value !== modelSel.value;
       });
-      if (!allowed.length) {
-        // No offered model for this provider: clear the stale selection
-        // (it would 422) and disable until a provider with models is picked.
-        modelSel.value = "";
-        modelSel.disabled = true;
-      } else {
-        modelSel.disabled = false;
-        if (allowed.indexOf(modelSel.value) === -1) {
-          modelSel.value = allowed[0];
-        }
-      }
-      modelSel.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    function syncFromModel() {
-      var p = judgeProviderForModel(opts, modelSel.value);
-      if (p && provSel.value !== p) {
-        provSel.value = p;
-        syncFromProvider();
-      }
-    }
-    provSel.addEventListener("change", syncFromProvider);
-    modelSel.addEventListener("change", syncFromModel);
-    if (zdrOnlyCb) zdrOnlyCb.addEventListener("change", syncFromProvider);
-    syncFromProvider();
+    modelSel.addEventListener("change", syncZdr);
+    if (zdrOnlyCb) zdrOnlyCb.addEventListener("change", syncZdr);
+    syncZdr();
   }
 
   function wireNewKeyDone() {
+    // #20: Done is a plain link to the keys list; only legacy buttons hide the box.
     var done = document.getElementById("new-key-done");
-    if (done) done.addEventListener("click", function () {
+    if (!done || done.tagName === "A") return;
+    done.addEventListener("click", function () {
       var box = document.querySelector(".new-key-box");
       if (box) box.remove();
     });
   }
 
-  // Owner pick-list: show the typed box only for a brand-new owner.
-  // No-JS fallback keeps the box visible (see app.css noscript rule).
+  // #20: choosing an owner account presets the Profile picker to that
+  // user's profile (data-profile on the option; empty = leave as is).
   function wireOwnerNew() {
     var sel = document.getElementById("owner-select");
-    var wrap = document.getElementById("owner-new-wrap");
-    if (!sel || !wrap) return;
-    function sync() { wrap.hidden = sel.value !== "__new__"; }
-    sel.addEventListener("change", sync);
-    sync();
+    if (!sel) return;
+    var prof = document.querySelector('#create-key-form select[name="profile"]');
+    if (!prof) return;
+    sel.addEventListener("change", function () {
+      var opt = sel.options[sel.selectedIndex];
+      var want = opt ? (opt.getAttribute("data-profile") || "") : "";
+      if (!want) return;
+      for (var i = 0; i < prof.options.length; i++) {
+        if (String(prof.options[i].value).toLowerCase() === want.toLowerCase()) { prof.selectedIndex = i; return; }
+      }
+    });
   }
+  if (isNode) { Object.assign(module.exports, { wireOwnerNew: wireOwnerNew, wireNewKeyDone: wireNewKeyDone }); }
 
   // Spend-cap period/basis matter only when a cap is chosen; no-JS
   // keeps both fields visible and submits the same defaults.
@@ -2293,7 +2423,6 @@ function autosaveRun(formArg, q, opts) {
         if (!t.name) return;
         if (t.tagName === "SELECT" && t.value === "__custom__") return;
         if (t.type === "password") return; // never auto-save a secret while typing
-        if (t.hasAttribute && t.hasAttribute("data-zdr-only")) return; // I6: view-only, never autosave
         if (t.tagName === "SELECT" || t.type === "checkbox" || t.type === "radio") schedule(true);
         else if (delayedCommit) schedule(true); // change/blur alone commits
         else schedule(false);
@@ -2689,6 +2818,11 @@ function autosaveRun(formArg, q, opts) {
     return tierOpValue("customcell", tier, idx, cellIdx);
   }
 
+  function effortFieldName(tier, idx, cellIdx) {
+    return "effort_" + tier + "_" + idx + "_" + cellIdx;
+  }
+  if (isNode) { Object.assign(module.exports, { effortFieldName: effortFieldName }); }
+
   function tierNameOf(row) {
     if (!row || !row.closest) return "";
     var card = row.closest("[data-tier]");
@@ -2925,13 +3059,9 @@ function autosaveRun(formArg, q, opts) {
       rem.forEach(function (b, ci) {
         b.setAttribute("value", tierOpValue("removecell", t2, idx, ci));
       });
-      r.querySelectorAll("input[name^='cell_custom_']").forEach(function (inp) {
-        var m = String(inp.name || "").match(/^cell_custom_([^_]+)_\d+_(-?\d+)$/);
-        if (m) inp.name = cellCustomInputName(t2, idx, m[2]);
-      });
-      r.querySelectorAll("button[name='op'][value^='customcell:']").forEach(function (b) {
-        var parts = String(b.getAttribute("value") || "").split(":");
-        if (parts.length === 4) b.setAttribute("value", customcellOpValue(t2, idx, parts[3]));
+      r.querySelectorAll("select[name^='effort_'], input[name^='effort_']").forEach(function (f) {
+        var m = String(f.name || "").match(/^effort_[A-Z]+_\d+_(-?\d+)$/);
+        if (m) f.name = effortFieldName(t2, idx, m[1]);
       });
       r.querySelectorAll("button[name='op'][value^='addcell:']").forEach(function (b) {
         b.setAttribute("value", tierOpValue("addcell", t2, idx));
@@ -2988,48 +3118,6 @@ function autosaveRun(formArg, q, opts) {
     document.querySelectorAll("select.model-select").forEach(function (sel) {
       if (sel.getAttribute("data-model-wired")) return;
       sel.setAttribute("data-model-wired", "1");
-      sel.addEventListener("change", function () {
-        // routers2: "__custom__" only reveals the typed box — autosaving
-        // now would post the sentinel (dropped server-side) and re-render
-        // without the box. The typed value commits on blur (combo input).
-        // Non-custom picks save via the form change listener (schedule(true));
-        // calling autosaveFormNow here too posted a duplicate save.
-        if (sel.value === "__custom__") return;
-      });
-      sel.addEventListener("change", function () {
-        var host = sel.closest(".cell-chip") || sel.closest("label") || sel.parentNode;
-        var inp = host ? host.querySelector("input[type='text']") : null;
-        if (inp) inp.hidden = sel.value !== "__custom__";
-        // routers2: typed custom ref commits into this select's value
-        // on blur (the input is nameless; the select carries the name).
-        if (inp && !inp.getAttribute("data-custom-wired")) {
-          inp.setAttribute("data-custom-wired", "1");
-          // shortcut: form-level handlers skip this box (see
-          // data-custom-model-input guards) so commitCustom is the
-          // only save path; dedupe makes Enter-then-blur one POST.
-          inp.setAttribute("data-custom-model-input", "1");
-          function commitCustom() {
-            var v = (inp.value || "").trim();
-            if (!v) return;
-            if (inp.getAttribute("data-custom-last") === v) return;
-            if (!Array.from(sel.options).some(function (o) { return o.value === v; })) {
-              var opt = document.createElement("option");
-              opt.value = v; opt.textContent = v;
-              sel.appendChild(opt);
-            }
-            sel.value = v;
-            inp.setAttribute("data-custom-last", v);
-            var comboSearch = sel.closest(".model-combo") ? sel.closest(".model-combo").querySelector(".model-combo-input") : null;
-            if (comboSearch) comboSearch.value = modelOptionLabel(modelSelectOptions(sel), sel.value);
-            var f = sel.closest("form[data-autosave]");
-            if (f) autosaveFormNow(f);
-          }
-          inp.addEventListener("blur", commitCustom);
-          inp.addEventListener("keydown", function (ev) {
-            if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); commitCustom(); }
-          });
-        }
-      });
     });
   }
 
@@ -3336,7 +3424,6 @@ function autosaveRun(formArg, q, opts) {
     if (!current) add("__none__", "blank");
     add(current, "current");
     (catalogRefs || []).forEach(function (r) { add(r, "catalog"); });
-    add("__custom__", "custom");
     if (!current) out.forEach(function (o) { o.selected = o.value === "__none__"; });
     else if (!out.some(function (o) { return o.selected; }) && out.length) {
       var first = out.filter(function (o) { return o.kind !== "custom"; })[0];
@@ -3873,6 +3960,66 @@ function formatNumThreshold(n) {
     return rows.filter(function (r) { return rowPasses(r.values, r.display, f, columns); });
   }
 
+  // --- #7 active-filter chips (pure, node-tested) ---------------------
+  // One chip per active filter: search box, select/text, min/max
+  // threshold, date window or each picked tag. Unknown columns keep a
+  // stable fallback label so an active filter is never hidden.
+  function gridFilterChips(filters, columns) {
+    var f = filters || {};
+    var cols = columns || [];
+    var out = [];
+    function labelOf(i) {
+      var c = cols[i];
+      return (c && c.label) || ("Column " + i);
+    }
+    var q = (f.search == null ? "" : String(f.search)).trim();
+    if (q) out.push({ kind: "search", col: -1, text: "Search: " + q });
+    Object.keys(f.select || {}).forEach(function (k) {
+      var v = f.select[k];
+      if (v == null || v === "") return;
+      out.push({ kind: "select", col: Number(k), text: labelOf(Number(k)) + ": " + v });
+    });
+    Object.keys(f.min || {}).forEach(function (k) {
+      var n = parseNum(f.min[k]);
+      if (n == null) return;
+      out.push({ kind: "min", col: Number(k), text: labelOf(Number(k)) + " \u2265 " + formatNumThreshold(n) });
+    });
+    Object.keys(f.max || {}).forEach(function (k) {
+      var n = parseNum(f.max[k]);
+      if (n == null) return;
+      out.push({ kind: "max", col: Number(k), text: labelOf(Number(k)) + " \u2264 " + formatNumThreshold(n) });
+    });
+    Object.keys(f.date || {}).forEach(function (k) {
+      var raw = f.date[k];
+      if (raw == null || raw === "" || raw === "0") return;
+      var lab = DATE_KIND_LABELS[Number(raw)] || String(raw);
+      out.push({ kind: "date", col: Number(k), text: labelOf(Number(k)) + ": " + lab });
+    });
+    Object.keys(f.tags || {}).forEach(function (k) {
+      (f.tags[k] || []).forEach(function (v) {
+        if (v == null || String(v).trim() === "") return;
+        out.push({ kind: "tags", col: Number(k), text: labelOf(Number(k)) + ": " + v });
+      });
+    });
+    return out;
+  }
+
+  // Pure: clearing filters resets the filters bag and leaves sort/open
+  // state to the caller (sort stays as chosen).
+  function clearGridFilters(state) {
+    if (state) state.filters = {};
+    return state ? state.filters : {};
+  }
+
+  // Node tests (models-grid.test.cjs) load the pure helpers via a vm
+  // slice before the module.exports literal at the bottom.
+  if (isNode) {
+    Object.assign(module.exports, {
+      gridFilterChips: gridFilterChips,
+      clearGridFilters: clearGridFilters,
+    });
+  }
+
   var gridStates = {}; // per table id: {sortCol, sortDir, filters, openKey}
 
   function gridState(id) {
@@ -3933,11 +4080,21 @@ function formatNumThreshold(n) {
 
   function readRow(row) {
     var cells = Array.prototype.slice.call(row.querySelectorAll(":scope > td"));
-    var values = cells.map(function (td) {
-      var ds = td.getAttribute("data-sort");
-      return ds != null ? ds : td.textContent.trim();
+    // #6: the model cell carries the disclosure button and badges, not
+    // part of the model name — strip them so filter options and search
+    // values read the plain model name.
+    var display = cells.map(function (td, i) {
+      if (i !== 0) return td.textContent.trim();
+      var clone = td.cloneNode(true);
+      clone.querySelectorAll("details, form, button, summary, .tag-free").forEach(function (n) {
+        if (n.parentNode) n.parentNode.removeChild(n);
+      });
+      return clone.textContent.trim();
     });
-    var display = cells.map(function (td) { return td.textContent.trim(); });
+    var values = cells.map(function (td, i) {
+      var ds = td.getAttribute("data-sort");
+      return ds != null ? ds : display[i];
+    });
     // D4: the pinned first column is capped with ellipsis; keep the
     // full text reachable via title (the detail row also carries it).
     if (cells.length && display[0]) cells[0].setAttribute("title", display[0]);
@@ -4267,8 +4424,13 @@ function formatNumThreshold(n) {
     table.setAttribute("data-grid-wired", "1");
     table.classList.add("is-grid");
     var wrap = table.closest(".grid-wrap") || table.parentElement;
-    var isScrollGrid = !!(table.closest && table.closest("[data-grid-scroll]"));
     var id = table.id || "";
+    // #6: Models behaves as a normal collapsible grid even though its
+    // wrapper keeps the pinned data-grid-scroll marker; the wrapper gets
+    // a class so CSS drops the phone scroll-grid rules for this table.
+    var collapsibleGrid = id === "grid-models";
+    var isScrollGrid = !collapsibleGrid && !!(table.closest && table.closest("[data-grid-scroll]"));
+    if (collapsibleGrid && wrap && wrap.classList) wrap.classList.add("grid-wrap-collapsible");
     if (!id) { id = "grid-" + Math.random().toString(36).slice(2, 8); table.id = id; }
 
     // ":scope >" everywhere below: a row's nested <table class="mini">
@@ -4283,17 +4445,21 @@ function formatNumThreshold(n) {
       };
     });
 
-    // Nested <details> open-state memory (2026-12-28): showDetail()
-    // reclones the server's per-row <details> into the expanded row on
-    // every render and used to force the clone closed, so a panel the
-    // user opened shut itself on sort/filter/htmx refresh while the
-    // row stayed open. Remember each nested panel's open state by its
-    // position in the row (the same index the clone uses); generic
-    // for every nested <details> a grid row carries, not just Usage.
+    // #6/#33: live per-row disclosures (Usage, Advertise) are MOVED into
+    // the expanded row instead of cloned, so their autosave listeners and
+    // open state survive; restored to their home cell when the row
+    // closes. Any other grid's nested <details> uses the same move path.
+    var movedDetails = [];
+    // Open state remembered per (row key, column, details index) so a
+    // server swap that replaces the row HTML still restores a panel the
+    // user left open while the row stayed expanded.
     var nestedOpen = {};
-    function nestedKey(colIdx, el) {
-      var ds = el && el.querySelectorAll ? el.querySelectorAll("details") : null;
-      return "c" + colIdx + ":" + (ds ? ds.length : 0);
+    function restoreMovedDetails() {
+      movedDetails.forEach(function (m) {
+        if (m.marker && m.marker.parentNode) m.marker.parentNode.replaceChild(m.node, m.marker);
+        else if (m.home && m.node.parentNode !== m.home) m.home.appendChild(m.node);
+      });
+      movedDetails = [];
     }
     function hideDetailCols() {
       if (isScrollGrid) return;
@@ -4468,6 +4634,7 @@ function formatNumThreshold(n) {
       // Re-read the live tbody: a whole-table htmx swap replaces
       // the table, but this closure's tbody may be stale if the
       // table element itself was replaced under us.
+      restoreMovedDetails();
       var liveTbody = table.querySelector(":scope > tbody") || tbody;
       if (liveTbody !== tbody) {
         tbody = liveTbody;
@@ -4503,11 +4670,72 @@ function formatNumThreshold(n) {
       } else {
         detailRow.hidden = true;
       }
+      all.forEach(function (r) {
+        if (!r.el || !r.el.querySelector) return;
+        var btn = r.el.querySelector(".row-menu-btn");
+        if (!btn) return;
+        var shown = !detailRow.hidden && state.openKey === r.key && visible.indexOf(r) >= 0;
+        btn.setAttribute("aria-expanded", shown ? "true" : "false");
+      });
+      renderActiveFilters(visible.length, all.length);
       var panel = wrap && wrap.parentNode ? wrap.parentNode.querySelector(':scope > [data-grid-toolbar][data-grid-for="' + id + '"] [data-grid-filters]') : null;
       var focusBeforeRebuild = gridFocusKeyOf(document.activeElement);
       populateFilterOptions(table, panel, cols, all);
       restoreGridFocus(wrap && wrap.parentNode, focusBeforeRebuild && focusBeforeRebuild.id === id ? focusBeforeRebuild : null);
       syncSortButtons(table, state);
+    }
+
+    // #7: chips + row count + Clear filters above the grid table. The
+    // bar is a sibling right before .grid-wrap and is re-populated from
+    // gridState on every render (safe across htmx swaps).
+    function clearAllGridFilters() {
+      clearGridFilters(state);
+      var se = document.querySelector('[data-grid-search][data-grid-for="' + id + '"]');
+      if (se) se.value = "";
+      var pn = wrap && wrap.parentNode ? wrap.parentNode.querySelector(':scope > [data-grid-toolbar][data-grid-for="' + id + '"] [data-grid-filters]') : null;
+      if (pn) {
+        pn.querySelectorAll("select").forEach(function (s) { s.value = ""; });
+        pn.querySelectorAll("input[type='checkbox'][data-grid-tag]").forEach(function (c) { c.checked = false; });
+      }
+      render();
+      if (se && se.focus) { try { se.focus(); } catch (e) {} }
+    }
+    function renderActiveFilters(visibleCount, totalCount) {
+      if (!wrap || !wrap.parentNode) return;
+      var bar = wrap.parentNode.querySelector(':scope > [data-grid-active-filters="' + id + '"]');
+      if (!bar) {
+        bar = document.createElement("div");
+        bar.className = "grid-active-filters";
+        bar.setAttribute("data-grid-active-filters", id);
+        bar.setAttribute("role", "status");
+        bar.hidden = true;
+        var clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "btn-secondary grid-clear-filters";
+        clearBtn.textContent = "Clear filters";
+        clearBtn.addEventListener("click", clearAllGridFilters);
+        bar.__gridClearBtn = clearBtn;
+        wrap.parentNode.insertBefore(bar, wrap);
+      }
+      var chips = gridFilterChips(state.filters, cols);
+      if (!chips.length) {
+        bar.hidden = true;
+        bar.textContent = "";
+        return;
+      }
+      bar.textContent = "";
+      chips.forEach(function (c) {
+        var chip = document.createElement("span");
+        chip.className = "grid-filter-chip";
+        chip.textContent = c.text;
+        bar.appendChild(chip);
+      });
+      var cnt = document.createElement("span");
+      cnt.className = "grid-filter-count";
+      cnt.textContent = "Showing " + visibleCount + " of " + totalCount + " rows";
+      bar.appendChild(cnt);
+      if (bar.__gridClearBtn) bar.appendChild(bar.__gridClearBtn);
+      bar.hidden = false;
     }
 
     function columnVisibleInRow(r, i) {
@@ -4527,19 +4755,26 @@ function formatNumThreshold(n) {
     }
 
     function showDetail(r) {
+      restoreMovedDetails();
       var parts = [];
       var rich = [];
       // Every column not visible in the row at the current width
       // appears, labelled, here (blank values read "—").
       cols.forEach(function (col, i) {
         var tds = r.el.querySelectorAll(":scope > td");
-        var nested = tds[i] && tds[i].querySelector("details");
+        var nestedList = tds[i] ? Array.prototype.slice.call(tds[i].querySelectorAll("details")) : [];
         var include = col.detail || !columnVisibleInRow(r, i);
-        // Interactive per-row disclosures (e.g. model Usage details)
-        // live inside hidden detail columns: carry the live element
-        // into the expanded row instead of flattening it to "Usage".
-        if (nested && include) rich.push({ label: col.label, node: nested, key: nestedKey(i, tds[i]) });
-        else if (include) parts.push({ label: col.label, value: r.display[i] || "—" });
+        // #6: interactive per-row disclosures (model Usage, Advertise)
+        // live inside hidden detail columns: MOVE the live elements into
+        // the expanded row (never clone) so their listeners/open state
+        // survive; restoreMovedDetails puts them back on close.
+        if (nestedList.length && include) {
+          nestedList.forEach(function (node, j) {
+            rich.push({ label: col.label, node: node, col: i, j: j, showLabel: j === 0 });
+          });
+        } else if (include) {
+          parts.push({ label: col.label, value: r.display[i] || "—" });
+        }
       });
       detailCell.textContent = "";
       // One "Label: value" per line (sv-2026-12-28): a single joined
@@ -4559,25 +4794,37 @@ function formatNumThreshold(n) {
       rich.forEach(function (item) {
         var blk = document.createElement("div");
         blk.className = "grid-detail-block";
-        var lbl = document.createElement("span");
-        lbl.className = "grid-detail-label";
-        lbl.textContent = item.label + ": ";
-        blk.appendChild(lbl);
-        var clone = item.node.cloneNode(true);
-        clone.hidden = false;
-        // Keep the user's nested-panel state across re-renders: the
-        // clone above always carries the server's open attribute
-        // (closed), so restore the remembered state when present.
-        clone.open = nestedOpen[item.key] != null ? !!nestedOpen[item.key] : !!item.node.open;
-        clone.addEventListener("toggle", function () {
-          nestedOpen[item.key] = clone.open;
-        });
-        blk.appendChild(clone);
+        if (item.showLabel) {
+          var lbl = document.createElement("span");
+          lbl.className = "grid-detail-label";
+          lbl.textContent = item.label + ": ";
+          blk.appendChild(lbl);
+        }
+        var node = item.node;
+        var home = node.parentNode;
+        var nk = r.key + "|c" + item.col + "|" + item.j;
+        // Keep the user's nested-panel state across renders/swaps: the
+        // remembered open state wins when present.
+        if (nestedOpen[nk] != null) node.open = !!nestedOpen[nk];
+        if (!node.__gridNestedWired) {
+          node.__gridNestedWired = true;
+          node.addEventListener("toggle", function () {
+            if (node.__gridNestedKey) nestedOpen[node.__gridNestedKey] = node.open;
+          });
+        }
+        node.__gridNestedKey = nk;
+        if (home) {
+          var marker = document.createComment("grid-detail-home");
+          home.insertBefore(marker, node);
+          movedDetails.push({ node: node, home: home, marker: marker });
+        }
+        node.hidden = false;
+        blk.appendChild(node);
         detailCell.appendChild(blk);
       });
       detailRow.hidden = parts.length === 0 && rich.length === 0;
       detailRow.classList.toggle("is-open", parts.length > 0 || rich.length > 0);
-      if (parts.length) {
+      if (parts.length || rich.length) {
         var idx = Array.prototype.indexOf.call(tbody.children, r.el);
         if (idx >= 0 && tbody.children[idx + 1] !== detailRow) {
           tbody.insertBefore(detailRow, tbody.children[idx + 1] || null);

@@ -559,7 +559,9 @@ fn provider_json(state: &crate::AppState, id: &str, conn: &Value) -> Value {
     out
 }
 
-/// Tier/route locations referencing provider `id` (`"id/model"` refs).
+/// Config locations referencing provider `id` (`"id/model"` refs).
+/// Same traversal and `connections` skip as `prune_connection_refs` so
+/// the 409 guard and force-prune agree on nested `/duskrouter` tiers.
 fn referencing(config: &Value, id: &str) -> Vec<String> {
     let mut hits = Vec::new();
     let needle = format!("{id}/");
@@ -567,7 +569,8 @@ fn referencing(config: &Value, id: &str) -> Vec<String> {
         match v {
             Value::Array(arr) => {
                 for (i, item) in arr.iter().enumerate() {
-                    walk(item, needle, id, &format!("{at}[{i}]"), hits);
+                    let path = if at.is_empty() { format!("[{i}]") } else { format!("{at}[{i}]") };
+                    walk(item, needle, id, &path, hits);
                 }
             }
             Value::Object(obj) => {
@@ -576,7 +579,11 @@ fn referencing(config: &Value, id: &str) -> Vec<String> {
                     return;
                 }
                 for (k, val) in obj {
-                    walk(val, needle, id, &format!("{at}.{k}"), hits);
+                    if k == "connections" {
+                        continue;
+                    }
+                    let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                    walk(val, needle, id, &path, hits);
                 }
             }
             Value::String(s) => {
@@ -589,15 +596,141 @@ fn referencing(config: &Value, id: &str) -> Vec<String> {
             _ => {}
         }
     }
-    if let Some(auto) = config.get("auto") {
-        walk(auto, &needle, id, "auto", &mut hits);
-    }
-    if let Some(routes) = config.get("routes") {
-        walk(routes, &needle, id, "routes", &mut hits);
-    }
+    walk(config, &needle, id, "", &mut hits);
     hits.sort();
     hits.dedup();
     hits
+}
+
+fn is_ref_to_connection(v: &Value, conn_id: &str) -> bool {
+    match v {
+        Value::String(s) => s
+            .strip_prefix(conn_id)
+            .is_some_and(|rest| rest.starts_with('/')),
+        Value::Object(o) => o.get("provider").and_then(Value::as_str) == Some(conn_id),
+        _ => false,
+    }
+}
+
+/// Remove every string/object model reference to `conn_id` from the config
+/// document (tier arrays, router tiers, object refs, audio chains, scalar
+/// trial/baseline refs). Unrelated refs and `#effort` suffixes stay intact.
+pub fn prune_connection_refs(doc: &mut Value, conn_id: &str) -> usize {
+    fn prune(v: &mut Value, conn_id: &str) -> usize {
+        match v {
+            Value::Array(arr) => {
+                let before = arr.len();
+                arr.retain(|item| !is_ref_to_connection(item, conn_id));
+                let mut removed = before - arr.len();
+                for item in arr.iter_mut() {
+                    removed += prune(item, conn_id);
+                }
+                removed
+            }
+            Value::Object(obj) => {
+                let mut removed = 0;
+                let keys: Vec<String> = obj.keys().cloned().collect();
+                for k in keys {
+                    // Never touch the connection map itself.
+                    if k == "connections" {
+                        continue;
+                    }
+                    if obj.get(&k).is_some_and(|val| is_ref_to_connection(val, conn_id)) {
+                        obj.remove(&k);
+                        removed += 1;
+                        continue;
+                    }
+                    if let Some(val) = obj.get_mut(&k) {
+                        removed += prune(val, conn_id);
+                    }
+                }
+                removed
+            }
+            _ => 0,
+        }
+    }
+    prune(doc, conn_id)
+}
+
+/// Remove bare tier refs no remaining connection or share group serves
+/// (#24): bare grouped keys cannot be healed by the router save path once
+/// their last serving provider is force-deleted.
+pub(crate) fn prune_unserved_bare_refs(
+    doc: &mut Value,
+    by_conn: &std::collections::BTreeMap<String, Vec<String>>,
+) -> usize {
+    if by_conn.is_empty() {
+        return 0;
+    }
+    let serving: std::collections::BTreeSet<String> = by_conn
+        .values()
+        .flatten()
+        .map(|m| config_store::normalized_model_key(m))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let live_groups: std::collections::BTreeSet<String> =
+        crate::grouping::grouped_key_set(doc, by_conn)
+            .into_iter()
+            .filter(|k| {
+                crate::grouping::grouped_members(doc, by_conn, k)
+                    .is_some_and(|m| !m.is_empty())
+            })
+            .collect();
+    fn prune_router(
+        serving: &std::collections::BTreeSet<String>,
+        live_groups: &std::collections::BTreeSet<String>,
+        router: &mut Map<String, Value>,
+    ) -> usize {
+        let Some(tiers) = router.get_mut("tiers").and_then(Value::as_object_mut) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for ladder in tiers.values_mut() {
+            if let Some(items) = ladder.as_array_mut() {
+                let before = items.len();
+                items.retain(|item| {
+                    let Some(r) = autorouter_core_impl::config::parse_ref_value(item) else {
+                        return true;
+                    };
+                    if !r.provider.is_empty() {
+                        return true;
+                    }
+                    let key = config_store::normalized_model_key(&r.model);
+                    !key.is_empty() && (serving.contains(&key) || live_groups.contains(&key))
+                });
+                removed += before - items.len();
+            }
+        }
+        removed
+    }
+    fn prune_routers(
+        serving: &std::collections::BTreeSet<String>,
+        live_groups: &std::collections::BTreeSet<String>,
+        parent: &mut Map<String, Value>,
+    ) -> usize {
+        let mut removed = 0;
+        if let Some(routers) = parent.get_mut("routers").and_then(Value::as_object_mut) {
+            for router in routers.values_mut() {
+                if let Some(obj) = router.as_object_mut() {
+                    removed += prune_router(serving, live_groups, obj);
+                }
+            }
+        }
+        removed
+    }
+    let mut removed = 0;
+    if let Some(auto) = doc.get_mut("auto").and_then(Value::as_object_mut) {
+        removed += prune_router(&serving, &live_groups, auto);
+        removed += prune_routers(&serving, &live_groups, auto);
+    }
+    if let Some(dr) = doc.get_mut("duskrouter").and_then(Value::as_object_mut) {
+        if let Some(auto) = dr.get_mut("auto").and_then(Value::as_object_mut) {
+            removed += prune_router(&serving, &live_groups, auto);
+            removed += prune_routers(&serving, &live_groups, auto);
+        }
+        removed += prune_routers(&serving, &live_groups, dr);
+    }
+    removed
 }
 
 // -------------------------------------------------------------- providers
@@ -1377,10 +1510,60 @@ pub async fn delete_provider(
         }
     }
     conns.remove(&id);
-    if let Err(resp) = persist_connections(&state, &conns) {
+    let mut doc = config.as_ref().clone();
+    if let Some(d) = doc.get_mut("duskrouter").and_then(Value::as_object_mut) {
+        d.insert("connections".to_string(), Value::Object(conns.clone()));
+    }
+    let _pruned = prune_connection_refs(&mut doc, &id);
+    // #24: bare grouped keys left behind by force-delete cannot be healed
+    // on router save; prune those no remaining connection serves.
+    if force {
+        let mut by_conn: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (cid, cfg) in &conns {
+            match cfg.get("models") {
+                Some(Value::Array(list)) => {
+                    for m in list.iter().filter_map(Value::as_str) {
+                        if !m.trim().is_empty() {
+                            by_conn.entry(cid.clone()).or_default().push(m.to_string());
+                        }
+                    }
+                }
+                Some(Value::String(s)) => {
+                    for m in s.split(|c: char| c == ',' || c == '\n' || c == '\r') {
+                        let m = m.trim();
+                        if !m.is_empty() {
+                            by_conn.entry(cid.clone()).or_default().push(m.to_string());
+                        }
+                    }
+                }
+                Some(Value::Object(map)) => {
+                    for m in map.keys() {
+                        if !m.trim().is_empty() {
+                            by_conn.entry(cid.clone()).or_default().push(m.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = svc(&state) {
+            for cid in conns.keys() {
+                if let Ok(rows) = s.store().catalog_rows_for_conn(cid) {
+                    for row in rows {
+                        if !row.model.is_empty() && crate::catalog::direct_row_ok(&row) {
+                            by_conn.entry(cid.clone()).or_default().push(row.model);
+                        }
+                    }
+                }
+            }
+        }
+        let _bare_pruned = prune_unserved_bare_refs(&mut doc, &by_conn);
+    }
+    if let Err(resp) = persist_doc_value(&state, &doc) {
         return resp;
     }
     if let Some(s) = svc(&state) {
+        let _ = s.store().clear_catalog_for_removed(&[id.clone()]);
         let _ = s.set_provider_key(&id, None);
         let _ = s.set_provider_key(&crate::connections::usage_key_id(&id), None);
         let _ = s.set_provider_key(&crate::connections::usage_refresh_key_id(&id), None);
@@ -1393,18 +1576,21 @@ pub async fn delete_provider(
 // ---------------------------------------------------------------- catalog
 
 fn catalog_row_json(row: &crate::store::CatalogRow) -> Value {
-    let zdr_private = row
+    let caps: Value = row
         .caps_extra_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|c| c.get("zdrPrivate").and_then(Value::as_bool))
-        .unwrap_or(false);
+        .unwrap_or_else(|| json!({}));
+    let zdr_private = caps.get("zdrPrivate").and_then(Value::as_bool).unwrap_or(false);
     json!({
         "conn": row.conn,
         "model": row.model,
         "contextWindow": row.context_window,
         "maxOutputTokens": row.max_output_tokens,
         "supportsVision": row.supports_vision,
+        "supportsDocument": row.supports_document,
+        "supportsAudio": row.supports_audio,
+        "supportsVideo": row.supports_video,
         "supportsTools": row.supports_tools,
         "supportsReasoning": row.supports_reasoning,
         "supportsEffortParam": row.supports_effort_param,
@@ -1413,6 +1599,13 @@ fn catalog_row_json(row: &crate::store::CatalogRow) -> Value {
         // Same gate routing uses, so the tier picker never offers a refused model.
         "eligible": crate::catalog::direct_row_ok(row),
         "zdrPrivate": zdr_private,
+        "effortVariants": crate::catalog::caps_effort_variants(&caps),
+        "zenRestricted": crate::catalog::zen_row_restricted(&caps),
+        "pricingLabel": crate::catalog::pricing_label_for_caps(&caps),
+        "priceBasis": crate::catalog::pricing_basis_for_caps(&caps),
+        "audioKind": caps.get("audioKind").and_then(Value::as_str),
+        "inputModalities": crate::catalog::caps_string_array(&caps, "inputModalities"),
+        "outputModalities": crate::catalog::caps_string_array(&caps, "outputModalities"),
         "inputPerM": row.input_per_m,
         "outputPerM": row.output_per_m,
         "cachedInputPerM": row.cached_input_per_m,
@@ -1436,6 +1629,48 @@ mod zdr_csv_tests {
         assert_eq!(catalog_row_json(&row)["zdrPrivate"], false);
         row.caps_extra_json = None;
         assert_eq!(catalog_row_json(&row)["zdrPrivate"], false);
+    }
+
+    #[test]
+    fn catalog_row_json_exposes_modalities_audio_pricing_and_zen_restricted() {
+        let mut row = crate::store::CatalogRow::default();
+        row.conn = "zen".to_string();
+        row.model = "paid-chat".to_string();
+        row.supports_document = Some(true);
+        row.supports_audio = Some(true);
+        row.supports_video = Some(false);
+        row.caps_extra_json = Some(serde_json::json!({
+            "zdrPrivate": false,
+            "eligible": true,
+            "api": "chat-completions",
+            "audioKind": "speech",
+            "inputModalities": ["text", "audio"],
+            "outputModalities": ["speech"],
+            "effortVariants": ["low", "medium", "high"],
+            "pricing": {"basis": "request", "requestUsd": 0.1},
+            "zenRequiresBalance": true
+        }).to_string());
+        let v = catalog_row_json(&row);
+        assert_eq!(v["supportsDocument"], true);
+        assert_eq!(v["supportsAudio"], true);
+        assert_eq!(v["supportsVideo"], false);
+        assert_eq!(v["audioKind"], "speech");
+        assert_eq!(v["inputModalities"], serde_json::json!(["text", "audio"]));
+        assert_eq!(v["outputModalities"], serde_json::json!(["speech"]));
+        assert_eq!(v["effortVariants"], serde_json::json!(["low", "medium", "high"]));
+        assert_eq!(v["priceBasis"], "request");
+        assert_eq!(v["pricingLabel"], "$0.10 / request");
+        assert_eq!(v["zenRestricted"], true, "unentitled non-free zen row flagged");
+        assert_eq!(v["eligible"], false, "restricted zen row not eligible");
+        // Free zen row / non-zen row stay unrestricted.
+        row.caps_extra_json = Some(serde_json::json!({
+            "zdrPrivate": false, "eligible": true, "api": "chat-completions",
+            "pricing": {"basis": "dynamic"}, "zenRequiresBalance": false
+        }).to_string());
+        let v2 = catalog_row_json(&row);
+        assert_eq!(v2["zenRestricted"], false);
+        assert_eq!(v2["priceBasis"], "dynamic");
+        assert_eq!(v2["pricingLabel"], "dynamic");
     }
 
     #[test]
@@ -7782,6 +8017,162 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         assert!(!body["referencing"].as_array().unwrap().is_empty(), "{body}");
 
         handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_provider_force_prunes_router_refs_for_deleted_connection() {
+        let (_dir, state, master) = authed_state();
+        let state = state.with_config_value(json!({
+            "duskrouter": {
+                "connections": {
+                    "claude": {"type": "anthropic", "baseUrl": "https://api.anthropic.com"},
+                    "other": {"type": "openrouter", "baseUrl": "https://openrouter.ai/api/v1"}
+                },
+                "routers": {
+                    "named": {"tiers": {"SIMPLE": ["claude/x#high", "other/keep"]}}
+                },
+                "audio": {"speech": ["claude/x", "other/keep"]}
+            },
+            "auto": {
+                "mode": "enforce",
+                "tiers": {
+                    "SIMPLE": ["claude/x", "other/keep", {"provider": "claude", "model": "y"}, {"provider": "other", "model": "z"}],
+                    "MEDIUM": ["other/keep"],
+                    "COMPLEX": ["other/keep"],
+                    "REASONING": ["other/keep"]
+                },
+                "router": {"trial": {"candidate": "claude/x"}},
+                "routers": {
+                    "r1": {"tiers": {
+                        "SIMPLE": ["claude/x", "other/keep"],
+                        "MEDIUM": ["claude/x", "other/keep"],
+                        "COMPLEX": ["claude/x", "other/keep"],
+                        "REASONING": ["claude/x", "other/keep"]
+                    }}
+                }
+            }
+        }));
+        let (base, handle) = spawn(state.clone()).await;
+        let cli = client();
+        let resp = cli
+            .delete(format!("{base}/api/providers/claude?force=true"))
+            .bearer_auth(&master)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "force delete ok: {}", resp.text().await.unwrap_or_default());
+        let cfg = state.config_value();
+        let s = cfg.to_string();
+        assert!(!s.contains("claude/x"), "deleted connection refs pruned everywhere: {s}");
+        assert!(!s.contains("\"provider\":\"claude\""), "object-form refs pruned: {s}");
+        assert!(s.contains("other/keep"), "unrelated refs preserved: {s}");
+        assert!(s.contains("\"model\":\"z\""), "unrelated object ref preserved: {s}");
+        assert_eq!(
+            cfg["auto"]["tiers"]["SIMPLE"],
+            json!([{"provider": "other", "model": "keep"}, {"provider": "other", "model": "z"}])
+        );
+        assert_eq!(cfg["duskrouter"]["routers"]["named"]["tiers"]["SIMPLE"], json!(["other/keep"]));
+        assert_eq!(cfg["duskrouter"]["audio"]["speech"], json!(["other/keep"]));
+        handle.abort();
+    }
+
+    #[test]
+    fn referencing_detects_nested_duskrouter_paths() {
+        let doc = json!({
+            "duskrouter": {
+                "connections": {"el": {"type": "elevenlabs"}},
+                "routers": {"named": {"tiers": {"SIMPLE": ["el/tts-1"]}}},
+                "auto": {"tiers": {"SIMPLE": ["el/tts-1"]}},
+                "routes": [{"provider": "el", "model": "tts-1"}]
+            },
+            "auto": {"tiers": {"SIMPLE": ["other/keep", {"provider": "el", "model": "x"}]}}
+        });
+        let hits = referencing(&doc, "el");
+        for prefix in ["duskrouter.routers", "duskrouter.auto", "duskrouter.routes", "auto"] {
+            assert!(hits.iter().any(|h| h.starts_with(prefix)), "missing {prefix} in {hits:?}");
+        }
+        let mut pruned = doc.clone();
+        assert!(prune_connection_refs(&mut pruned, "el") >= hits.len());
+        assert!(referencing(&pruned, "el").is_empty(), "prune and referencing must agree: {pruned}");
+        assert!(pruned.to_string().contains("other/keep"));
+
+        let clean = json!({
+            "duskrouter": {
+                "connections": {"el": {"type": "elevenlabs"}},
+                "routers": {"named": {"tiers": {"SIMPLE": ["el_other/keep", "other/model"]}}}
+            }
+        });
+        assert!(referencing(&clean, "el").is_empty(), "unrelated prefix is not a ref");
+    }
+
+    #[test]
+    fn prune_unserved_bare_refs_keeps_served_grouped_and_qualified_refs() {
+        use std::collections::BTreeMap;
+        let mut doc = json!({
+            "duskrouter": {
+                "connections": {"left": {"type": "openai"}},
+                "grouping": {"autoGroup": true, "includeProviders": ["rem1", "rem2"]},
+                "routers": {"named": {"tiers": {"SIMPLE": ["model-a", "model-b", "share", "other/model-a"]}}}
+            },
+            "auto": {
+                "tiers": {"SIMPLE": ["model-a", "model-b", "share", {"provider": "other", "model": "model-a"}]},
+                "routers": {"r1": {"tiers": {"SIMPLE": ["model-a#high", "model-b", "share"]}}}
+            }
+        });
+        // `left` is gone; `rem1`/`rem2` still serve `model-b`, and their
+        // `share-free`/`share-20261230` models form the grouped key `share`.
+        // `model-a` has no remaining server.
+        let by_conn = BTreeMap::from([
+            ("rem1".to_string(), vec!["model-b".to_string(), "share-free".to_string()]),
+            ("rem2".to_string(), vec!["share-20261230".to_string()]),
+        ]);
+        let removed = prune_unserved_bare_refs(&mut doc, &by_conn);
+        assert_eq!(removed, 3, "two auto tier bare refs and one router tier bare ref removed");
+        assert_eq!(
+            doc["duskrouter"]["routers"]["named"]["tiers"]["SIMPLE"],
+            json!(["model-b", "share", "other/model-a"]),
+            "bare unserved ref dropped; served, grouped and qualified refs kept"
+        );
+        assert_eq!(
+            doc["auto"]["tiers"]["SIMPLE"],
+            json!(["model-b", "share", {"provider": "other", "model": "model-a"}])
+        );
+        assert_eq!(
+            doc["auto"]["routers"]["r1"]["tiers"]["SIMPLE"],
+            json!(["model-b", "share"])
+        );
+    }
+
+    #[test]
+    fn prune_unserved_bare_refs_empty_by_conn_is_noop() {
+        use std::collections::BTreeMap;
+        let mut doc = json!({
+            "auto": {
+                "tiers": {"SIMPLE": ["model-a", "model-b#high"]},
+                "routers": {"r1": {"tiers": {"SIMPLE": ["model-a", "model-b"]}}}
+            },
+            "duskrouter": {
+                "routers": {"named": {"tiers": {"SIMPLE": ["model-a", "other/model-b"]}}}
+            }
+        });
+        let before = doc.clone();
+        assert_eq!(prune_unserved_bare_refs(&mut doc, &BTreeMap::new()), 0);
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn prune_unserved_bare_refs_keeps_served_variant_refs() {
+        use std::collections::BTreeMap;
+        let mut doc = json!({
+            "auto": {
+                "tiers": {"SIMPLE": ["model-a#high", "model-b#high"]},
+                "routers": {"r1": {"tiers": {"SIMPLE": ["model-a#high", "model-b#high"]}}}
+            }
+        });
+        let by_conn = BTreeMap::from([("rem1".to_string(), vec!["model-a".to_string()])]);
+        assert_eq!(prune_unserved_bare_refs(&mut doc, &by_conn), 2);
+        assert_eq!(doc["auto"]["tiers"]["SIMPLE"], json!(["model-a#high"]));
+        assert_eq!(doc["auto"]["routers"]["r1"]["tiers"]["SIMPLE"], json!(["model-a#high"]));
     }
 
     #[test]

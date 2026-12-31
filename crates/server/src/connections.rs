@@ -310,7 +310,13 @@ pub fn connection_defaults(id: &str, kind: &ConnectionKind) -> ConnectionConfig 
             Some("https://opencode.ai/zen/go/v1/usage".to_string()),
             "authorization",
         ),
-        ConnectionKind::OpenCodeZen => (join("/v1/models"), None, None, None, "authorization"),
+        ConnectionKind::OpenCodeZen => (
+            join("/v1/models"),
+            None,
+            Some(join("/v1/models")),
+            Some("https://opencode.ai/console/api/v1/models".to_string()),
+            "authorization",
+        ),
         ConnectionKind::Anthropic => (join("/v1/models"), None, None, None, "x-api-key"),
         // OAuth usage meter is an absolute URL (ignores the pasted base):
         // only a login token with `user:profile` scope can read it.
@@ -342,7 +348,7 @@ pub fn connection_defaults(id: &str, kind: &ConnectionKind) -> ConnectionConfig 
             None,
             "authorization",
         ),
-        ConnectionKind::ElevenLabs => (join("/models"), None, None, None, "xi-api-key"),
+        ConnectionKind::ElevenLabs => (join("/models"), None, Some(join("/user/subscription")), None, "xi-api-key"),
         // Command Code: {base}/models, no meter, Bearer auth.
         ConnectionKind::CommandCode => (join("/models"), None, None, None, "authorization"),
         ConnectionKind::OpenDesign => (join("/models"), None, None, None, "authorization"),
@@ -395,6 +401,8 @@ pub fn with_base_url(mut cfg: ConnectionConfig, base_url: &str) -> ConnectionCon
         }
         ConnectionKind::OpenCodeZen => {
             cfg.models_url = format!("{base}/v1/models");
+            cfg.meter_url = Some(format!("{base}/v1/models"));
+            cfg.meter_fallback_url = Some("https://opencode.ai/console/api/v1/models".to_string());
         }
         ConnectionKind::Anthropic => {
             cfg.models_url = format!("{base}/v1/models");
@@ -411,6 +419,9 @@ pub fn with_base_url(mut cfg: ConnectionConfig, base_url: &str) -> ConnectionCon
         }
         ConnectionKind::OpenRouter => {
             cfg.meter_url = Some(format!("{base}/key"));
+        }
+        ConnectionKind::ElevenLabs => {
+            cfg.meter_url = Some(format!("{base}/user/subscription"));
         }
         _ => {}
     }
@@ -1466,6 +1477,51 @@ pub fn go_usage_windows(conn: &str, payload: &Value, fetched_ms: i64) -> Vec<All
     out
 }
 
+/// OpenCode Zen PAYG entitlement from the authenticated `{data:[...]}`
+/// models listing: any paid model (`cost.text.{input,output}.price > 0`)
+/// means the workspace has PAYG credit. Never call this with a keyless
+/// public listing. Errors on a structurally missing `data` array so the
+/// caller keeps its last fresh cache row.
+pub fn zen_balance_windows(
+    conn: &str,
+    payload: &Value,
+    fetched_ms: i64,
+) -> Result<Vec<AllowanceRow>, String> {
+    let data = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "zen models payload missing data array".to_string())?;
+    let price = |node: &Value, side: &str| -> f64 {
+        let raw = node.pointer(&format!("/cost/text/{side}/price"));
+        match raw {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+            Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+            _ => 0.0,
+        }
+    };
+    let mut paid_model_count = 0usize;
+    for m in data {
+        if price(m, "input") > 0.0 || price(m, "output") > 0.0 {
+            paid_model_count += 1;
+        }
+    }
+    let payg_entitled = paid_model_count > 0;
+    let raw = serde_json::json!({
+        "payg_entitled": payg_entitled,
+        "paid_model_count": paid_model_count,
+        "fetched_ms": fetched_ms,
+    });
+    Ok(vec![AllowanceRow {
+        conn: conn.to_string(),
+        window: "zen_balance".to_string(),
+        used_pct: None,
+        remaining_pct: Some(if payg_entitled { 1.0 } else { 0.0 }),
+        reset_ms: None,
+        fetched_ms: Some(fetched_ms),
+        raw_json: Some(raw.to_string()),
+    }])
+}
+
 /// Claude OAuth usage payload (`GET /api/oauth/usage`) -> allowance
 /// rows. `five_hour`/`seven_day` map to `5h`/`weekly`; the per-model
 /// weekly sub-limits keep `weekly-sonnet`/`weekly-opus` names — they
@@ -1571,6 +1627,56 @@ pub fn openrouter_credits_windows(conn: &str, payload: &Value, fetched_ms: i64) 
         reset_ms: None,
         fetched_ms: Some(fetched_ms),
         raw_json: Some(Value::Object(raw).to_string()),
+    }]
+}
+
+/// ElevenLabs `GET /v1/user/subscription` -> one `credits` allowance
+/// window (`remaining_pct` is a 0..=1 fraction, same scale as the other
+/// meter windows). An unknown/zero `character_limit` yields no row.
+pub fn elevenlabs_subscription_windows(
+    conn: &str,
+    payload: &Value,
+    fetched_ms: i64,
+) -> Vec<AllowanceRow> {
+    let (Some(used), Some(limit)) = (
+        payload.get("character_count").and_then(go_number),
+        payload.get("character_limit").and_then(go_number),
+    ) else {
+        return Vec::new();
+    };
+    if !used.is_finite() || !limit.is_finite() || limit <= 0.0 {
+        return Vec::new();
+    }
+    let remaining_pct = ((limit - used) / limit).clamp(0.0, 1.0);
+    let resets_ms = payload
+        .get("next_character_count_reset_unix")
+        .and_then(go_number)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 1000.0) as i64);
+    let fee_usd = payload
+        .get("next_invoice")
+        .and_then(|v| v.get("amount_due_cents"))
+        .and_then(go_number)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v / 100.0);
+    let mut raw = serde_json::json!({"character_limit": limit, "character_count": used});
+    if let Some(tier) = payload.get("tier").and_then(Value::as_str) {
+        raw["tier"] = serde_json::json!(tier);
+    }
+    if let Some(f) = fee_usd {
+        raw["fee_usd"] = serde_json::json!(f);
+    }
+    if let Some(ms) = resets_ms {
+        raw["resets_ms"] = serde_json::json!(ms);
+    }
+    vec![AllowanceRow {
+        conn: conn.to_string(),
+        window: "credits".to_string(),
+        used_pct: None,
+        remaining_pct: Some(remaining_pct),
+        reset_ms: resets_ms,
+        fetched_ms: Some(fetched_ms),
+        raw_json: serde_json::to_string(&raw).ok(),
     }]
 }
 
@@ -2133,7 +2239,15 @@ mod tests {
         assert_eq!(go.auth_header, "authorization");
         let zen = connection_defaults("opencode", &ConnectionKind::OpenCodeZen);
         assert_eq!(zen.base_url, "https://opencode.ai/inference");
-        assert_eq!(zen.meter_url, None, "Zen has no meter");
+        assert_eq!(
+            zen.meter_url.as_deref(),
+            Some("https://opencode.ai/inference/v1/models"),
+            "Zen entitlement meter is the authenticated models list"
+        );
+        assert_eq!(
+            zen.meter_fallback_url.as_deref(),
+            Some("https://opencode.ai/console/api/v1/models")
+        );
         let cu = connection_defaults("custom-gw", &ConnectionKind::Custom);
         assert_eq!(cu.base_url, "");
         assert_eq!(cu.models_url, "/models");
@@ -2516,6 +2630,10 @@ mod tests {
         let go = with_base_url(connection_defaults("x", &ConnectionKind::OpenCodeGo), "https://opencode.ai/zen/go/v1");
         assert_eq!(go.base_url, "https://opencode.ai/zen/go");
         assert_eq!(go.meter_url.as_deref(), Some("https://opencode.ai/zen/go/v1/usage"));
+        // Zen entitlement meter rebases onto the supplied base.
+        let zen = with_base_url(connection_defaults("x", &ConnectionKind::OpenCodeZen), "https://opencode.ai/inference/v1/");
+        assert_eq!(zen.meter_url.as_deref(), Some("https://opencode.ai/inference/v1/models"));
+        assert_eq!(zen.meter_fallback_url.as_deref(), Some("https://opencode.ai/console/api/v1/models"));
         // Kinds whose defaults already end in /v1 keep it: no extra
         // /v1 appended there, and the pasted value is stored verbatim.
         let or = with_base_url(connection_defaults("x", &ConnectionKind::OpenRouter), "https://openrouter.ai/api/v1");
@@ -2731,13 +2849,44 @@ mod tests {
         assert_eq!(c.base_url, "https://api.elevenlabs.io/v1");
         assert_eq!(c.models_url, "https://api.elevenlabs.io/v1/models");
         assert_eq!(c.auth_header, "xi-api-key");
-        assert_eq!(c.meter_url, None);
+        assert_eq!(c.meter_url, Some("https://api.elevenlabs.io/v1/user/subscription".to_string()));
         // Audio-only: never advertised as a chat dialect default.
         assert_eq!(ConnectionKind::ElevenLabs.default_api(), "audio");
         // Rebased onto a pasted /v1 base: the suffix is kept, no /v1/v1.
         let rebased = with_base_url(c, "https://api.elevenlabs.io/v1");
         assert_eq!(rebased.base_url, "https://api.elevenlabs.io/v1");
         assert_eq!(rebased.models_url, "https://api.elevenlabs.io/v1/models");
+        assert_eq!(rebased.meter_url, Some("https://api.elevenlabs.io/v1/user/subscription".to_string()));
+    }
+
+    #[test]
+    fn elevenlabs_subscription_windows_parse_documented_shape() {
+        let payload = serde_json::json!({
+            "tier": "free", "character_count": 2500, "character_limit": 10000,
+            "next_character_count_reset_unix": 1800000000,
+            "next_invoice": {"amount_due_cents": 0}
+        });
+        let rows = elevenlabs_subscription_windows("el", &payload, 42);
+        assert_eq!(rows.len(), 1, "rows: {rows:?}");
+        assert_eq!(rows[0].window, "credits");
+        assert_eq!(rows[0].remaining_pct, Some(0.75));
+        assert_eq!(rows[0].reset_ms, Some(1_800_000_000_000));
+        assert_eq!(rows[0].fetched_ms, Some(42));
+        let raw: Value = serde_json::from_str(rows[0].raw_json.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["character_limit"], json!(10000.0));
+        assert_eq!(raw["character_count"], json!(2500.0));
+        assert_eq!(raw["tier"], json!("free"));
+        assert_eq!(raw["fee_usd"], json!(0.0));
+        assert_eq!(raw["resets_ms"], json!(1_800_000_000_000i64));
+
+        // Missing/zero limit is unknown, never a bogus exhausted row.
+        assert!(elevenlabs_subscription_windows("el", &json!({"character_count": 5}), 42).is_empty());
+        assert!(elevenlabs_subscription_windows("el", &json!({"character_count": 5, "character_limit": 0}), 42).is_empty());
+        // No next_invoice: no fabricated fee.
+        let rows2 = elevenlabs_subscription_windows("el", &json!({"character_count": 1, "character_limit": 10}), 42);
+        let raw2: Value = serde_json::from_str(rows2[0].raw_json.as_deref().unwrap()).unwrap();
+        assert!(raw2.get("fee_usd").is_none_or(Value::is_null), "fee unknown when invoice absent: {raw2}");
+        assert_eq!(rows2[0].remaining_pct, Some(0.9));
     }
 
     #[test]

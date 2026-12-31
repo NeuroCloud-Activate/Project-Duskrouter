@@ -314,7 +314,7 @@ Walk: brain pick first, ladder order after, skip cooled/unfit/non-vision(images)
 |---|---|---|
 | Success | `200` | `x-duskrouter-*` |
 | Exhausted transient | **`503`** | `Retry-After` 1–60; `duskrouter_all_models_unavailable` |
-| No capacity/context/invalid/no-vision/bad-4xx | `400` + `x-should-retry:false` | `invalid_request_error` + `duskrouter_no_capacity\|_context_too_large\|_invalid_request\|_no_vision_model\|_upstream_bad_request` |
+| No capacity/context/invalid/no-vision/bad-4xx | `400` + `x-should-retry:false` | `invalid_request_error` + `duskrouter_no_capacity\|_context_too_large\|_invalid_request\|_no_vision_model\|_upstream_bad_request` (generic body — no raw upstream detail) |
 | Bad key | `401` + `x-should-retry:false` | `duskrouter_invalid_key` |
 | Context-exhausted only | `400` | `duskrouter_context_too_large` |
 

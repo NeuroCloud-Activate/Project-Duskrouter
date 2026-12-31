@@ -139,16 +139,10 @@ assert.ok(/var menuSeq = 0;/.test(appJs) && /menuSeq\+\+/.test(appJs), "menu epo
   assert.ok(cseg.indexOf('t.tagName === "SELECT" && t.value === "__custom__"') >= 0, "form change listener skips SELECT __custom__ sentinel (not __none__)");
 
   const m0 = appJs.indexOf("function wireModelSelects");
-  const m1 = m0 >= 0 ? appJs.indexOf("function customModelVisible", m0) : -1;
+  const m1 = m0 >= 0 ? appJs.indexOf("/* Model-picker combobox", m0) : -1;
   const mseg = m0 >= 0 && m1 > m0 ? appJs.slice(m0, m1) : "";
-  const selChange0 = mseg.indexOf('sel.addEventListener("change"');
-  const selChange1 = selChange0 >= 0 ? mseg.indexOf("});", selChange0) : -1;
-  const firstChange = selChange0 >= 0 && selChange1 > selChange0 ? mseg.slice(selChange0, selChange1) : "";
-  assert.ok(firstChange.indexOf('if (sel.value === "__custom__") return;') >= 0, "wireModelSelects first change listener keeps __custom__ early return");
-  assert.ok(firstChange.indexOf("autosaveFormNow(f)") < 0, "wireModelSelects first change listener no longer calls autosaveFormNow(f) (form change listener saves)");
-  const cc0 = mseg.indexOf("function commitCustom");
-  const ccSeg = cc0 >= 0 ? mseg.slice(cc0, mseg.indexOf("inp.addEventListener(", cc0)) : "";
-  assert.ok(ccSeg.indexOf("autosaveFormNow(f)") >= 0, "commitCustom still calls autosaveFormNow(f) directly (programmatic set, no change event)");
+  assert.ok(mseg.indexOf("commitCustom") < 0, "wireModelSelects no longer commits custom models (custom option removed)");
+  assert.ok(mseg.indexOf('"__custom__"') < 0, "wireModelSelects no longer handles __custom__ sentinel");
 }
 
 // 5. Reviewer defects: fresh-form audio wiring, custom-commit single
@@ -163,22 +157,10 @@ assert.ok(/var menuSeq = 0;/.test(appJs) && /menuSeq\+\+/.test(appJs), "menu epo
   assert.ok(rseg.indexOf("wireAudioChains(fresh)") >= 0, "drReloadForm wires audio chains on the fresh form");
   assert.ok(rseg.indexOf("wireAudioChains(fresh)") >= 0 && rseg.indexOf("wireAudioChains(fresh)") < rseg.indexOf("wireModelComboboxes(fresh)"), "drReloadForm wires audio chains before model comboboxes");
 
-  // (2) Custom input is marked and skipped by every form-level
-  // autosave handler, so its blur/Enter commits exactly once via
-  // commitCustom. Dedupe on last committed value; label sync to the
-  // sibling combo search input after commit.
-  assert.ok(appJs.indexOf('inp.setAttribute("data-custom-model-input", "1")') >= 0, "custom input marked data-custom-model-input");
-  assert.ok(appJs.indexOf('t.hasAttribute && t.hasAttribute("data-custom-model-input")') >= 0, "form handlers skip the custom model input");
-  const nav = appJs.match(/data-custom-model-input/g) || [];
-  assert.ok(nav.length >= 4, "custom input skipped in change/input/keydown/focusout handlers");
-  const m0b = appJs.indexOf("function wireModelSelects");
-  const m1b = m0b >= 0 ? appJs.indexOf("function customModelVisible", m0b) : -1;
-  const msegB = m0b >= 0 && m1b > m0b ? appJs.slice(m0b, m1b) : "";
-  const cc0b = msegB.indexOf("function commitCustom");
-  const ccSegB = cc0b >= 0 ? msegB.slice(cc0b, msegB.indexOf("inp.addEventListener(", cc0b)) : "";
-  assert.ok(ccSegB.indexOf('inp.getAttribute("data-custom-last") === v') >= 0, "commitCustom dedupes on last committed value (Enter then blur saves once)");
-  assert.ok(ccSegB.indexOf('.querySelector(".model-combo-input")') >= 0, "commitCustom finds sibling combo search input");
-  assert.ok(/\.value\s*=\s*modelOptionLabel\(/.test(ccSegB), "commitCustom syncs combo label via modelOptionLabel");
+  // (2) Custom model entry removed from tier pickers (#23):
+  // modelSelectOptionsFor never adds the __custom__ sentinel.
+  assert.ok(appJs.indexOf('add("__custom__", "custom")') < 0, "modelSelectOptionsFor no longer adds __custom__");
+  assert.ok(typeof core.modelSelectOptionsFor === "function", "modelSelectOptionsFor exported");
 
   // (3) A successful autosave carrying a new revision adopts it for
   // sibling autosave forms in the same document (revision only,
@@ -209,8 +191,8 @@ assert.ok(/var menuSeq = 0;/.test(appJs) && /menuSeq\+\+/.test(appJs), "menu epo
   assert.deepEqual(zdrVisible(zopts, true, "").map((o) => o.value),
     ["priv/b", "priv/d"], "zdrOnly on with no current keeps only private");
   assert.ok(appJs.indexOf("zdrVisible(comboOptions()") >= 0, "combobox render applies zdrVisible");
-  assert.ok(appJs.indexOf('data-zdr-only') >= 0, "view-only checkbox wired");
-  assert.ok(appJs.indexOf('hasAttribute("data-zdr-only")') >= 0, "autosave skips view-only checkbox");
+  assert.ok(appJs.indexOf('data-zdr-only') >= 0, "ZDR/private checkbox wired");
+  assert.ok(appJs.indexOf('hasAttribute("data-zdr-only")') < 0, "named ZDR checkbox now autosaves (skip removed)");
 }
 
 console.log("combobox.test.cjs: all checks passed");

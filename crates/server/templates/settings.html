@@ -59,7 +59,7 @@
     <p class="muted">Judge options live on <a href="/gui/routers?tab=decisions#judge-pick-card">Routers → Decisions</a>.</p>
     <input type="hidden" name="prompt_logging" value="0">
     <label class="check-label" data-setting="prompt_logging"><input type="checkbox" name="prompt_logging"{% if prompt_logging %} checked{% endif %}>
-      Prompt logging (off by default; sensitive — off unless you need it)
+      Prompt logging — saves full prompts (sensitive; off by default)
     </label>
     <button type="submit" class="btn-primary" title="Save advanced settings">Save advanced settings</button>
   </form>
@@ -72,7 +72,7 @@
     <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
     <input type="hidden" name="allow_remote_jev" value="0">
     <label class="check-label" data-setting="allow_remote_jev"><input type="checkbox" name="allow_remote_jev"{% if allow_remote_jev %} checked{% endif %}>
-      Allow remote JEV URLs (private/loopback only by default)
+      Allow remote judge URLs (off = private/loopback only)
     </label>
     <button type="submit" class="btn-primary" title="Save advanced settings">Save advanced settings</button>
   </form>
@@ -86,7 +86,7 @@
   <p class="muted">Downloads a settings bundle (no secrets by default).</p>
   <form method="post" action="/gui/backup/export" class="inline-form backup-export-form">
     <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
-    <label class="check-label"><input type="checkbox" name="include_secrets" value="1"> Include secrets</label>
+    <label class="check-label"><input type="checkbox" name="include_secrets" value="1"> Include secrets (stored keys)</label>
     <label>Password
       <input name="confirm_password" type="password" autocomplete="current-password">
     </label>

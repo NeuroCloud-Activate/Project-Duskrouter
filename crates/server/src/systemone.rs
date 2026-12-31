@@ -271,6 +271,43 @@ fn conn_type_of(entry: &Value) -> String {
     entry.get("type").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// #26: paid OpenCode Zen decision rows need a fresh positive
+/// `zen_balance` entitlement; free variants and other providers pass.
+fn row_zen_entitled(
+    r: &crate::decision_models::DecisionRow,
+    doc: &Value,
+    store: Option<&crate::store::Store>,
+    now_ms: i64,
+) -> bool {
+    if r.provider != "opencode-zen" {
+        return true;
+    }
+    if crate::catalog::zen_model_is_free(
+        &r.model_id,
+        r.prompt_price_per_mtok,
+        r.completion_price_per_mtok,
+    ) {
+        return true;
+    }
+    let conns = connections_of(doc);
+    let ids: Vec<String> = match r.connection_id.as_deref() {
+        Some(cid) => vec![cid.to_string()],
+        None => conns
+            .iter()
+            .filter(|(_, e)| {
+                crate::connections::ConnectionKind::parse(&conn_type_of(e))
+                    == crate::connections::ConnectionKind::OpenCodeZen
+            })
+            .map(|(id, _)| id.clone())
+            .collect(),
+    };
+    ids.iter().any(|cid| {
+        store
+            .and_then(|s| crate::catalog::zen_entitlement_from_store(s, cid, now_ms))
+            == Some(true)
+    })
+}
+
 fn conn_base(configured: Option<&str>, kind: crate::connections::ConnectionKind) -> String {
     if let Some(b) = configured.map(trim).filter(|s| !s.is_empty()) {
         return b.trim_end_matches('/').to_string();
@@ -985,7 +1022,16 @@ async fn discovered_targets(
             }
         }
     }
-    let data = crate::decision_models::build_decision_models(&input, &sources).await;
+    let mut data = crate::decision_models::build_decision_models(&input, &sources).await;
+    let now_ms = crate::upstream::now_ms() as i64;
+    data.rows.retain(|r| row_zen_entitled(r, config, runtime.store.as_deref(), now_ms));
+    // Per-connection forceZdr overrides and local/private bases are
+    // visible only in the merged doc; stamp before deriving targets.
+    for r in &mut data.rows {
+        if let Some(cid) = r.connection_id.as_deref() {
+            r.zdr_private = crate::catalog::zdr_private_for_conn_doc(config, cid);
+        }
+    }
     let mut out: Vec<JudgeTarget> = Vec::new();
     for row in &data.rows {
         let (conn_id, conn_type, needs_key) = match row.provider.as_str() {
@@ -1999,6 +2045,54 @@ mod tests {
 
     /// Test-only: seed the listing cache with empty rows under `config`'s
     /// exact key, simulating the pooled-port inheritance above.
+    #[test]
+    fn zen_decision_entitlement_gates_paid_rows_and_allows_free() {
+        let doc = json!({
+            "duskrouter": {
+                "connections": {
+                    "zen1": {"type": "opencode-zen", "baseUrl": "https://zen.example"},
+                    "or1": {"type": "openrouter", "baseUrl": "https://openrouter.ai"}
+                }
+            }
+        });
+        let mk_row = |provider: &str, model: &str, cid: Option<&str>, p: Option<f64>, o: Option<f64>| {
+            crate::decision_models::DecisionRow {
+                model_id: model.to_string(),
+                display_name: model.to_string(),
+                provider: provider.to_string(),
+                connected: true,
+                prompt_price_per_mtok: p,
+                completion_price_per_mtok: o,
+                context_length: None,
+                benchmark: None,
+                is_active: false,
+                connection_id: cid.map(str::to_string),
+                zdr_private: false,
+            }
+        };
+        let paid = mk_row("opencode-zen", "jev-1.14", Some("zen1"), Some(0.04), Some(0.02));
+        let free = mk_row("opencode-zen", "jev-1.14-free", Some("zen1"), Some(0.0), Some(0.0));
+        let or = mk_row("openrouter", "org/judge", Some("or1"), Some(0.1), Some(0.2));
+        let now = crate::upstream::now_ms() as i64;
+        assert!(!row_zen_entitled(&paid, &doc, None, now), "no store: paid zen hidden");
+        assert!(row_zen_entitled(&free, &doc, None, now), "free zen always allowed");
+        assert!(row_zen_entitled(&or, &doc, None, now), "non-zen untouched");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        store.record_allowance(vec![crate::store::AllowanceRow {
+            conn: "zen1".into(),
+            window: "zen_balance".into(),
+            used_pct: None,
+            remaining_pct: None,
+            reset_ms: None,
+            fetched_ms: Some(now),
+            raw_json: Some(r#"{"payg_entitled":true}"#.to_string()),
+        }]).unwrap();
+        assert!(row_zen_entitled(&paid, &doc, Some(&store), now), "positive balance entitles paid zen");
+        assert!(!row_zen_entitled(&paid, &doc, Some(&store), now + 300_000), "stale balance hides paid zen");
+    }
+
     #[cfg(test)]
     fn poison_listing_cache_for_test(
         config: &Value,
@@ -2328,6 +2422,19 @@ mod tests {
         // The rebase for a mock Zen base derives `<base>/v1/models`
         // (`…/inference/v1/models`) — same listing mounted above.
         let mut rt = ProxyRuntime::default();
+        // #26: paid Zen judge targets require fresh Zen balance entitlement.
+        let _tdir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(_tdir.path()).unwrap();
+        store.record_allowance(vec![crate::store::AllowanceRow {
+            conn: "zenconn".into(),
+            window: "zen_balance".into(),
+            used_pct: None,
+            remaining_pct: None,
+            reset_ms: None,
+            fetched_ms: Some(crate::upstream::now_ms() as i64),
+            raw_json: Some(r#"{"payg_entitled":true}"#.to_string()),
+        }]).unwrap();
+        rt.store = Some(std::sync::Arc::new(store));
         rt.upstream_keys = Some(std::sync::Arc::new(StaticUpstreamKeys(BTreeMap::from([(
             "zenconn".to_string(),
             "sk-zen-test".to_string(),

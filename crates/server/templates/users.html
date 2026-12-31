@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="page-title">Users</h1>
+<section class="card">
+{% if error != "" %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
+{% if notice != "" %}<p class="muted" role="status">{{ notice }}</p>{% endif %}
+<details class="row-card key-create-details" id="user-create-details" open>
+<summary>Create a user</summary>
+<form method="post" action="/gui/users" id="create-user-form" class="key-create-grid">
+  <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+  <label>Username <input name="username" type="text" required maxlength="64" placeholder="e.g. sam"></label>
+  <label>Password <input name="password" type="password" required minlength="10" placeholder="at least 10 characters"></label>
+  <label>Profile
+    <select name="profile">
+      {% for p in profiles %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="btn-primary">Create user</button>
+</form>
+<p class="muted">Users sign in on the sign-in page. Their profile sets what keys owned by them may do.</p>
+</details>
+{% if has_users %}
+<div class="table-wrap users-table-wrap" tabindex="0">
+<table class="grid users-table">
+  <thead><tr><th>User</th><th>Profile</th><th>Keys</th><th>Created (ET)</th><th>Actions</th></tr></thead>
+  <tbody>
+  {% for u in users %}
+    <tr>
+      <td>{{ u.username }}</td>
+      <td>{{ u.profile }}</td>
+      <td>{{ u.key_count }}</td>
+      <td>{{ u.created }}</td>
+      <td>
+        <form method="post" action="/gui/users/profile" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+          <input type="hidden" name="username" value="{{ u.username }}">
+          <select name="profile" aria-label="Profile for {{ u.username }}">
+            {% for p in profiles %}<option value="{{ p }}"{% if p == u.profile.as_str() %} selected{% endif %}>{{ p }}</option>{% endfor %}
+          </select>
+          <button type="submit" class="btn-secondary">Save profile</button>
+        </form>
+        <form method="post" action="/gui/users/password" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+          <input type="hidden" name="username" value="{{ u.username }}">
+          <input name="password" type="password" required minlength="10" placeholder="New password" aria-label="New password for {{ u.username }}">
+          <button type="submit" class="btn-secondary">Set password</button>
+        </form>
+        <form method="post" action="/gui/users/delete" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+          <input type="hidden" name="username" value="{{ u.username }}">
+          {% if u.confirm_delete %}<input type="hidden" name="confirm" value="1"><button type="submit" class="btn-danger">Confirm delete</button>{% else %}<button type="submit" class="btn-danger">Delete</button>{% endif %}
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="muted">No extra users yet. Create one to link API keys to that account.</p>
+{% endif %}
+</section>
+{% endblock %}

@@ -10,12 +10,23 @@
 </div>
 
 {% if tab_agents_active %}
-<div class="tablist" role="tablist" aria-label="Routers">
-  {% for t in router_tabs %}
-    {% if t.is_seed %}<span class="sand-tab seed-tab">{{ t.name }} (starter seed)</span>{% endif %}
-    {% if t.selected %}<a role="tab" aria-selected="true" class="sand-tab active" href="{{ t.href }}" title="Open this router — its tier ladders below">{{ t.name }}</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="{{ t.href }}" class="sand-tab" title="Open this router — its tier ladders below">{{ t.name }}</a>{% endif %}
-  {% endfor %}
+<div class="router-picker-row">
+<label class="muted" for="router-picker">Router</label>
+<select id="router-picker" aria-label="Select router">
+{% for t in router_tabs %}<option value="{{ t.href }}"{% if t.selected %} selected{% endif %}>{{ t.name }}{% if t.is_seed %} (starter seed){% endif %}</option>{% endfor %}
+</select>
 </div>
+<noscript><p class="muted">Open router: {% for t in router_tabs %}<a href="{{ t.href }}">{{ t.name }}</a>{% if !loop.last %} · {% endif %}{% endfor %}</p></noscript>
+
+<details class="disclosure" data-row-open="new-router">
+  <summary>New router</summary>
+  <form method="post" action="/gui/routers/new" class="inline-form" id="new-router-form">
+    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+    <label>New router name <input name="name" type="text" placeholder="Deep-Work" required></label>
+    <label>Short name (optional — we make one from the name above if you leave this blank) <input name="key" type="text" placeholder="deep-work"></label>
+    <button type="submit" class="btn-secondary" title="Create a new named router">Create new router</button>
+  </form>
+</details>
 
 {% if unsaved_seed %}<p class="banner banner-info" role="status">Starter seed — not saved until you press Save. Editing a seed and saving writes it as a named router.</p>{% endif %}
 {% if import_warning != "" %}<p class="banner banner-info" role="status">{{ import_warning }}</p>{% endif %}
@@ -43,24 +54,23 @@
 
 <form method="post" action="{{ form_action }}" id="router-form" data-autosave data-autosave-op="save" data-config-revision="{{ config_revision_field }}">
 <input type="hidden" name="config_revision" value="{{ config_revision_field }}">
-<noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" name="op" value="save" class="btn-primary">Save</button><style>.cell-chip .cell-custom-input[hidden]{display:block !important}</style></noscript>
+<noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" name="op" value="save" class="btn-primary">Save</button></noscript>
   <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
   <input type="hidden" name="router_key" value="{{ router_slug_key }}">
   <input type="hidden" name="conn_form_present" value="1">
   <input type="hidden" name="recheck_form" value="1">
+  <input type="hidden" name="zdr_form_present" value="1">
 
   <p class="router-mode-line"><strong>Selected router: {{ selected_router_name }}</strong>
     <label><input type="radio" name="mode" value="shadow"{% if is_shadow_checked %} checked{% endif %}> Shadow</label>
     <label><input type="radio" name="mode" value="enforce"{% if is_enforce_checked %} checked{% endif %}> Live</label>
   </p>
 <p class="muted">Call this router as model <code>{{ router_slug_key }}</code> in API requests.</p>
-<p class="muted">Shadow records this router's picks without applying them — chats are still served. Live applies this router's picks. The Home switch sets all routers at once.</p>
-  <p class="muted">Load balance: {{ load_profile_label }} — <a href="/gui/providers">set it on the Providers page</a>.</p>
   <details class="disclosure" data-open-key="routers-how"><summary>How models are chosen</summary><p class="muted">Difficulty picks a tier, and within that tier DuskRouter uses the lowest actual-cost group: free and already-paid plans first, then pay-as-you-go. A group is the same model offered by several providers; calling a group directly also picks cheapest and fails over inside that group. When a plan reaches its 5-hour or weekly limit, DuskRouter automatically moves to another provider in the group, or escalates to the next tier if a cheaper model is available there.</p></details>
 
   <section class="router-section" aria-label="Router tiers">
   <h2 class="router-section-title">Tiers</h2>
-  <p><label class="check-label"><input type="checkbox" data-zdr-only aria-label="ZDR/private only"> ZDR/private only</label></p>
+  <p><label class="check-label"><input type="checkbox" name="zdr_only" value="1" data-zdr-only aria-label="ZDR/private only"{% if zdr_only %} checked{% endif %}> ZDR/private only</label></p>
   {% for card in tier_cards %}
   <details class="row-card" data-tier="{{ card.tier_key }}" data-row-open="tier:{{ card.tier_key }}"{% if card.force_open %} open data-force-open{% endif %}>
     <summary class="row-summary"><span class="tier-chip tier-{{ card.css }}"><span class="tier-bars" aria-hidden="true"><span class="bar{% if card.css == "simple" || card.css == "medium" || card.css == "complex" || card.css == "reasoning" %} on{% endif %}"></span><span class="bar{% if card.css == "medium" || card.css == "complex" || card.css == "reasoning" %} on{% endif %}"></span><span class="bar{% if card.css == "complex" || card.css == "reasoning" %} on{% endif %}"></span><span class="bar{% if card.css == "reasoning" %} on{% endif %}"></span></span>{{ card.title }}</span><span class="tier-model-list muted">{{ card.model_list }}</span><span class="muted">{{ card.count_label }}</span></summary>
@@ -74,14 +84,14 @@
         <span class="cells">
         {% for cell in line.cells %}
           <span class="cell-chip chip-{{ cell.conn }}">
-            <span class="cell-model"><select name="{{ cell.input_name }}" class="model-select" aria-label="Model for {{ cell.display }}" data-model="{{ cell.model_short }}" data-conn="{{ cell.conn }}">{% for o in cell.model_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select></span><input type="text" class="cell-custom-input" name="cell_custom_{{ card.tier_key }}_{{ line.row }}_{{ loop.index0 }}" value="" placeholder="provider/model" aria-label="Custom model for {{ cell.display }}" hidden><span class="ref-echo" data-ref-echo aria-hidden="true" hidden></span><button type="submit" name="op" value="customcell:{{ card.tier_key }}:{{ line.row }}:{{ loop.index0 }}" formnovalidate class="btn-secondary cell-custom-btn" aria-label="Add custom model for {{ cell.display }}" title="Type a custom model for this cell">Add custom model</button>
+            <span class="cell-model"><select name="{{ cell.input_name }}" class="model-select" aria-label="Model for {{ cell.display }}" data-model="{{ cell.model_short }}" data-conn="{{ cell.conn }}">{% for o in cell.model_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select></span><select class="effort-select" name="effort_{{ card.tier_key }}_{{ line.row }}_{{ loop.index0 }}" aria-label="Effort for {{ cell.display }}">{% for o in cell.effort_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select><span class="ref-echo" data-ref-echo aria-hidden="true" hidden></span>
             {% if cell.is_free && line.cells.len() > 1 %}<span class="tag-free">Free first</span>{% endif %}
             {% if cell.is_bridge %}<span class="tag-bridge">{{ cell.conn_label }}</span>{% endif %}{% if cell.hidden_hint != "" %}<span class="tag-hidden">{{ cell.hidden_hint }}</span>{% endif %}
             {% if line.multi %}<button type="submit" name="op" value="removecell:{{ card.tier_key }}:{{ line.row }}:{{ loop.index0 }}" formnovalidate class="btn-icon cell-remove" aria-label="Remove model {{ cell.display }}" title="Remove model only (line stays)">×</button>{% endif %}
           </span>
         {% endfor %}
         {% for b in line.blank_cells %}
-          <select name="line.{{ card.tier_key }}.{{ line.row }}" class="model-select" aria-label="New model in shared line" data-model="" data-conn="">{% for o in line.blank_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select><input type="text" class="cell-custom-input" name="cell_custom_{{ card.tier_key }}_{{ line.row }}_-1" value="" placeholder="provider/model" aria-label="Custom model in shared line" hidden><button type="submit" name="op" value="customcell:{{ card.tier_key }}:{{ line.row }}:-1" formnovalidate class="btn-secondary cell-custom-btn" aria-label="Add custom model in shared line" title="Type a custom model">Add custom model</button>
+          <select name="line.{{ card.tier_key }}.{{ line.row }}" class="model-select" aria-label="New model in shared line" data-model="" data-conn="">{% for o in line.blank_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select><select class="effort-select" name="effort_{{ card.tier_key }}_{{ line.row }}_-1" aria-label="Effort for new model in shared line">{% for o in line.blank_effort_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select>
         {% endfor %}
         {% for bad in line.invalid_texts %}
           <span class="cell-chip cell-invalid"><span class="cell-model"><input name="line.{{ card.tier_key }}.{{ line.row }}" type="text" value="{{ bad }}" aria-invalid="true" aria-label="Unrecognized custom model" data-model="" data-conn=""></span><span class="field-error" role="alert">Not a provider/model name — not saved</span></span>
@@ -116,7 +126,7 @@
     <label class="check-label"><input type="checkbox" name="trial_enabled"{% if trial_enabled %} checked{% endif %}> Enable trial routing</label>
     <div class="field-grid">
     <label>Trial model <select name="trial_candidate" class="model-select" aria-label="Trial model" data-model="" data-conn="">{% for o in trial_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
-    <label>Try 1 in N helper tasks (default 5) <select name="trial_every" aria-label="Try every N helper tasks">{% for o in trial_every_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>Try 1 in N helper tasks (tasks) <select name="trial_every" aria-label="Try every N helper tasks">{% for o in trial_every_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
     <p class="muted">Custom trial model: <input name="trial_custom" type="text" value="" placeholder="provider/model" aria-label="Custom trial model"> <button type="submit" name="op" value="trialcustom" formnovalidate class="btn-secondary" title="Use this custom trial model">Use custom model</button></p>
     </div>
   </details>
@@ -129,13 +139,14 @@
     <label><input type="radio" name="rule" value="argmax"{% if rule_argmax_checked %} checked{% endif %}> Argmax</label>
     <p class="muted" id="rule-explain">{{ rule_explain }}</p>
     <div class="field-grid">
-    <label>Hard-step (0–1) <select name="complex_floor" aria-label="Hard-step threshold">{% for o in complex_floor_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
-    <label>Total-difficulty (0–1) <select name="cum_threshold" aria-label="Total-difficulty threshold">{% for o in cum_threshold_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
-    <label>Retry (0–1) <select name="struggle_threshold" aria-label="Retry threshold">{% for o in struggle_threshold_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
-    <label>Highest step allowed <select name="escalation_cap" aria-label="Highest step allowed">{% for o in escalation_cap_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>COMPLEX floor (probability 0–1) <select name="complex_floor" aria-label="Hard-step threshold">{% for o in complex_floor_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>Tier confidence needed (cumulative probability) <select name="cum_threshold" aria-label="Total-difficulty threshold">{% for o in cum_threshold_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>Step-up trigger (struggle probability) <select name="struggle_threshold" aria-label="Retry threshold">{% for o in struggle_threshold_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>Max step-ups (tiers) <select name="escalation_cap" aria-label="Highest step allowed">{% for o in escalation_cap_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
     <label>Rest after switch (seconds) <select name="cooldown_ms" aria-label="Rest after switch in seconds">{% for o in cooldown_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
-    <label>Largest request size allowed <select name="context_limit" aria-label="Largest request size allowed">{% for o in context_limit_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>Largest request size allowed (tokens) <select name="context_limit" aria-label="Largest request size allowed">{% for o in context_limit_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
     </div>
+    <p class="muted">A cooled model is skipped for this many seconds after a failure. Requests larger than the context limit are refused.</p>
     <details class="disclosure">
     <summary>Advanced rules</summary>
     <label>Savings baseline model (optional override)
@@ -160,8 +171,12 @@
     </div>
     <p class="muted">If you untick a connection here, this router won't use it. If a line's model still points to it, remove that model too.</p>
   </details>
+  <p class="muted">Shadow records this router's picks without applying them — chats are still served. Live applies this router's picks. The Home switch sets all routers at once.</p>
+  <p class="muted">Load balance: {{ load_profile_label }} — <a href="/gui/providers">set it on the Providers page</a>.</p>
   </section>
 </form>
+
+{{ usage_preview_html|safe }}
 
 <details class="row-card" id="tryit-card" data-row-open="tryit-card"{% if dry_force_open %} open data-force-open{% endif %}>
   <summary>Try it</summary>
@@ -198,16 +213,8 @@
   {% endif %}
 </details>
 
-<details class="row-card" data-row-open="new-router">
-  <summary>New router</summary>
-  <p class="muted">Create another named router with its own tiers.</p>
-  <form method="post" action="/gui/routers/new" class="inline-form" id="new-router-form">
-    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
-    <label>New router name <input name="name" type="text" placeholder="Deep-Work" required></label>
-    <label>Short name (optional — we make one from the name above if you leave this blank) <input name="key" type="text" placeholder="deep-work"></label>
-    <button type="submit" class="btn-secondary" title="Create a new named router">Create new router</button>
-  </form>
-
+<details class="row-card" data-row-open="delete-router">
+  <summary>Delete router</summary>
   {% if can_delete %}
   {% if delete_armed %}
   <p class="field-error">Confirm deletion of router <strong>{{ router_name }}</strong> below (cannot undo).</p>

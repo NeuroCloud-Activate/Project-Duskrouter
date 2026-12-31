@@ -53,8 +53,9 @@ pub fn models_dev_url_override() -> Option<String> {
 use serde_json::Value;
 
 use crate::connections::{
-    claude_oauth_usage_windows, go_usage_windows, openrouter_credits_windows,
-    openrouter_key_windows, usage_key_id, ConnectionConfig, ConnectionKind,
+    claude_oauth_usage_windows, elevenlabs_subscription_windows, go_usage_windows,
+    openrouter_credits_windows, openrouter_key_windows, usage_key_id, ConnectionConfig,
+    ConnectionKind,
 };
 
 /// OpenRouter per-key balance snapshot (from the stored `credits`
@@ -909,9 +910,11 @@ impl CatalogService {
             .values()
             .filter(|c| {
                 c.kind.is_go()
+                    || c.kind == ConnectionKind::OpenCodeZen
                     || c.kind == ConnectionKind::ClaudeToken
                     || c.kind == ConnectionKind::ClaudeBridge
                     || c.kind == ConnectionKind::OpenRouter
+                    || c.kind == ConnectionKind::ElevenLabs
             })
             .map(|c| c.id.clone())
             .collect()
@@ -932,12 +935,14 @@ impl CatalogService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            // Connections with no model-list endpoint (claude-bridge:
-            // its `models_url` is `/healthz`) or with non-chat
-            // discovery (elevenlabs audio catalogue) are never polled:
-            // a 404/429 there would warn every cycle forever.
-            // `claude-token` HAS a `/v1/models` endpoint.
-            .filter(|c| !matches!(c.kind, ConnectionKind::ClaudeBridge | ConnectionKind::GeminiAntigravity | ConnectionKind::ElevenLabs))
+            // Connections with no model-list endpoint (claude-bridge and
+            // claudeSidecar: their `models_url` is `/healthz`) are never
+            // polled: a 404/429 there would warn every cycle forever.
+            // `claude-token` and `elevenlabs` HAVE `/v1/models` endpoints.
+            .filter(|c| {
+                !matches!(c.kind, ConnectionKind::ClaudeBridge | ConnectionKind::GeminiAntigravity)
+                    && !c.models_url.ends_with("/healthz")
+            })
             .map(|c| c.id.clone())
             .collect()
     }
@@ -1374,6 +1379,11 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
                     }
                 }
             }
+        }
+        if conn.kind == ConnectionKind::OpenCodeZen {
+            let now = Self::now_ms();
+            let entitled = zen_entitlement_from_store(store, &conn.id, now).unwrap_or(false);
+            apply_zen_entitlement(&mut rows, entitled, now);
         }
         let count = rows.len();
         let fresh_models: std::collections::HashSet<String> =
@@ -1829,14 +1839,52 @@ impl CatalogService {
         for url in &urls {
             match self.get_text(&conn, url).await {
                 Ok(text) => {
-                    let payload: Value = serde_json::from_str(&text)
+                    let mut payload: Value = serde_json::from_str(&text)
                         .map_err(|e| CatalogError::Parse(e.to_string()))?;
+                    let mut payload_text = text.clone();
+                    if conn.kind == ConnectionKind::OpenRouter {
+                        // OpenRouter hides speech/transcription models from the
+                        // default /models listing; merge that family by id.
+                        let sep = if conn.models_url.contains('?') { '&' } else { '?' };
+                        let audio_url = format!(
+                            "{}{}output_modalities=speech,transcription",
+                            conn.models_url, sep
+                        );
+                        if let Ok(audio_text) = self.get_text(&conn, &audio_url).await {
+                            if let Ok(audio_payload) = serde_json::from_str::<Value>(&audio_text) {
+                                if let Some(audio_data) = audio_payload.get("data").and_then(Value::as_array) {
+                                    let mut merged = payload
+                                        .get("data")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut seen: std::collections::HashSet<String> = merged
+                                        .iter()
+                                        .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
+                                        .collect();
+                                    for e in audio_data {
+                                        if let Some(id) = e.get("id").and_then(Value::as_str) {
+                                            if seen.insert(id.to_string()) {
+                                                merged.push(e.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.insert("data".to_string(), Value::Array(merged));
+                                    } else {
+                                        payload = serde_json::json!({"data": Value::Array(merged)});
+                                    }
+                                    payload_text = payload.to_string();
+                                }
+                            }
+                        }
+                    }
                     let rows = parse_models_payload(&conn, &payload, Self::now_ms());
                     // Regression fix: store IMMEDIATELY after parse.
                     // models.dev fill runs afterwards (second pass,
                     // awaited only briefly) and must never delay
                     // serving behind a slow download.
-                    let count = self.finish_refresh_offloaded(&conn, text.clone(), rows).await?;
+                    let count = self.finish_refresh_offloaded(&conn, payload_text, rows).await?;
                     if let Some(handle) = self.spawn_models_dev_second_pass(conn.clone()) {
                         {
                             let mut slot = self
@@ -1992,6 +2040,29 @@ impl CatalogService {
     ) -> Result<usize> {
         let conn = self.conn_snapshot(conn_id)
             .ok_or_else(|| CatalogError::UnknownConnection(conn_id.to_string()))?;
+        // Zen entitlement must come from an authenticated listing: a keyless
+        // request returns the whole public catalogue and proves nothing.
+        if conn.kind == ConnectionKind::OpenCodeZen {
+            let has_key = self
+                .key_for
+                .as_ref()
+                .and_then(|kf| kf(&conn.id))
+                .is_some_and(|k| !k.trim().is_empty());
+            if !has_key {
+                let store = self.store.clone();
+                let cid = conn_id.to_string();
+                let now = Self::now_ms();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.clear_allowance(&cid);
+                    if let Ok(mut rows) = store.catalog_rows_for_conn(&cid) {
+                        apply_zen_entitlement(&mut rows, false, now);
+                        let _ = store.upsert_catalog(rows);
+                    }
+                })
+                .await;
+                return Ok(0);
+            }
+        }
         // Claude direct-call gate: at most one meter read per minute.
         // A token push may still trigger one immediate read; repeats
         // within the minute return the stored count without fetching.
@@ -2062,10 +2133,25 @@ impl CatalogService {
                         } else {
                             openrouter_key_windows(conn_id, &payload, Self::now_ms())
                         }
+                    } else if conn.kind == ConnectionKind::OpenCodeZen {
+                        match crate::connections::zen_balance_windows(conn_id, &payload, Self::now_ms()) {
+                            Ok(rows) => rows,
+                            Err(e) => {
+                                last_err = Some(CatalogError::Parse(e));
+                                continue;
+                            }
+                        }
+                    } else if conn.kind == ConnectionKind::ElevenLabs {
+                        elevenlabs_subscription_windows(conn_id, &payload, Self::now_ms())
                     } else {
                         go_usage_windows(conn_id, &payload, Self::now_ms())
                     };
                     let count = rows.len();
+                    let zen_entitled = if conn.kind == ConnectionKind::OpenCodeZen {
+                        rows.first().and_then(|r| r.remaining_pct).unwrap_or(0.0) >= 1.0
+                    } else {
+                        false
+                    };
                     // Final-review MEDIUM: acked single-writer
                     // upsert (up to 5 s ack) must not stall a
                     // Tokio worker inline.
@@ -2077,6 +2163,18 @@ impl CatalogService {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(conn_id);
+                    if conn.kind == ConnectionKind::OpenCodeZen {
+                        let store = self.store.clone();
+                        let cid = conn_id.to_string();
+                        let now = Self::now_ms();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut rows) = store.catalog_rows_for_conn(&cid) {
+                                apply_zen_entitlement(&mut rows, zen_entitled, now);
+                                let _ = store.upsert_catalog(rows);
+                            }
+                        })
+                        .await;
+                    }
                     return Ok(count);
                 }
                 Err(e) => last_err = Some(e),
@@ -2103,6 +2201,18 @@ impl CatalogService {
                 .and_then(|r| r.map_err(|e| e.to_string()));
             if cleared.is_err() {
                 tracing::warn!("allowance clear for {conn_id} failed");
+            }
+            if conn.kind == ConnectionKind::OpenCodeZen {
+                let store = self.store.clone();
+                let cid = conn_id.to_string();
+                let now = Self::now_ms();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut rows) = store.catalog_rows_for_conn(&cid) {
+                        apply_zen_entitlement(&mut rows, false, now);
+                        let _ = store.upsert_catalog(rows);
+                    }
+                })
+                .await;
             }
         }
         if matches!(&last_err, Some(CatalogError::Http(401 | 403, _))) {
@@ -2577,21 +2687,33 @@ pub fn parse_declared_models_value(entry: &Value) -> Vec<String> {
 /// non-transcription ElevenLabs audio row (`api=="audio"`). Chat
 /// models with a `supportsAudio` input modality get no kind.
 pub(crate) fn audio_kind_for(entry: &Value, model: &str, api: Option<&str>) -> Option<&'static str> {
+    // OpenRouter architecture output modalities are authoritative; "audio"
+    // output is chat audio-out / music generation, never speech TTS.
+    if let Some(out) = entry.pointer("/architecture/output_modalities").and_then(Value::as_array) {
+        if out.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("transcription"))) {
+            return Some("transcription");
+        }
+        if out.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("speech"))) {
+            return Some("speech");
+        }
+    }
     let endpoints: Vec<&str> = entry
         .get("supported_endpoints")
+        .or_else(|| entry.get("endpoints"))
         .and_then(Value::as_array)
         .map(|list| list.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let m = model.to_ascii_lowercase();
-    let is_transcribe_id =
-        m.contains("transcribe") || m.contains("whisper") || m.contains("scribe");
-    if endpoints.iter().any(|e| e.contains("/audio/transcriptions")) || is_transcribe_id {
+    if endpoints.iter().any(|e| e.contains("/audio/transcriptions")) {
         return Some("transcription");
     }
-    if endpoints.iter().any(|e| e.contains("/audio/speech"))
-        || m.contains("tts")
-        || api == Some("audio")
-    {
+    if endpoints.iter().any(|e| e.contains("/audio/speech")) {
+        return Some("speech");
+    }
+    let m = model.to_ascii_lowercase();
+    if m.contains("transcribe") || m.contains("whisper") || m.contains("scribe") {
+        return Some("transcription");
+    }
+    if m.contains("tts") || api == Some("audio") {
         return Some("speech");
     }
     None
@@ -2809,6 +2931,109 @@ pub fn zdr_private_for_conn_doc(doc: &Value, conn_id: &str) -> bool {
     forced && matches!(kind, ConnectionKind::CommandCode | ConnectionKind::OpenRouter)
 }
 
+/// String-array caps key as a JSON array (empty when absent/invalid).
+pub fn caps_string_array(caps: &Value, key: &str) -> Vec<String> {
+    caps.get(key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub fn caps_effort_variants(caps: &Value) -> Vec<String> {
+    caps_string_array(caps, "effortVariants")
+}
+
+fn fmt_usd_clean(x: f64) -> String {
+    let s = format!("{:.4}", x.max(0.0));
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    match s.split_once('.') {
+        None => format!("{s}.00"),
+        Some((_, frac)) if frac.len() == 1 => format!("{s}0"),
+        _ => s.to_string(),
+    }
+}
+
+/// Stable pricing basis from `caps["pricing"]["basis"]` (`""` when unknown).
+pub fn pricing_basis_for_caps(caps: &Value) -> String {
+    caps.pointer("/pricing/basis")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Display label for non-token pricing; empty when normal token/free price applies.
+pub fn pricing_label_for_caps(caps: &Value) -> String {
+    match pricing_basis_for_caps(caps).as_str() {
+        "dynamic" => "dynamic".to_string(),
+        "request" => match caps.pointer("/pricing/requestUsd").and_then(Value::as_f64) {
+            Some(v) if v.is_finite() && v >= 0.0 => format!("${} / request", fmt_usd_clean(v)),
+            _ => "per-request pricing".to_string(),
+        },
+        "image" => match caps.pointer("/pricing/imageUsd").and_then(Value::as_f64) {
+            Some(v) if v.is_finite() && v >= 0.0 => format!("${} / image", fmt_usd_clean(v)),
+            _ => "image-priced".to_string(),
+        },
+        "audio" => match caps.pointer("/pricing/audioUsd").and_then(Value::as_f64) {
+            Some(v) if v.is_finite() && v >= 0.0 => format!("${} / audio", fmt_usd_clean(v)),
+            _ => "audio-priced".to_string(),
+        },
+        _ => String::new(),
+    }
+}
+
+/// Free Zen variants: `-free` / `:free` / contains "free", or price 0/0.
+pub fn zen_model_is_free(model: &str, input_per_m: Option<f64>, output_per_m: Option<f64>) -> bool {
+    model.to_ascii_lowercase().contains("free")
+        || (input_per_m == Some(0.0) && output_per_m == Some(0.0))
+}
+
+fn free_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// True when a non-free Zen catalog row lacks a fresh positive `zen_balance` entitlement.
+pub fn zen_row_restricted(caps: &Value) -> bool {
+    if caps.get("zenRequiresBalance").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let entitled = caps.get("zenEntitled").and_then(Value::as_bool) == Some(true);
+    let fresh = caps
+        .get("zenEntitledAt")
+        .and_then(Value::as_i64)
+        .is_some_and(|at| free_now_ms().saturating_sub(at) <= autorouter_core_impl::allowance::FRESH_WINDOW_MS as i64);
+    !(entitled && fresh)
+}
+
+/// Fresh positive/negative Zen entitlement from the stored `zen_balance`
+/// allowance row (`None` when absent or older than the freshness window).
+pub(crate) fn zen_entitlement_from_store(store: &crate::store::Store, conn_id: &str, now_ms: i64) -> Option<bool> {
+    let rows = store.allowance_rows(conn_id).ok()?;
+    let row = rows.iter().find(|r| r.window == "zen_balance")?;
+    let fetched = row.fetched_ms?;
+    if now_ms.saturating_sub(fetched) > autorouter_core_impl::allowance::FRESH_WINDOW_MS as i64 {
+        return None;
+    }
+    let raw: Value = serde_json::from_str(row.raw_json.as_deref()?).ok()?;
+    raw.get("payg_entitled").and_then(Value::as_bool)
+}
+
+/// Stamp `zenEntitled`/`zenEntitledAt` into non-free Zen row caps.
+pub(crate) fn apply_zen_entitlement(rows: &mut [CatalogRow], entitled: bool, now_ms: i64) {
+    for row in rows.iter_mut() {
+        let Some(caps_str) = row.caps_extra_json.as_deref() else { continue };
+        let Ok(mut caps) = serde_json::from_str::<Value>(caps_str) else { continue };
+        if caps.get("zenRequiresBalance").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        caps["zenEntitled"] = Value::Bool(entitled);
+        caps["zenEntitledAt"] = serde_json::json!(now_ms);
+        row.caps_extra_json = Some(caps.to_string());
+    }
+}
+
 pub fn parse_models_payload(
     conn: &ConnectionConfig,
     payload: &Value,
@@ -2905,22 +3130,48 @@ fn parse_models_payload_entries(
         ]))
         .or_else(|| inum(entry.pointer("/limit/output")))
         .filter(|n| *n > 0);
+        // Modality lists: OpenRouter nests them under `architecture`; other
+        // providers use capabilities/modalities/top-level/model_info.
+        let input_modalities: Option<Vec<String>> = [
+            entry.pointer("/architecture/input_modalities"),
+            entry.pointer("/capabilities/input"),
+            entry.pointer("/modalities/input"),
+            field(entry, &["input_modalities"]),
+            entry.pointer("/model_info/input_modalities"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+        });
+        let output_modalities: Option<Vec<String>> = [
+            entry.pointer("/architecture/output_modalities"),
+            entry.pointer("/modalities/output"),
+            field(entry, &["output_modalities"]),
+            entry.pointer("/model_info/output_modalities"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+        });
+        let input_has = |want: &str| -> Option<bool> {
+            input_modalities
+                .as_ref()
+                .map(|list| list.iter().any(|s| s.eq_ignore_ascii_case(want)))
+        };
         let supports_vision = bflag(field(entry, &["supports_vision", "supportsVision", "vision"]))
-            .or_else(|| {
-                let list_contains_image = |v: Option<&Value>| {
-                    v.and_then(Value::as_array).is_some_and(|list| {
-                        list.iter().any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image")))
-                    })
-                };
-                if list_contains_image(entry.pointer("/capabilities/input"))
-                    || list_contains_image(entry.pointer("/modalities/input"))
-                    || list_contains_image(field(entry, &["input_modalities"]))
-                {
-                    Some(true)
-                } else {
-                    None
-                }
-            });
+            .or_else(|| input_has("image"));
         let modality_list = |want: &str| -> Option<bool> {
             modality_list_contains(entry.pointer("/capabilities/input"), want)
                 .or_else(|| modality_list_contains(entry.pointer("/modalities/input"), want))
@@ -2931,15 +3182,20 @@ fn parse_models_payload_entries(
         ]))
         .or_else(|| modality_list("pdf"))
         .or_else(|| modality_list("document"))
-        .or_else(|| modality_list("file"));
+        .or_else(|| modality_list("file"))
+        .or_else(|| input_has("file"))
+        .or_else(|| input_has("pdf"))
+        .or_else(|| input_has("document"));
         let supports_audio = bflag(field(entry, &[
             "supports_audio", "supportsAudio", "audio",
         ]))
-        .or_else(|| modality_list("audio"));
+        .or_else(|| modality_list("audio"))
+        .or_else(|| input_has("audio"));
         let supports_video = bflag(field(entry, &[
             "supports_video", "supportsVideo", "video",
         ]))
-        .or_else(|| modality_list("video"));
+        .or_else(|| modality_list("video"))
+        .or_else(|| input_has("video"));
         let supports_tools = bflag(field(entry, &[
             "supports_tools", "supportsTools", "supports_function_calling", "function_calling", "tools",
         ]))
@@ -2983,37 +3239,57 @@ fn parse_models_payload_entries(
             cached_per_m = fnum(entry.get("cache_read_input_token_cost")).map(|v| v * 1_000_000.0);
             write_per_m = fnum(entry.get("cache_creation_input_token_cost")).map(|v| v * 1_000_000.0);
         }
-        // OpenRouter `/models` shape: `pricing.{prompt,completion,
-        // input_cache_read,input_cache_write}` are per-token USD
-        // STRINGS (live-verified). Only fill slots still missing, so
-        // Per-token/Go pricing always wins when present; absent cache
-        // fields stay None (never a fabricated 0).
-        {
-            let pnum = |name: &str| -> Option<f64> {
-                let pricing = entry.get("pricing")?;
-                match pricing.get(name)? {
-                    Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
-                    Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-                    _ => None,
+        // OpenRouter `/models` shape: per-token USD strings under `pricing`;
+        // shared helper with PriceBook loader (pricing.rs) so units cannot drift.
+        let or_pricing = if text.is_none() {
+            crate::pricing::parse_openrouter_pricing(entry)
+        } else {
+            None
+        };
+        if let Some(op) = &or_pricing {
+            if matches!(op.basis, "token" | "free") {
+                if input_per_m.is_none() {
+                    input_per_m = op.input_per_m;
                 }
-            };
-            if input_per_m.is_none() {
-                input_per_m = pnum("prompt").map(|v| v * 1_000_000.0);
-            }
-            if output_per_m.is_none() {
-                output_per_m = pnum("completion").map(|v| v * 1_000_000.0);
-            }
-            if cached_per_m.is_none() {
-                cached_per_m = pnum("input_cache_read").map(|v| v * 1_000_000.0);
-            }
-            if write_per_m.is_none() {
-                write_per_m = pnum("input_cache_write").map(|v| v * 1_000_000.0);
+                if output_per_m.is_none() {
+                    output_per_m = op.output_per_m;
+                }
+                if cached_per_m.is_none() {
+                    cached_per_m = op.cached_input_per_m;
+                }
+                if write_per_m.is_none() {
+                    write_per_m = op.cache_write_per_m;
+                }
+            } else {
+                input_per_m = None;
+                output_per_m = None;
+                cached_per_m = None;
+                write_per_m = None;
             }
         }
         let steps = if text.is_some() {
             go_steps(text)
         } else {
-            price_steps(entry)
+            let mut s = price_steps(entry);
+            if let Some(op) = &or_pricing {
+                for &(above, i, o, c, w) in &op.steps {
+                    if !s.iter().any(|x| x["aboveTokens"] == Value::from(above)) {
+                        s.push(serde_json::json!({"aboveTokens": above}));
+                    }
+                    if let Some(step) = s.iter_mut().find(|x| x["aboveTokens"] == Value::from(above)) {
+                        step["inputPerM"] = serde_json::json!(i);
+                        step["outputPerM"] = serde_json::json!(o);
+                        if c > 0.0 {
+                            step["cachedInputPerM"] = serde_json::json!(c);
+                        }
+                        if w > 0.0 {
+                            step["cacheWritePerM"] = serde_json::json!(w);
+                        }
+                    }
+                }
+                s.sort_by_key(|x| x["aboveTokens"].as_u64().unwrap_or(0));
+            }
+            s
         };
 
         // Native API (§28/§30): Go entries must publish a known api;
@@ -3094,8 +3370,38 @@ fn parse_models_payload_entries(
         } else {
             (api, eligible)
         };
-        let eligible = eligible && !gemini_non_chat;
+        let audio_kind = if is_judge {
+            None
+        } else {
+            audio_kind_for(entry, &model, api.as_deref())
+        };
+        let audio_non_elevenlabs = audio_kind.is_some() && conn.kind != ConnectionKind::ElevenLabs;
+        let eligible = eligible && !gemini_non_chat && !audio_non_elevenlabs;
         let zdr_private = zdr_private_for_entry(conn, entry, &tags);
+        let effort_variants: Vec<String> = {
+            let explicit = entry
+                .get("effortVariants")
+                .or_else(|| entry.get("efforts"))
+                .or_else(|| entry.get("supported_efforts"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
+            match explicit {
+                Some(v) if !v.is_empty() => v,
+                _ => {
+                    let has_effort_param = entry
+                        .get("supported_parameters")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|v| matches!(v.as_str(), Some("reasoning_effort") | Some("reasoning")))
+                        });
+                    if supports_reasoning && (supports_effort_param || has_effort_param) {
+                        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+        };
         let mut caps = serde_json::json!({
             "api": api.clone().map(Value::String).unwrap_or(Value::Null),
             "apiSource": api_source,
@@ -3107,6 +3413,49 @@ fn parse_models_payload_entries(
             "contextEstimate": gemini_no_context,
             "zdrPrivate": zdr_private,
         });
+        if let Some(list) = &input_modalities {
+            caps["inputModalities"] = serde_json::json!(list);
+        }
+        if let Some(list) = &output_modalities {
+            caps["outputModalities"] = serde_json::json!(list);
+        }
+        if !effort_variants.is_empty() {
+            caps["effortVariants"] = serde_json::json!(effort_variants);
+        }
+        if let Some(op) = &or_pricing {
+            let mut pj = serde_json::Map::new();
+            pj.insert("basis".to_string(), serde_json::json!(op.basis));
+            pj.insert("dynamic".to_string(), serde_json::json!(op.dynamic));
+            let mut put_num = |key: &str, v: Option<f64>| {
+                if let Some(v) = v {
+                    pj.insert(key.to_string(), serde_json::json!(v));
+                }
+            };
+            put_num("requestUsd", op.request_usd);
+            put_num("imageUsd", op.image_usd);
+            put_num("imageOutputUsd", op.image_output_usd);
+            put_num("imageTokenUsd", op.image_token_usd);
+            put_num("audioUsd", op.audio_usd);
+            put_num("audioOutputUsd", op.audio_output_usd);
+            put_num("inputAudioCacheUsd", op.input_audio_cache_usd);
+            put_num("webSearchUsd", op.web_search_usd);
+            put_num("internalReasoningUsd", op.internal_reasoning_usd);
+            if op.audio_basis {
+                pj.insert("audioBasis".to_string(), serde_json::json!(true));
+            }
+            if let Some(s) = &op.raw_prompt {
+                pj.insert("prompt".to_string(), serde_json::json!(s));
+            }
+            if let Some(s) = &op.raw_completion {
+                pj.insert("completion".to_string(), serde_json::json!(s));
+            }
+            caps["pricing"] = Value::Object(pj);
+        }
+        if conn.kind == ConnectionKind::OpenCodeZen
+            && !zen_model_is_free(&model, input_per_m, output_per_m)
+        {
+            caps["zenRequiresBalance"] = serde_json::json!(true);
+        }
         if is_judge {
             caps["systemone"] = serde_json::json!(true);
         }
@@ -3129,10 +3478,8 @@ fn parse_models_payload_entries(
         }
         // Slice A: audio capability kind (transcription/speech/absent).
         // Judged decision rows keep no audio kind.
-        if !is_judge {
-            if let Some(kind) = audio_kind_for(entry, &model, api.as_deref()) {
-                caps["audioKind"] = Value::String(kind.to_string());
-            }
+        if let Some(kind) = audio_kind {
+            caps["audioKind"] = Value::String(kind.to_string());
         }
 
         out.push(CatalogRow {
@@ -3142,7 +3489,7 @@ fn parse_models_payload_entries(
             max_output_tokens: max_output,
             supports_vision,
             supports_document,
-            supports_audio,
+            supports_audio: if audio_kind.is_some() { Some(true) } else { supports_audio },
             supports_video,
             supports_tools: Some(supports_tools.unwrap_or(false)),
             supports_reasoning: Some(supports_reasoning),
@@ -3378,6 +3725,9 @@ pub fn direct_row_ok(row: &CatalogRow) -> bool {
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or_else(|| empty.clone());
     let caps: &Value = &parsed;
+    if zen_row_restricted(caps) {
+        return false;
+    }
     if caps.get("contextAssumed").and_then(Value::as_bool).unwrap_or(false) {
         return false;
     }
@@ -3650,6 +4000,26 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn pricing_label_for_caps_shows_numeric_image_and_audio_unit_rates() {
+        assert_eq!(
+            pricing_label_for_caps(&json!({"pricing": {"basis": "image", "imageUsd": 0.04}})),
+            "$0.04 / image"
+        );
+        assert_eq!(
+            pricing_label_for_caps(&json!({"pricing": {"basis": "audio", "audioUsd": 0.006}})),
+            "$0.006 / audio"
+        );
+        assert_eq!(
+            pricing_label_for_caps(&json!({"pricing": {"basis": "image"}})),
+            "image-priced"
+        );
+        assert_eq!(
+            pricing_label_for_caps(&json!({"pricing": {"basis": "audio", "audioUsd": -1}})),
+            "audio-priced"
+        );
+    }
 
     fn service_with(store: Arc<Store>, conns: Vec<ConnectionConfig>) -> CatalogService {
         CatalogService::new(store, conns)
@@ -5321,13 +5691,30 @@ mod tests {
         );
         let ids = svc.poll_connection_ids();
         assert!(!ids.contains(&"claude-bridge".to_string()), "no /models endpoint: {ids:?}");
-        assert!(!ids.contains(&"elevenlabs".to_string()), "non-chat discovery: {ids:?}");
+        assert!(ids.contains(&"elevenlabs".to_string()), "elevenlabs audio catalogue is polled: {ids:?}");
         assert!(ids.contains(&"claude-token-conn".to_string()), "claude-token has /v1/models: {ids:?}");
         assert!(ids.contains(&"opencode-go".to_string()), "{ids:?}");
         assert!(ids.contains(&"custom-gw".to_string()),
         "custom stays polled: {ids:?}");
     store.shutdown().unwrap();
 }
+
+    #[test]
+    fn poll_connection_ids_exclude_sidecar_healthz_models_url() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let mut sidecar = connection_defaults("claude-sidecar", &ConnectionKind::Anthropic);
+        sidecar.base_url = "http://127.0.0.1:4319".to_string();
+        sidecar.models_url = "http://127.0.0.1:4319/healthz".to_string();
+        let svc = service_with(
+            store.clone(),
+            vec![sidecar, connection_defaults("anthropic", &ConnectionKind::Anthropic)],
+        );
+        let ids = svc.poll_connection_ids();
+        assert!(!ids.contains(&"claude-sidecar".to_string()), "sidecar /healthz is not /models: {ids:?}");
+        assert!(ids.contains(&"anthropic".to_string()), "regular anthropic /v1/models is polled: {ids:?}");
+        store.shutdown().unwrap();
+    }
 
 /// Bridge catalog seeding (deploy blocker 2): the harness has no
 /// `/v1/models` route, so `claude-bridge/*` rows must be seeded
@@ -6942,6 +7329,38 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         store.shutdown().unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn elevenlabs_subscription_meter_refreshes_credits_row() {
+        use wiremock::matchers::header;
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user/subscription"))
+            .and(header("xi-api-key", "el-test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tier": "free", "character_count": 2500, "character_limit": 10000,
+                "next_character_count_reset_unix": 1800000000,
+                "next_invoice": {"amount_due_cents": 0}
+            })))
+            .mount(&mock)
+            .await;
+        let mut conn = connection_defaults("el", &ConnectionKind::ElevenLabs);
+        conn.meter_url = Some(format!("{}/user/subscription", mock.uri()));
+        let key: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> = Arc::new(|id: &str| {
+            (id == "el").then(|| "el-test-key".to_string())
+        });
+        let svc = service_with(store.clone(), vec![conn]).with_key_resolver(key);
+        assert!(svc.allowance_connection_ids().contains(&"el".to_string()));
+        assert_eq!(svc.refresh_allowance("el").await.unwrap(), 1);
+        let rows = store.allowance_rows("el").unwrap();
+        assert_eq!(rows.len(), 1, "one credits row: {rows:?}");
+        assert_eq!(rows[0].window, "credits");
+        assert_eq!(rows[0].remaining_pct, Some(0.75));
+        assert_eq!(rows[0].reset_ms, Some(1_800_000_000_000));
+        store.shutdown().unwrap();
+    }
+
     #[test]
     fn openrouter_models_do_not_auto_inject_into_existing_tiers() {
         // seed_auto_tiers_from_connections is a no-op once tiers carry
@@ -6978,5 +7397,352 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
             doc["auto"]["tiers"]["SIMPLE"],
             json!(["opencode-go/deepseek-v4.1-flash"])
         );
+    }
+
+    fn row_caps(row: &CatalogRow) -> Value {
+        serde_json::from_str(row.caps_extra_json.as_deref().unwrap_or("{}")).unwrap()
+    }
+
+    #[test]
+    fn openrouter_audio_entries_get_audio_kind_and_are_chat_ineligible() {
+        let conn = connection_defaults("openrouter", &ConnectionKind::OpenRouter);
+        let payload = json!({"data": [
+            {"id":"elevenlabs/eleven-v4","architecture":{"input_modalities":["text"],"output_modalities":["speech"]},
+             "endpoints":["/api/v1/audio/speech"],"pricing":{"prompt":"0.00004","completion":"0"}},
+            {"id":"openai/whisper-1","architecture":{"input_modalities":["audio"],"output_modalities":["transcription"]},
+             "endpoints":["/api/v1/audio/transcriptions"],"pricing":{"prompt":"0.000006","completion":"0"}},
+            {"id":"openai/gpt-audio","architecture":{"input_modalities":["text","audio"],"output_modalities":["text","audio"]},
+             "endpoints":["/api/v1/chat/completions"],"pricing":{"prompt":"0.0000025","completion":"0.00001"}},
+            {"id":"openai/plain","architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+             "pricing":{"prompt":"0.000001","completion":"0.000002"}},
+            {"id":"cohere/transcribe-2:batch","architecture":{"input_modalities":["audio"],"output_modalities":["transcription"]},
+             "endpoints":["/api/v1/batches"],"pricing":{"prompt":"0.00001","completion":"0"}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        let by = |m: &str| rows.iter().find(|r| r.model == m).unwrap_or_else(|| panic!("missing {m}"));
+        let speech = by("elevenlabs/eleven-v4");
+        let scaps = row_caps(speech);
+        assert_eq!(scaps["audioKind"], json!("speech"), "speech kind: {scaps}");
+        assert_eq!(scaps["eligible"], json!(false), "audio row never chat eligible: {scaps}");
+        assert_eq!(speech.supports_audio, Some(true), "audio row supports_audio true");
+        assert!(!direct_row_ok(speech), "speech row not direct chat pick");
+        let stt = by("openai/whisper-1");
+        assert_eq!(row_caps(stt)["audioKind"], json!("transcription"), "stt kind");
+        assert_eq!(row_caps(stt)["eligible"], json!(false), "stt ineligible chat");
+        let gpt = by("openai/gpt-audio");
+        assert!(row_caps(gpt).get("audioKind").is_none(), "gpt-audio is chat audio out, not speech: {}", row_caps(gpt));
+        assert_eq!(row_caps(gpt)["eligible"], json!(true), "gpt-audio stays chat eligible");
+        assert_eq!(gpt.supports_audio, Some(true), "gpt-audio input audio");
+        let plain = by("openai/plain");
+        assert!(row_caps(plain).get("audioKind").is_none());
+        assert_eq!(row_caps(plain)["eligible"], json!(true));
+        assert!(!rows.iter().any(|r| r.model.contains(":batch")), ":batch skipped");
+    }
+
+    #[test]
+    fn openrouter_nested_architecture_modalities_and_output_modalities() {
+        let conn = connection_defaults("openrouter", &ConnectionKind::OpenRouter);
+        let payload = json!({"data": [
+            {"id":"google/gemini-helium","architecture":{"modality":"text+image+audio+file+video->text",
+              "input_modalities":["audio","file","image","text","video"],"output_modalities":["text"]},
+             "pricing":{"prompt":"0.000001","completion":"0.000002"}},
+            {"id":"google/lyria-4","architecture":{"input_modalities":["text"],"output_modalities":["audio"]},
+             "pricing":{"prompt":"0","completion":"0","request":"0.1"}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        let gem = rows.iter().find(|r| r.model == "google/gemini-helium").unwrap();
+        assert_eq!(gem.supports_vision, Some(true), "image from architecture");
+        assert_eq!(gem.supports_document, Some(true), "file -> document");
+        assert_eq!(gem.supports_audio, Some(true), "audio from architecture");
+        assert_eq!(gem.supports_video, Some(true), "video from architecture");
+        let caps = row_caps(gem);
+        assert_eq!(caps["inputModalities"], json!(["audio","file","image","text","video"]), "caps input modalities: {caps}");
+        assert_eq!(caps["outputModalities"], json!(["text"]), "caps output modalities: {caps}");
+        let lyria = rows.iter().find(|r| r.model == "google/lyria-4").unwrap();
+        assert_eq!(lyria.supports_vision, Some(false), "explicit false from architecture list");
+        assert_eq!(lyria.supports_audio, Some(false), "audio output not input audio");
+        assert_eq!(lyria.input_per_m, None, "request-priced has no token input price");
+        assert_eq!(lyria.output_per_m, None, "request-priced has no token output price");
+        let lc = row_caps(lyria);
+        assert_eq!(lc.pointer("/pricing/basis"), Some(&json!("request")), "pricing basis request: {lc}");
+        assert_eq!(lc.pointer("/pricing/requestUsd"), Some(&json!(0.1)), "requestUsd: {lc}");
+        assert_eq!(lc["outputModalities"], json!(["audio"]));
+    }
+
+    #[test]
+    fn openrouter_pricing_dynamic_request_free_audio_and_overrides() {
+        let conn = connection_defaults("openrouter", &ConnectionKind::OpenRouter);
+        let payload = json!({"data": [
+            {"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
+            {"id":"some/free-model:free","pricing":{"prompt":"0","completion":"0"}},
+            {"id":"openai/gpt-audio","architecture":{"output_modalities":["text","audio"]},
+             "pricing":{"prompt":"0.0000025","completion":"0.00001","audio":"0.000032","audio_output":"0.000064"}},
+            {"id":"img/model","pricing":{"prompt":"0","completion":"0","image_output":"0.02"}},
+            {"id":"openai/gpt-6.2-cyber","pricing":{"prompt":"0.00004","completion":"0.0002",
+             "overrides":[{"min_prompt_tokens":272000,"prompt":"0.00008","completion":"0.0003"}]}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        let by = |m: &str| rows.iter().find(|r| r.model == m).unwrap_or_else(|| panic!("missing {m}"));
+        let dynm = by("openrouter/auto");
+        assert_eq!(dynm.input_per_m, None, "dynamic negative sentinel rejected");
+        assert_eq!(dynm.output_per_m, None);
+        assert_eq!(row_caps(dynm).pointer("/pricing/basis"), Some(&json!("dynamic")));
+        let free = by("some/free-model:free");
+        assert_eq!(free.input_per_m, Some(0.0), "free is real 0.0");
+        assert_eq!(free.output_per_m, Some(0.0));
+        assert_eq!(row_caps(free).pointer("/pricing/basis"), Some(&json!("free")));
+        let gpt = by("openai/gpt-audio");
+        assert_eq!(gpt.input_per_m, Some(2.5));
+        assert_eq!(gpt.output_per_m, Some(10.0));
+        let gc = row_caps(gpt);
+        assert_eq!(gc.pointer("/pricing/audioUsd"), Some(&json!(0.000032)), "{gc}");
+        assert_eq!(gc.pointer("/pricing/audioOutputUsd"), Some(&json!(0.000064)), "{gc}");
+        let img = by("img/model");
+        assert_eq!(img.input_per_m, None, "image-priced has no token price");
+        assert_eq!(img.output_per_m, None);
+        assert_eq!(row_caps(img).pointer("/pricing/basis"), Some(&json!("image")));
+        let ov = by("openai/gpt-6.2-cyber");
+        assert_eq!(ov.input_per_m, Some(40.0));
+        assert_eq!(ov.output_per_m, Some(200.0));
+        let steps: Value = serde_json::from_str(ov.price_steps_json.as_deref().unwrap_or("null")).unwrap();
+        let step = steps.as_array().and_then(|a| a.iter().find(|s| s["aboveTokens"] == 272000)).expect("override step");
+        assert_eq!(step["inputPerM"], json!(80.0), "override input per M: {step}");
+        assert_eq!(step["outputPerM"], json!(300.0), "override output per M: {step}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn openrouter_refresh_fetches_audio_family_and_merges() {
+        // axum mock splits responses by query string.
+        let router = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|uri: axum::http::Uri| async move {
+                if uri.query().unwrap_or("").contains("output_modalities=") {
+                    axum::Json(json!({"data": [
+                        {"id":"elevenlabs/eleven-v4","architecture":{"input_modalities":["text"],"output_modalities":["speech"]},
+                         "endpoints":["/api/v1/audio/speech"],"pricing":{"prompt":"0.00004","completion":"0"}},
+                        {"id":"openai/plain","architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+                         "pricing":{"prompt":"0.000009","completion":"0.000009"}}
+                    ]}))
+                } else {
+                    axum::Json(json!({"data": [
+                        {"id":"openai/plain","architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+                         "pricing":{"prompt":"0.000001","completion":"0.000002"}}
+                    ]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let mut conn = connection_defaults("openrouter", &ConnectionKind::OpenRouter);
+        conn.base_url = format!("http://{addr}/v1");
+        conn.models_url = format!("http://{addr}/v1/models");
+        let svc = service_with(store.clone(), vec![conn]);
+        let n = svc.refresh_connection_models("openrouter").await.unwrap();
+        assert_eq!(n, 2, "union of default + audio family rows");
+        let rows = store.catalog_rows_for_conn("openrouter").unwrap();
+        let models: Vec<&str> = rows.iter().map(|r| r.model.as_str()).collect();
+        assert!(models.contains(&"openai/plain"), "{models:?}");
+        assert!(models.contains(&"elevenlabs/eleven-v4"), "{models:?}");
+        let plain = rows.iter().find(|r| r.model == "openai/plain").unwrap();
+        assert_eq!(plain.input_per_m, Some(1.0), "duplicate keeps first/default entry price");
+        let speech = rows.iter().find(|r| r.model == "elevenlabs/eleven-v4").unwrap();
+        assert_eq!(row_caps(speech)["audioKind"], json!("speech"));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn opencode_zen_in_allowance_poll_set() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let svc = service_with(
+            store.clone(),
+            vec![
+                connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen),
+                connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo),
+            ],
+        );
+        let ids = svc.allowance_connection_ids();
+        assert!(ids.contains(&"opencode-zen".to_string()), "zen polled: {ids:?}");
+        store.shutdown().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zen_allowance_parses_payg_entitlement_and_clears_unauthorized() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"id":"paid-chat","cost":{"text":{"input":{"price":0.042},"output":{"price":0.0}}}},
+                    {"id":"deepseek-v4.1-flash-free","cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+                ]
+            })))
+            .mount(&mock)
+            .await;
+        let mut conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        conn.meter_url = Some(format!("{}/v1/models", mock.uri()));
+        conn.meter_fallback_url = None;
+        let zen_key: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> = Arc::new(|id: &str| {
+            if id == "opencode-zen" || id == "zen2" {
+                Some("sk-zen-test-key".to_string())
+            } else {
+                None
+            }
+        });
+        let svc = service_with(store.clone(), vec![conn]).with_key_resolver(zen_key.clone());
+        assert_eq!(svc.refresh_allowance("opencode-zen").await.unwrap(), 1);
+        let rows = store.allowance_rows("opencode-zen").unwrap();
+        assert_eq!(rows.len(), 1, "one zen_balance row: {rows:?}");
+        assert_eq!(rows[0].window, "zen_balance");
+        assert_eq!(rows[0].remaining_pct, Some(1.0), "paid models => entitled");
+        let raw: Value = serde_json::from_str(rows[0].raw_json.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["payg_entitled"], json!(true));
+        assert_eq!(raw["paid_model_count"], json!(1));
+
+        // Only free models => not entitled.
+        let mock2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id":"deepseek-v4.1-flash-free","cost":{"text":{"input":{"price":0},"output":{"price":0}}}}]
+            })))
+            .mount(&mock2)
+            .await;
+        let mut conn2 = connection_defaults("zen2", &ConnectionKind::OpenCodeZen);
+        conn2.meter_url = Some(format!("{}/v1/models", mock2.uri()));
+        conn2.meter_fallback_url = None;
+        let svc2 = service_with(store.clone(), vec![conn2]).with_key_resolver(zen_key);
+        assert_eq!(svc2.refresh_allowance("zen2").await.unwrap(), 1);
+        let r2 = store.allowance_rows("zen2").unwrap();
+        assert_eq!(r2[0].remaining_pct, Some(0.0), "free-only => not entitled");
+        store.shutdown().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zen_keyless_refresh_never_marks_entitled() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id":"paid-chat","cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}}]
+            })))
+            .mount(&mock)
+            .await;
+        let mut conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        conn.meter_url = Some(format!("{}/v1/models", mock.uri()));
+        conn.meter_fallback_url = None;
+        let svc = service_with(store.clone(), vec![conn]);
+        assert_eq!(svc.refresh_allowance("opencode-zen").await.unwrap(), 0);
+        assert!(store.allowance_rows("opencode-zen").unwrap().is_empty(), "keyless public listing never proves entitlement");
+        let reqs = mock.received_requests().await.unwrap_or_default();
+        assert!(reqs.is_empty(), "no keyless meter request sent: {reqs:?}");
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn zen_nonfree_rows_gated_and_free_variants_allowed() {
+        let conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        let payload = json!({"data": [
+            {"id":"deepseek-v4.1-flash","type":"chat","cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}},
+            {"id":"deepseek-v4.1-flash-free","type":"chat","cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+            {"id":"jev-1.13-free","type":"decision","api":{"systemone":{"base_url":"https://x"}},
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        let paid = rows.iter().find(|r| r.model == "deepseek-v4.1-flash").unwrap();
+        let pc = row_caps(paid);
+        assert_eq!(pc["zenRequiresBalance"], json!(true), "paid zen flagged: {pc}");
+        assert!(!direct_row_ok(paid), "unentitled paid zen row excluded from direct listing");
+        let free = rows.iter().find(|r| r.model == "deepseek-v4.1-flash-free").unwrap();
+        assert!(row_caps(free).get("zenRequiresBalance").is_none(), "free zen not gated: {}", row_caps(free));
+        let decision = rows.iter().find(|r| r.model == "jev-1.13-free").unwrap();
+        assert!(row_caps(decision).get("zenRequiresBalance").is_none(), "free decision not gated");
+        // Go connection rows are never gated by Zen balance.
+        let go = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
+        let gp = json!({"data":[{"id":"go-chat","type":"chat","cost":{"text":{"input":{"price":0.07},"output":{"price":0.14}}}}]});
+        let grows = parse_models_payload(&go, &gp, 42);
+        assert!(row_caps(&grows[0]).get("zenRequiresBalance").is_none(), "Go never gated");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zen_allowance_stamps_entitlement_into_catalog_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        let payload = json!({"data": [
+            {"id":"paid-chat","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}},
+            {"id":"free-chat-free","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        store.upsert_catalog(rows).unwrap();
+        let stored = store.catalog_rows_for_conn("opencode-zen").unwrap();
+        let paid_before = stored.iter().find(|r| r.model == "paid-chat").unwrap();
+        assert!(crate::catalog::zen_row_restricted(&row_caps(paid_before)), "restricted before entitlement");
+        assert!(!direct_row_ok(paid_before), "restricted row excluded before entitlement");
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id":"paid-chat","cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}}]
+            })))
+            .mount(&mock)
+            .await;
+        let mut conn2 = conn.clone();
+        conn2.meter_url = Some(format!("{}/v1/models", mock.uri()));
+        conn2.meter_fallback_url = None;
+        let key_for: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+            Arc::new(|id: &str| (id == "opencode-zen").then(|| "sk-zen-test-key".to_string()));
+        let svc = service_with(store.clone(), vec![conn2]).with_key_resolver(key_for);
+        assert_eq!(svc.refresh_allowance("opencode-zen").await.unwrap(), 1);
+        let stored = store.catalog_rows_for_conn("opencode-zen").unwrap();
+        let paid = stored.iter().find(|r| r.model == "paid-chat").unwrap();
+        assert!(direct_row_ok(paid), "fresh entitlement unlocks paid row: {}", row_caps(paid));
+        let free = stored.iter().find(|r| r.model == "free-chat-free").unwrap();
+        assert!(!crate::catalog::zen_row_restricted(&row_caps(free)), "free row never balance-restricted");
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn gui_catalog_row_view_contract_fields() {
+        let mut row = crate::store::CatalogRow::default();
+        row.conn = "zen".to_string();
+        row.model = "paid-chat".to_string();
+        row.caps_extra_json = Some(json!({
+            "zdrPrivate": false,
+            "eligible": true,
+            "api": "chat-completions",
+            "audioKind": "speech",
+            "inputModalities": ["text", "audio"],
+            "outputModalities": ["speech"],
+            "effortVariants": ["low", "medium", "high"],
+            "pricing": {"basis": "request", "requestUsd": 0.1},
+            "zenRequiresBalance": true
+        }).to_string());
+        let v = crate::gui::catalog_row_view(&row);
+        assert_eq!(v["audioKind"], "speech");
+        assert_eq!(v["inputModalities"], json!(["text", "audio"]));
+        assert_eq!(v["outputModalities"], json!(["speech"]));
+        assert_eq!(v["effortVariants"], json!(["low", "medium", "high"]));
+        assert_eq!(v["priceBasis"], "request");
+        assert_eq!(v["pricingLabel"], "$0.10 / request");
+        assert_eq!(v["zenRestricted"], true, "unentitled non-free zen row flagged");
+        let mut free = crate::store::CatalogRow::default();
+        free.conn = "zen".to_string();
+        free.model = "free-chat-free".to_string();
+        free.caps_extra_json = Some(json!({
+            "eligible": true, "api": "chat-completions",
+            "pricing": {"basis": "free"}
+        }).to_string());
+        let fv = crate::gui::catalog_row_view(&free);
+        assert_eq!(fv["zenRestricted"], false);
+        assert_eq!(fv["priceBasis"], "free");
+        assert_eq!(fv["pricingLabel"], "");
     }
 }

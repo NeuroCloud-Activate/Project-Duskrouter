@@ -22,8 +22,8 @@
 <body class="{{ shell.frame_class }}">
 <div class="{{ shell.shell_class }}">
 <header class="top-bar">
-  <a class="brand" href="/gui/home" title="DuskRouter home - mode, routers and the JEV judge at a glance"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 64" width="150" height="32" role="img" aria-label="DuskRouter"><rect x="0" y="0" width="64" height="64" rx="12" fill="#181716"/><path d="M16 46 V18 h8 a14 14 0 0 1 0 28 h-8" fill="none" stroke="#ede7e1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><line x1="37" y1="23" x2="45.5" y2="41" stroke="#181716" stroke-width="7"/><line x1="54" y1="23" x2="45.5" y2="41" stroke="#181716" stroke-width="7"/><line x1="37" y1="23" x2="45.5" y2="41" stroke="#d2c4b4" stroke-width="4"/><line x1="54" y1="23" x2="45.5" y2="41" stroke="#d2c4b4" stroke-width="4"/><circle cx="37" cy="23" r="5" fill="#ede7e1" stroke="#181716" stroke-width="2"/><circle cx="54" cy="23" r="5" fill="#e1b16a" stroke="#181716" stroke-width="2"/><circle cx="45.5" cy="41" r="5" fill="#dd8c89" stroke="#181716" stroke-width="2"/><text x="84" y="42" font-family="ui-rounded, 'SF Pro Rounded', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-weight="700" font-size="30" fill="#ede7e1">DuskRouter</text></svg><span class="brand-sub">Good models, fewer guesses.</span></a>
-  {% if shell.show_nav %}
+  <a class="brand" href="{{ shell.home_href }}" title="DuskRouter home - mode, routers and the JEV judge at a glance"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 64" width="150" height="32" role="img" aria-label="DuskRouter"><rect x="0" y="0" width="64" height="64" rx="12" fill="#181716"/><path d="M16 46 V18 h8 a14 14 0 0 1 0 28 h-8" fill="none" stroke="#ede7e1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><line x1="37" y1="23" x2="45.5" y2="41" stroke="#181716" stroke-width="7"/><line x1="54" y1="23" x2="45.5" y2="41" stroke="#181716" stroke-width="7"/><line x1="37" y1="23" x2="45.5" y2="41" stroke="#d2c4b4" stroke-width="4"/><line x1="54" y1="23" x2="45.5" y2="41" stroke="#d2c4b4" stroke-width="4"/><circle cx="37" cy="23" r="5" fill="#ede7e1" stroke="#181716" stroke-width="2"/><circle cx="54" cy="23" r="5" fill="#e1b16a" stroke="#181716" stroke-width="2"/><circle cx="45.5" cy="41" r="5" fill="#dd8c89" stroke="#181716" stroke-width="2"/><text x="84" y="42" font-family="ui-rounded, 'SF Pro Rounded', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-weight="700" font-size="30" fill="#ede7e1">DuskRouter</text></svg><span class="brand-sub">Good models, fewer guesses.</span></a>
+  {% if shell.show_nav %}{% if shell.is_admin %}
   <nav class="top-nav" aria-label="Primary">
     <a href="/gui/home" class="nav-link{% if shell.page == "home" %} active{% endif %}"{% if shell.page == "home" %} aria-current="page"{% endif %} title="Home - mode, routers and the JEV judge at a glance"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v10h13V10"/><path d="M10 20v-6h4v6"/></svg><span>Home</span></a>
     <a href="/gui/providers" class="nav-link{% if shell.page == "providers" %} active{% endif %}"{% if shell.page == "providers" %} aria-current="page"{% endif %} title="Providers - one card per provider account"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg><span>Providers</span></a>
@@ -33,7 +33,7 @@
     <a href="/gui/savings" class="nav-link{% if shell.page == "savings" %} active{% endif %}"{% if shell.page == "savings" %} aria-current="page"{% endif %} title="Savings - estimated cost saved versus the priciest tier"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 6.5v11M15 9.3c-.6-1-1.7-1.5-3-.9-1.7 0-3 .9-3 2.2 0 1.3-1.3 2.2-3 2.2-1.3 0-2.4-.5-3-1.5"/></svg><span>Savings</span></a>
     <a href="/gui/api-keys" class="nav-link{% if shell.page == "api" %} active{% endif %}"{% if shell.page == "api" %} aria-current="page"{% endif %} title="API - generate API keys and copy the MCP address"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 15l-4 4m8-8l4-4m-6 3.5a2.1 2.1 0 1 1 3 3 2.1 2.1 0 1 1-3-3ZM4 20l3.5-3.5M17 4l3 3"/></svg><span>API</span></a>
   </nav>
-  {% endif %}
+  {% endif %}{% endif %}
   <span class="top-spacer"></span>
   {% if shell.auth_enabled %}{% if shell.show_sign_out %}
   <form method="post" action="/gui/logout" class="inline-form">
@@ -44,6 +44,7 @@
   <details class="menu" id="menu">
     <summary class="gear-btn" id="menu-btn" aria-label="Menu" title="Menu - wizard and settings">Menu</summary>
     <div class="menu-panel" id="menu-panel" role="menu">
+      {% if shell.is_admin %}
       <a href="/gui/home" role="menuitem">Home</a>
       <a href="/gui/providers" role="menuitem">Providers</a>
       <a href="/gui/models" role="menuitem">Models</a>
@@ -51,9 +52,13 @@
       <a href="/gui/activity" role="menuitem">Activity</a>
       <a href="/gui/savings" role="menuitem">Savings</a>
       <a href="/gui/api-keys" role="menuitem">API</a>
+      <a href="/gui/users" role="menuitem">Users</a>
       <a href="/gui/dynamic-weighting" role="menuitem">Dynamic Weighting</a>
       <a href="/gui/wizard" role="menuitem">Wizard</a>
       <a href="/gui/settings" role="menuitem">Settings</a>
+      {% else %}
+      <a href="/gui/api-keys" role="menuitem">API keys</a>
+      {% endif %}
     </div>
   </details>
 </header>
@@ -63,7 +68,7 @@
 <main class="content" id="main">
 {% block content %}{% endblock %}
 </main>
-{% if shell.show_nav %}
+{% if shell.show_nav %}{% if shell.is_admin %}
 <nav class="bottom-nav" aria-label="Mobile primary">
   <a href="/gui/home" class="bn-item{% if shell.page == "home" %} active{% endif %}"{% if shell.page == "home" %} aria-current="page"{% endif %} title="Home - mode, routers and the JEV judge at a glance"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v10h13V10"/><path d="M10 20v-6h4v6"/></svg><span>Home</span></a>
   <a href="/gui/models" class="bn-item{% if shell.page == "models" %} active{% endif %}"{% if shell.page == "models" %} aria-current="page"{% endif %} title="Models - every model your providers offer"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg><span>Models</span></a>
@@ -72,7 +77,7 @@
   <a href="/gui/savings" class="bn-item{% if shell.page == "savings" %} active{% endif %}"{% if shell.page == "savings" %} aria-current="page"{% endif %} title="Savings - estimated cost saved versus the priciest tier"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 6.5v11M15 9.3c-.6-1-1.7-1.5-3-.9-1.7 0-3 .9-3 2.2 0 1.3-1.3 2.2-3 2.2-1.3 0-2.4-.5-3-1.5"/></svg><span>Savings</span></a>
   <a href="/gui/api-keys" class="bn-item{% if shell.page == "api" %} active{% endif %}"{% if shell.page == "api" %} aria-current="page"{% endif %} title="API - generate API keys and copy the MCP address"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 15l-4 4m8-8l4-4m-6 3.5a2.1 2.1 0 1 1 3 3 2.1 2.1 0 1 1-3-3ZM4 20l3.5-3.5M17 4l3 3"/></svg><span>API</span></a>
 </nav>
-{% endif %}
+{% endif %}{% endif %}
 <div id="live-region" class="sr-only" aria-live="polite"></div>
 <script type="application/json" id="boot-data">{{ shell.boot_json|safe }}</script>
 <script src="/assets/htmx.min.js" defer></script>

@@ -862,4 +862,33 @@ mod tests {
         let mixed2 = rows2.iter().find(|r| r["ref"] == "mixed").expect("mixed2");
         assert_eq!(mixed2["zdrPrivate"], false);
     }
+
+    #[test]
+    fn custom_free_model_joins_paid_group_only_when_ticked() {
+        // #30: 100millionseek's deepseek-v4.1-flash-free folds into the
+        // deepseek-v4.1-flash group when its Auto-group box is ticked and
+        // drops out of the group when unticked.
+        let mut doc = json!({
+            "duskrouter": {
+                "connections": {
+                    "100millionseek": {"type": "custom", "baseUrl": "https://example.test/v1"},
+                    "opencode": {"type": "opencode-go"},
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": ["100millionseek", "opencode"]},
+            }
+        });
+        let mut by_conn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        by_conn.insert("100millionseek".into(), vec!["deepseek-v4.1-flash-free".into()]);
+        by_conn.insert("opencode".into(), vec!["deepseek-v4.1-flash".into()]);
+        let groups = grouped_keys(&doc, &by_conn);
+        assert_eq!(groups.len(), 1, "ticked custom -free member joins the group");
+        assert_eq!(groups[0].key, "deepseek-v4.1-flash");
+        assert_eq!(groups[0].members.len(), 2);
+        assert!(groups[0].members.iter().any(|(c, m)| c == "100millionseek" && m == "deepseek-v4.1-flash-free"));
+        // Unticked: the custom provider drops out; one remaining member is
+        // not a strict group.
+        doc["duskrouter"]["dynamicWeighting"] = json!({"autoGroupProviders": ["opencode"]});
+        assert!(grouped_keys(&doc, &by_conn).is_empty(), "unticked custom -free provider is excluded from the group");
+    }
 }

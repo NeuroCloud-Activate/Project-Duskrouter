@@ -28,6 +28,7 @@ pub mod auth;
 pub mod benchmarks;
 pub mod calibration;
 pub mod catalog;
+pub mod claude_sidecar;
 pub mod config_store;
 pub mod connections;
 pub mod context_fit;
@@ -949,6 +950,7 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone())
         .merge(gui)
         .merge(mcp)
+        .merge(crate::claude_sidecar::routes(state.clone()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             proxy::auth_middleware,
@@ -2014,11 +2016,15 @@ mod tests {
         ]);
         let (out, changed) = apply_catalog_post_refresh_migrations(&doc, &by_conn);
         assert!(changed, "first pass must change provider-qualified tiers");
-        assert_eq!(out["auto"]["tiers"]["SIMPLE"][0], json!("muse-ember-1.1"));
-        assert_eq!(out["auto"]["tiers"]["SIMPLE"][1], json!("claude-haiku-5-5"));
-        assert_eq!(out["auto"]["tiers"]["SIMPLE"][2], json!("claude-bridge/claude-sonnet-5-6#xhigh"));
-        assert_eq!(out["auto"]["tiers"]["SIMPLE"][3], json!("local/swift-qwen4-35b#xhigh"));
-        assert_eq!(out["auto"]["tiers"]["MEDIUM"], json!(["muse-ember-1.1"]));
+        assert_eq!(out["auto"]["tiers"]["SIMPLE"], json!([
+            "muse-ember-1.1#xhigh",
+            "muse-ember-1.1#max",
+            "muse-ember-1.1#high",
+            "claude-haiku-5-5#high",
+            "claude-bridge/claude-sonnet-5-6#xhigh",
+            "local/swift-qwen4-35b#xhigh"
+        ]), "#21 preserves #effort on grouped and bare refs");
+        assert_eq!(out["auto"]["tiers"]["MEDIUM"], json!(["muse-ember-1.1#max"]));
         assert_eq!(out["auto"]["shareGroups"], json!({}));
         let (out2, changed2) = apply_catalog_post_refresh_migrations(&out, &by_conn);
         assert!(!changed2, "second pass must be a no-op");
@@ -2071,6 +2077,14 @@ fn build_live_engine(
                 if !b.is_empty() {
                     cfg = connections::with_base_url(cfg, b);
                 }
+            }
+            // claudeSidecar serves /healthz (with its model list), not
+            // /v1/models; polling the latter 404s every cycle.
+            if v.get("claudeSidecar").and_then(serde_json::Value::as_bool) == Some(true)
+                && !cfg.base_url.is_empty()
+            {
+                cfg.models_url = format!("{}/healthz", cfg.base_url.trim_end_matches('/'));
+                cfg.models_fallback_url = None;
             }
             cfg
         })

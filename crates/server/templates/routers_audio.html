@@ -61,7 +61,7 @@
 {% for card in named_transcription_cards %}
 <section class="card" id="{{ card.card_id }}">
 <h2>Transcription — <code>{{ card.router_key }}</code></h2>
-<p class="muted">Call this router as <code>{{ card.router_key }}</code> in transcription requests. Models are tried in order, top first.</p>
+<p class="muted">Call this router as <code class="router-call-model">{{ card.router_key }}</code> in transcription requests. Models are tried in order, top first.</p>
 <form method="post" action="/gui/routers/audio-chains" id="{{ card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ card.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ card.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
@@ -82,7 +82,7 @@
 {% for card in named_speech_cards %}
 <section class="card" id="{{ card.card_id }}">
 <h2>Speech — <code>{{ card.router_key }}</code></h2>
-<p class="muted">Call this router as <code>{{ card.router_key }}</code> in speech requests. Models are tried in order, top first.</p>
+<p class="muted">Call this router as <code class="router-call-model">{{ card.router_key }}</code> in speech requests. Models are tried in order, top first.</p>
 <form method="post" action="/gui/routers/audio-chains" id="{{ card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ card.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ card.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">

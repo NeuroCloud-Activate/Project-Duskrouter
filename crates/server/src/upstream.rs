@@ -2010,7 +2010,18 @@ impl ReqwestUpstreamClient {
                 String::new()
             };
             let apply_key = |headers: &mut reqwest::header::HeaderMap, key: &Option<String>| {
-                if is_claude_token_conn {
+                if conn_cfg.get("claudeSidecar").and_then(Value::as_bool) == Some(true) {
+                    // #18: claude sidecar accepts x-darkrouter-bridge-secret
+                    // only; never send x-api-key or Bearer.
+                    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+                    if let Some(k) = key {
+                        if let Ok(v) = HeaderValue::from_str(k) {
+                            headers.insert("x-darkrouter-bridge-secret", v);
+                        }
+                    }
+                    headers.remove("x-api-key");
+                    headers.remove("authorization");
+                } else if is_claude_token_conn {
                     headers.insert(
                         "anthropic-version",
                         HeaderValue::from_static("2023-06-01"),
@@ -2081,6 +2092,15 @@ impl ReqwestUpstreamClient {
                 deidentify_body(&mut body);
                 claude_token_prepare_body(&mut body, &target);
             }
+            apply_long_lived_prompt_cache(
+                &mut body,
+                send_dialect,
+                conn_kind,
+                &conn_cfg,
+                &target.r.model,
+                &base,
+                config.as_ref(),
+            );
             let payload = serde_json::to_vec(&body).map_err(|e| {
                 UpstreamError::new(ErrorClass::BadRequest, format!("encode request: {e}"))
             })?;
@@ -2115,6 +2135,7 @@ impl ReqwestUpstreamClient {
                             retry_headers.remove("authorization");
                             retry_headers.remove("x-api-key");
                             retry_headers.remove("x-goog-api-key");
+                            retry_headers.remove("x-darkrouter-bridge-secret");
                             apply_key(&mut retry_headers, &key_candidates[key_idx]);
                             headers = retry_headers;
                             continue;
@@ -2201,6 +2222,324 @@ pub struct StalledStream {
     next_ping: Option<tokio::time::Instant>,
     deadline: Option<tokio::time::Instant>,
     deadline_message: Option<String>,
+}
+
+/// True for OpenAI models at GPT-5.6 or newer (gpt-5.6*, gpt-5.7+*, gpt-6+*).
+fn openai_gpt56_plus(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let name = m.rsplit('/').next().unwrap_or(&m);
+    let Some(rest) = name.strip_prefix("gpt-") else { return false; };
+    let head: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let mut it = head.split('.');
+    let major: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    major > 5 || (major == 5 && minor >= 6)
+}
+
+/// Paths of explicit Anthropic `cache_control` block breakpoints in
+/// deterministic order: system blocks, tools, then message content blocks.
+fn anthropic_cache_control_paths(body: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_block = |base: String, v: &Value| {
+        if v.get("cache_control").map(|c| c.is_object()).unwrap_or(false) {
+            out.push(format!("{base}/cache_control"));
+        }
+    };
+    if let Some(system) = body.get("system").and_then(Value::as_array) {
+        for (i, b) in system.iter().enumerate() {
+            push_block(format!("/system/{i}"), b);
+        }
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for (i, b) in tools.iter().enumerate() {
+            push_block(format!("/tools/{i}"), b);
+        }
+    }
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for (i, m) in messages.iter().enumerate() {
+            if let Some(content) = m.get("content").and_then(Value::as_array) {
+                for (j, b) in content.iter().enumerate() {
+                    push_block(format!("/messages/{i}/content/{j}"), b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// #12: global long-lived prompt cache injection (>=1h). Gated on
+/// `duskrouter.longLivedPromptCache`; returns true when the body changed.
+/// Anthropic: 1h `cache_control`; OpenAI: Responses 12h options / 24h retention.
+pub fn apply_long_lived_prompt_cache(
+    body: &mut Value,
+    dialect: Dialect,
+    kind: crate::connections::ConnectionKind,
+    conn_cfg: &Value,
+    model: &str,
+    base_url: &str,
+    config: &Value,
+) -> bool {
+    if config.get("duskrouter").and_then(|d| d.get("longLivedPromptCache")).and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    use crate::connections::ConnectionKind as CK;
+    let sidecar = conn_cfg.get("claudeSidecar").and_then(Value::as_bool) == Some(true);
+    match dialect {
+        Dialect::AnthropicMessages => {
+            // Anthropic direct only: not sidecar, not bridge, not Bedrock.
+            if sidecar || !matches!(kind, CK::Anthropic | CK::ClaudeToken) {
+                return false;
+            }
+            if base_url.to_ascii_lowercase().contains("bedrock") {
+                return false;
+            }
+            if body.get("cache_control").map(|c| c.is_object()).unwrap_or(false) {
+                if body.pointer("/cache_control/ttl").and_then(Value::as_str) == Some("1h") {
+                    return false;
+                }
+                body["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
+                return true;
+            }
+            let paths = anthropic_cache_control_paths(body);
+            if paths.is_empty() {
+                body["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
+                return true;
+            }
+            // Existing explicit breakpoints: upgrade non-1h ones in place
+            // (never add a 5th breakpoint, never leave 5m mixed in).
+            let mut changed = false;
+            for path in paths {
+                let is_1h = body.pointer(&path)
+                    .and_then(|cc| cc.get("ttl"))
+                    .and_then(Value::as_str) == Some("1h");
+                if !is_1h {
+                    if let Some(cc) = body.pointer_mut(&path) {
+                        *cc = json!({"type": "ephemeral", "ttl": "1h"});
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        }
+        Dialect::Responses | Dialect::OpenAiChat => {
+            // [OI] only: never spray onto Custom/OpenRouter/DeepSeek/Go/etc.
+            if kind != CK::OpenAi {
+                return false;
+            }
+            let gpt56 = openai_gpt56_plus(model);
+            if dialect == Dialect::Responses {
+                if gpt56 {
+                    if body.pointer("/prompt_cache_options/ttl").and_then(Value::as_str) == Some("12h") {
+                        return false;
+                    }
+                    let mut opts = body.get("prompt_cache_options").and_then(Value::as_object).cloned().unwrap_or_default();
+                    opts.insert("ttl".to_string(), json!("12h"));
+                    body["prompt_cache_options"] = Value::Object(opts);
+                    return true;
+                }
+                if body.get("prompt_cache_retention").and_then(Value::as_str) == Some("24h") {
+                    return false;
+                }
+                body["prompt_cache_retention"] = json!("24h");
+                return true;
+            }
+            // Chat completions: prompt_cache_options 12h is Responses-only;
+            // retention applies to earlier models (5.6+ ignores retention).
+            if gpt56 {
+                return false;
+            }
+            if body.get("prompt_cache_retention").and_then(Value::as_str) == Some("24h") {
+                return false;
+            }
+            body["prompt_cache_retention"] = json!("24h");
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod lane_pdw_cache_tests {
+    use super::*;
+    use crate::connections::ConnectionKind;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn cache_cfg(on: bool) -> Value {
+        json!({"duskrouter": {"longLivedPromptCache": on}})
+    }
+
+    #[test]
+    fn cache_toggle_off_never_mutates_body() {
+        let mut body = json!({"model": "claude-sonnet-4-5", "messages": []});
+        let before = body.clone();
+        let changed = apply_long_lived_prompt_cache(&mut body, Dialect::AnthropicMessages, ConnectionKind::Anthropic, &json!({}), "claude-sonnet-4-5", "https://api.anthropic.com", &cache_cfg(false));
+        assert!(!changed, "off toggle reports no change");
+        assert_eq!(body, before, "off toggle leaves body untouched");
+    }
+
+    #[test]
+    fn anthropic_top_level_1h_cache_when_none_present() {
+        let mut body = json!({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]});
+        let changed = apply_long_lived_prompt_cache(&mut body, Dialect::AnthropicMessages, ConnectionKind::Anthropic, &json!({}), "claude-sonnet-4-5", "https://api.anthropic.com", &cache_cfg(true));
+        assert!(changed);
+        assert_eq!(body.get("cache_control"), Some(&json!({"type": "ephemeral", "ttl": "1h"})), "top-level 1h cache_control: {body}");
+        assert!(!body.to_string().contains("\"5m\""), "never emits 5m: {body}");
+    }
+
+    #[test]
+    fn anthropic_upgrades_existing_block_and_respects_four_breakpoints() {
+        let mut body = json!({
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "t1", "cache_control": {"type": "ephemeral", "ttl": "5m"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}]
+        });
+        let changed = apply_long_lived_prompt_cache(&mut body, Dialect::AnthropicMessages, ConnectionKind::Anthropic, &json!({}), "claude-sonnet-4-5", "https://api.anthropic.com", &cache_cfg(true));
+        assert!(changed);
+        assert!(body.get("cache_control").is_none(), "existing explicit breakpoints: upgrade instead of top-level: {body}");
+        let msg_block = &body["messages"][0]["content"][0]["cache_control"];
+        assert_eq!(msg_block.get("ttl").and_then(Value::as_str), Some("1h"), "last breakpoint upgraded to 1h: {body}");
+        assert!(!body.to_string().contains("\"5m\""), "managed breakpoint no longer 5m: {body}");
+
+        // Four explicit breakpoints: cap stays 4, still no top-level key.
+        let mut full = json!({
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"type": "text", "text": "b", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ],
+            "tools": [
+                {"name": "t1", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"name": "t2", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        apply_long_lived_prompt_cache(&mut full, Dialect::AnthropicMessages, ConnectionKind::Anthropic, &json!({}), "claude-sonnet-4-5", "https://api.anthropic.com", &cache_cfg(true));
+        assert!(full.get("cache_control").is_none(), "full breakpoint set never adds a 5th: {full}");
+        assert_eq!(full["tools"][1]["cache_control"]["ttl"], "1h", "last 5m breakpoint upgraded");
+        let count = full.to_string().matches("cache_control").count();
+        assert_eq!(count, 4, "still exactly four breakpoints: {full}");
+    }
+
+    #[test]
+    fn anthropic_excludes_sidecar_bedrock_and_other_kinds() {
+        for (kind, cfg, base) in [
+            (ConnectionKind::Anthropic, json!({"claudeSidecar": true}), "https://api.anthropic.com"),
+            (ConnectionKind::Anthropic, json!({}), "https://bedrock-runtime.us-east-1.amazonaws.com"),
+            (ConnectionKind::ClaudeBridge, json!({}), "https://api.anthropic.com"),
+            (ConnectionKind::OpenRouter, json!({}), "https://openrouter.ai/api/v1"),
+            (ConnectionKind::Custom, json!({}), "https://api.anthropic.com"),
+        ] {
+            let mut body = json!({"model": "claude-sonnet-4-5", "messages": []});
+            let changed = apply_long_lived_prompt_cache(&mut body, Dialect::AnthropicMessages, kind, &cfg, "claude-sonnet-4-5", base, &cache_cfg(true));
+            assert!(!changed && body.get("cache_control").is_none(), "excluded anthropic target untouched: {kind:?} {cfg} {base} -> {body}");
+        }
+    }
+
+    #[test]
+    fn openai_responses_and_chat_cache_fields_are_model_and_kind_gated() {
+        // GPT-5.6+ on Responses: prompt_cache_options.ttl=12h, preserve mode.
+        let mut body = json!({"model": "gpt-5.6-sol", "prompt_cache_options": {"mode": "explicit"}, "input": []});
+        let changed = apply_long_lived_prompt_cache(&mut body, Dialect::Responses, ConnectionKind::OpenAi, &json!({}), "gpt-5.6-sol", "https://api.openai.com/v1", &cache_cfg(true));
+        assert!(changed);
+        assert_eq!(body["prompt_cache_options"], json!({"mode": "explicit", "ttl": "12h"}), "responses 5.6+ gets 12h preserving mode: {body}");
+        assert!(body.get("prompt_cache_retention").is_none(), "only one cache field for 5.6+");
+        // Earlier model on Responses: retention 24h, no options.
+        let mut body = json!({"model": "gpt-5.1", "input": []});
+        apply_long_lived_prompt_cache(&mut body, Dialect::Responses, ConnectionKind::OpenAi, &json!({}), "gpt-5.1", "https://api.openai.com/v1", &cache_cfg(true));
+        assert_eq!(body.get("prompt_cache_retention"), Some(&json!("24h")), "earlier Responses model gets 24h retention: {body}");
+        assert!(body.get("prompt_cache_options").is_none(), "no 12h options for earlier model");
+        // Earlier chat-completions: retention 24h.
+        let mut body = json!({"model": "gpt-4.1", "messages": []});
+        apply_long_lived_prompt_cache(&mut body, Dialect::OpenAiChat, ConnectionKind::OpenAi, &json!({}), "gpt-4.1", "https://api.openai.com/v1", &cache_cfg(true));
+        assert_eq!(body.get("prompt_cache_retention"), Some(&json!("24h")), "chat target gets 24h retention: {body}");
+        // Never sprayed on non-OpenAI kinds.
+        for kind in [ConnectionKind::Custom, ConnectionKind::OpenRouter, ConnectionKind::DeepSeek, ConnectionKind::OpenAiCompat, ConnectionKind::OpenCodeGo] {
+            let mut body = json!({"model": "gpt-5.6-sol", "input": []});
+            let changed = apply_long_lived_prompt_cache(&mut body, Dialect::Responses, kind, &json!({}), "gpt-5.6-sol", "https://example.test/v1", &cache_cfg(true));
+            assert!(!changed, "non-OpenAI kind never gets cache fields: {kind:?}");
+            assert!(body.get("prompt_cache_options").is_none() && body.get("prompt_cache_retention").is_none(), "no cache fields on {kind:?}: {body}");
+        }
+    }
+
+    #[test]
+    fn openai_cache_keys_stripped_across_anthropic_conversion_before_long_lived_cache() {
+        let target = Candidate {
+            r: ModelRef { provider: "anthropic".into(), model: "claude-sonnet-test".into(), ..Default::default() },
+            dialect: Dialect::AnthropicMessages,
+            supports_reasoning: true,
+            supports_effort_param: true,
+            ..Default::default()
+        };
+        let openai_body = json!({
+            "model": "duskrouter/Auto",
+            "messages": [{"role": "user", "content": "hi"}],
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"ttl": "12h"},
+            "stream_options": {"include_usage": true}
+        });
+        let mut body = crate::anthropic::openai_to_anthropic(&openai_body, &target);
+        for key in ["prompt_cache_retention", "prompt_cache_options", "stream_options"] {
+            assert!(body.get(key).is_none(), "anthropic conversion strips {key}: {body}");
+        }
+        let changed = apply_long_lived_prompt_cache(&mut body, Dialect::AnthropicMessages, ConnectionKind::Anthropic, &json!({}), "claude-sonnet-test", "https://api.anthropic.com", &cache_cfg(true));
+        assert!(changed);
+        assert_eq!(body.get("cache_control"), Some(&json!({"type": "ephemeral", "ttl": "1h"})), "converted anthropic body gets top-level 1h: {body}");
+        assert!(body.get("prompt_cache_options").is_none() && body.get("prompt_cache_retention").is_none(), "no OpenAI cache keys leak: {body}");
+    }
+
+    #[test]
+    fn openai_gpt56_chat_never_gets_invalid_cache_fields() {
+        let mut body = json!({"model": "gpt-5.6-sol", "messages": []});
+        let changed = apply_long_lived_prompt_cache(&mut body, Dialect::OpenAiChat, ConnectionKind::OpenAi, &json!({}), "gpt-5.6-sol", "https://api.openai.com/v1", &cache_cfg(true));
+        assert!(!changed, "gpt5.6+ chat has no valid long-lived cache field");
+        assert!(body.get("prompt_cache_options").is_none(), "prompt_cache_options is Responses-only");
+        assert!(body.get("prompt_cache_retention").is_none(), "5.6+ ignores retention");
+    }
+
+    #[test]
+    fn retry_scrubs_bridge_secret_header() {
+        let src = include_str!("upstream.rs");
+        assert!(src.contains("retry_headers.remove(\"x-darkrouter-bridge-secret\")"), "retry clears bridge secret before re-applying key");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_sidecar_apply_key_sends_bridge_secret_not_api_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1", "type": "message", "role": "assistant",
+                "content": [{"type": "text", "text": "hi"}], "model": "claude-sonnet-4-5",
+                "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}
+            })).insert_header("content-type", "application/json"))
+            .mount(&server).await;
+        let config = json!({
+            "duskrouter": {"connections": {"testconn": {"type": "anthropic", "baseUrl": server.uri(), "claudeSidecar": true}}}
+        });
+        let cell = Arc::new(config);
+        let client = ReqwestUpstreamClient::new(
+            Arc::new(move || cell.clone()),
+            Arc::new(StaticUpstreamKeys(std::collections::BTreeMap::from([(
+                "testconn".to_string(), "sk-sidecar-key".to_string(),
+            )]))),
+        );
+        let ctx = SessionContext::from_headers(&HeaderMap::new(), "auto".into(), autorouter_core_impl::config::RouterCfg::default());
+        let mut target = Candidate::new(ModelRef { provider: "testconn".into(), model: "claude-sonnet-4-5".into(), ..Default::default() });
+        target.dialect = Dialect::AnthropicMessages;
+        target.api = Some("messages".into());
+        let body = json!({"model": "claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+        let sent = client.send(&ctx, &target, body, false).await.unwrap();
+        assert_eq!(sent.status, 200);
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let h = received[0].headers.clone();
+        let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        assert_eq!(get("x-darkrouter-bridge-secret").as_deref(), Some("sk-sidecar-key"), "sidecar gets bridge secret header");
+        assert_eq!(get("anthropic-version").as_deref(), Some("2023-06-01"));
+        assert_eq!(get("x-api-key"), None, "sidecar must not receive x-api-key");
+        assert_eq!(get("authorization"), None, "sidecar must not receive authorization");
+    }
 }
 
 impl StalledStream {
@@ -2369,12 +2708,17 @@ impl Stream for StalledStream {
         if non_empty_str(delta.get("reasoning").unwrap_or(&Value::Null)) {
             return true;
         }
-        if delta
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .map_or(false, |a| !a.is_empty())
-        {
-            return true;
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            if !calls.is_empty() {
+                // #34: the first tool-call delta must identify the call
+                // (id or function name); an arguments-only delta is not a
+                // valid stream start and stays pre-commit so the walk can
+                // try another candidate.
+                return calls.iter().any(|c| {
+                    non_empty_str(c.get("id").unwrap_or(&Value::Null))
+                        || non_empty_str(c.pointer("/function/name").unwrap_or(&Value::Null))
+                });
+            }
         }
         false
     }
@@ -2713,6 +3057,20 @@ pub fn classify_error(status: u16, message: &str, _retry_after: Option<u64>) -> 
 /// candidate may not need the session / may accept the key), never a
 /// walk-stopping BadRequest.
 pub fn classify_walk_error(status: u16, message: &str) -> ErrorClass {
+    // Provider-transient 400 envelope: the provider wraps its own
+    // failure ("please retry later") in a 400, which must walk to the
+    // next candidate like a 5xx, not stop as a client BadRequest.
+    // All three markers are required so genuine client-malformed 400s
+    // (which never carry this envelope) stay walk-stopping BadRequest.
+    if status == 400 {
+        let m = message.to_lowercase();
+        if m.contains("[code=upstream_error]")
+            && m.contains("upstream model service failed to complete the request")
+            && m.contains("please retry later")
+        {
+            return ErrorClass::Server;
+        }
+    }
     let hint = crate::connections::classify_connection_error(status, message);
     match hint.cause {
         "missing_session_id" | "entitlement_error" => ErrorClass::Auth,
@@ -3563,6 +3921,9 @@ struct PostCommitStream {
     done_sent: bool,
     skip_blank: bool,
     next_keepalive: Option<tokio::time::Instant>,
+    /// #34: per-tool-call-index identity `(id, name)` pinned at first sight
+    /// so forwarded OpenAI Chat tool-call deltas stay stable and valid.
+    tool_seen: HashMap<u64, (String, String)>,
 }
 
 impl PostCommitStream {
@@ -3600,6 +3961,7 @@ impl PostCommitStream {
             done_sent: false,
             skip_blank: false,
             next_keepalive: None,
+            tool_seen: HashMap::new(),
         }
     }
 
@@ -3763,16 +4125,21 @@ impl PostCommitStream {
             || (matches!(self.options.dialect, Dialect::Responses)
                 && (line.windows(7).any(|w| w == b"\"done\"")
                     || line.windows(9).any(|w| w == b"\"completed\"")));
-        if !has_usage_marker && !has_finish_marker {
+        // #34: OpenAI Chat tool-call deltas are normalized (stable id/name
+        // per index) before forwarding; other chunks keep the raw path.
+        let has_tool_marker = matches!(self.options.dialect, Dialect::OpenAiChat)
+            && line.windows(12).any(|w| w == b"\"tool_calls\"");
+        if !has_usage_marker && !has_finish_marker && !has_tool_marker {
             out.extend_from_slice(line);
             out.extend_from_slice(b"\n");
             return;
         }
-        let Ok(value) = serde_json::from_slice::<Value>(payload.as_bytes()) else {
+        let Ok(mut value) = serde_json::from_slice::<Value>(payload.as_bytes()) else {
             out.extend_from_slice(line);
             out.extend_from_slice(b"\n");
             return;
         };
+        let tool_rewritten = has_tool_marker && self.normalize_tool_calls(&mut value);
         let has_usage_obj = value.get("usage").map_or(false, |u| u.is_object());
         // Anthropic: observe EVERY event (usage events carry no `usage`
         // object at top level on message_delta's sibling handling, and
@@ -3810,6 +4177,15 @@ impl PostCommitStream {
                 }
             }
         }
+        // #34: rewritten tool-call delta (no usage splice): emit the
+        // rewritten JSON line; the following blank line still adds the
+        // SSE frame terminator.
+        if tool_rewritten && !has_usage_obj && !is_anthropic {
+            out.extend_from_slice(format!("data: {value}").as_bytes());
+            out.extend_from_slice(b"\n");
+            *spliced = true;
+            return;
+        }
         // Anthropic native terminator: mark clean completion so EOF
         // never synthesizes an error frame; the frame forwards verbatim
         // (event: line + data line, no [DONE], no usage splice).
@@ -3833,6 +4209,95 @@ impl PostCommitStream {
             out.extend_from_slice(line);
             out.extend_from_slice(b"\n");
         }
+    }
+
+    /// #34: pin a stable `(id, name)` per OpenAI Chat `tool_calls[].index`.
+    /// First sight fills a missing/empty `id` (`call_{index}`), `type`
+    /// (`function`) and `function.name` (`unknown_tool`); later deltas keep
+    /// absent fields absent (normal accumulation) but normalize blank or
+    /// conflicting id/type/name back to the first-seen identity while
+    /// arguments flow through. Returns true when the chunk changed;
+    /// well-formed deltas take the byte-identical zero-copy path.
+    fn normalize_tool_calls(&mut self, value: &mut Value) -> bool {
+        let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        let mut changed = false;
+        for choice in choices {
+            let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for (pos, call) in calls.iter_mut().enumerate() {
+                let Some(obj) = call.as_object_mut() else {
+                    continue;
+                };
+                let index = obj.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+                let upstream_id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let upstream_name = obj
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let seen = self.tool_seen.get(&index).cloned();
+                let first = seen.is_none();
+                let (id, name) = match seen {
+                    Some(pair) => pair,
+                    None => {
+                        let id = upstream_id
+                            .clone()
+                            .unwrap_or_else(|| format!("call_{index}"));
+                        let name = upstream_name
+                            .clone()
+                            .unwrap_or_else(|| "unknown_tool".to_string());
+                        self.tool_seen.insert(index, (id.clone(), name.clone()));
+                        (id, name)
+                    }
+                };
+                if first {
+                    if upstream_id.is_none() {
+                        obj.insert("id".to_string(), json!(id));
+                        changed = true;
+                    }
+                    if obj.get("type").and_then(Value::as_str) != Some("function") {
+                        obj.insert("type".to_string(), json!("function"));
+                        changed = true;
+                    }
+                } else {
+                    if let Some(id_now) = obj.get("id").and_then(Value::as_str) {
+                        if id_now != id {
+                            obj.insert("id".to_string(), json!(id));
+                            changed = true;
+                        }
+                    }
+                    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+                        if ty != "function" {
+                            obj.insert("type".to_string(), json!("function"));
+                            changed = true;
+                        }
+                    }
+                }
+                let function = obj.entry("function".to_string()).or_insert_with(|| json!({}));
+                if let Some(f) = function.as_object_mut() {
+                    let name_now = f.get("name").and_then(Value::as_str);
+                    if name_now != Some(name.as_str()) && (first || name_now.is_some()) {
+                        f.insert("name".to_string(), json!(name));
+                        changed = true;
+                    }
+                } else {
+                    *function = json!({"name": name});
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn augment_line(&mut self, value: &Value, _line: &[u8], out: &mut BytesMut) -> bool {
@@ -3868,6 +4333,7 @@ impl PostCommitStream {
             }
             return;
         }
+        let had_carry = !self.carry.is_empty();
         let mut joined: Vec<u8> = Vec::with_capacity(self.carry.len() + chunk.len());
         joined.extend_from_slice(&self.carry);
         joined.extend_from_slice(chunk);
@@ -3882,8 +4348,9 @@ impl PostCommitStream {
             // Whole chunk is a partial line tail — hold it, nothing to emit.
             return;
         }
-        if !spliced && self.carry.is_empty() {
-            // Zero-copy: emit the original chunk verbatim.
+        if !spliced && !had_carry && self.carry.is_empty() {
+            // Zero-copy: emit the original chunk verbatim (only when no
+            // carried tail from an earlier chunk is folded into `joined`).
             self.pending.push_back(chunk.clone());
             return;
         }
@@ -3919,6 +4386,246 @@ impl PostCommitStream {
 
 fn is_keepalive_chunk(chunk: &Bytes) -> bool {
     matches!(chunk.as_ref(), b": ping\n\n" | b": ping\r\n\r\n")
+}
+
+#[cfg(test)]
+mod lane_rs_upstream_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn new_tap() -> PostCommitStream {
+        let opts = CommitOptions {
+            dialect: Dialect::OpenAiChat,
+            stream: true,
+            keepalive_interval_ms: 0,
+            client_include_usage: true,
+            ..CommitOptions::default()
+        };
+        let report = ReportCtx {
+            target: ModelRef { provider: "prov".into(), model: "m".into(), variant: None, cost_per_1k: None },
+            tier: String::new(),
+            cause: String::new(),
+            pricer: Arc::new(PriceBook::default()),
+            observer: Arc::new(NoopObserver),
+            redactor: Redactor::default(),
+            core_baseline_cost_usd: None,
+            request_received_ms: 0,
+            upstream_send_started_ms: 0,
+            jev_ms: 0,
+            first_byte_ms: None,
+        };
+        PostCommitStream::new(
+            VecDeque::new(),
+            Box::pin(futures_util::stream::empty()),
+            Vec::new(),
+            UsageAcc::default(),
+            opts,
+            report,
+        )
+    }
+
+    fn drain(tap: &mut PostCommitStream) -> String {
+        let mut out = Vec::new();
+        while let Some(b) = tap.pending.pop_front() {
+            out.extend_from_slice(&b);
+        }
+        String::from_utf8(out).expect("utf8 sse")
+    }
+
+    fn data_chunks(sse: &str) -> Vec<Value> {
+        sse.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|p| *p != "[DONE]")
+            .map(|p| serde_json::from_str(p).expect("chunk json"))
+            .collect()
+    }
+
+    fn tool_chunk(tc: Value) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": null}]
+            })
+        )
+    }
+
+    #[test]
+    fn malformed_tool_call_delta_gets_stable_id_and_name() {
+        // #34: first delta for index 0 arrives with arguments only (no id,
+        // no name) — the shape that made @opencode/ai throw "tool call delta
+        // is missing id or name". Normalizer injects a stable id + name.
+        let mut tap = new_tap();
+        let first = tool_chunk(json!({"index": 0, "function": {"arguments": "{\"a\":1"}}));
+        tap.feed(&Bytes::from(first));
+        let out1 = drain(&mut tap);
+        let chunks1 = data_chunks(&out1);
+        let tc1 = &chunks1[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc1["index"], 0);
+        assert_eq!(tc1["id"], "call_0", "synthesized stable id: {out1}");
+        assert_eq!(tc1["type"], "function");
+        assert_eq!(tc1["function"]["name"], "unknown_tool", "synthesized name: {out1}");
+        assert_eq!(tc1["function"]["arguments"], "{\"a\":1");
+        // Later delta for the same index: conflicting id/type/name are
+        // pinned to the first-seen stable values; arguments still flow.
+        let second = tool_chunk(json!({"index": 0, "id": "other-id", "type": "custom", "function": {"name": "other", "arguments": "}"}}));
+        tap.feed(&Bytes::from(second));
+        let out2 = drain(&mut tap);
+        let chunks2 = data_chunks(&out2);
+        let tc2 = &chunks2[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc2["id"], "call_0", "conflicting later id normalized: {out2}");
+        assert_eq!(tc2["type"], "function");
+        assert_eq!(tc2["function"]["name"], "unknown_tool");
+        assert_eq!(tc2["function"]["arguments"], "}");
+        // [DONE] passes through intact.
+        tap.feed(&Bytes::from_static(b"data: [DONE]\n\n"));
+        let out3 = drain(&mut tap);
+        assert_eq!(out3, "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn parallel_tool_call_indices_each_get_own_id() {
+        let mut tap = new_tap();
+        let chunk = format!(
+            "data: {}\n\n",
+            json!({"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "{\"x\":1}"}},
+                {"index": 1, "function": {"arguments": "{\"y\":2}"}}
+            ]}, "finish_reason": null}]})
+        );
+        tap.feed(&Bytes::from(chunk));
+        let out = drain(&mut tap);
+        let chunks = data_chunks(&out);
+        let calls = chunks[0]["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "call_0");
+        assert_eq!(calls[1]["id"], "call_1");
+        assert!(calls.iter().all(|c| c["function"]["name"] == "unknown_tool"));
+        assert!(calls.iter().all(|c| c["function"]["arguments"].as_str().is_some()));
+    }
+
+    #[test]
+    fn first_delta_with_name_only_gets_id_and_keeps_name() {
+        // llama.cpp shape: name present, id missing. Name is preserved,
+        // id synthesized.
+        let mut tap = new_tap();
+        let chunk = tool_chunk(json!({"index": 0, "function": {"name": "bash", "arguments": ""}}));
+        tap.feed(&Bytes::from(chunk));
+        let out = drain(&mut tap);
+        let chunks = data_chunks(&out);
+        let tc = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc["id"], "call_0");
+        assert_eq!(tc["function"]["name"], "bash");
+    }
+
+    #[test]
+    fn well_formed_tool_call_stream_passes_byte_identical() {
+        // Well-formed: first delta carries id + type + name; later deltas
+        // are arguments-only. Nothing is rewritten: exact bytes emitted.
+        let mut tap = new_tap();
+        let mut sse = String::new();
+        sse.push_str(&tool_chunk(json!({"index": 0, "id": "call_abc", "type": "function", "function": {"name": "bash", "arguments": ""}})));
+        sse.push_str(&tool_chunk(json!({"index": 0, "function": {"arguments": "{\"cmd\":\"ls\"}"}})));
+        sse.push_str("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+        sse.push_str("data: [DONE]\n\n");
+        tap.feed(&Bytes::from(sse.clone()));
+        let out = drain(&mut tap);
+        assert_eq!(out, sse, "well-formed stream must be byte-identical");
+        // A chunk split across two feeds (tail held in carry) also arrives
+        // rebuilt unchanged.
+        let mut tap2 = new_tap();
+        let split_at = sse.len() / 2;
+        tap2.feed(&Bytes::from(sse[..split_at].to_string()));
+        let mid = drain(&mut tap2);
+        tap2.feed(&Bytes::from(sse[split_at..].to_string()));
+        let rest = drain(&mut tap2);
+        assert_eq!(format!("{mid}{rest}"), sse, "split well-formed stream byte-identical");
+    }
+
+    #[test]
+    fn openai_choice_qualifies_requires_tool_id_or_name() {
+        let delta = |tc: Value| json!({"choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": null}]});
+        // Arguments-only first delta (neither id nor name) does not qualify.
+        assert!(!qualify_chunk(Dialect::OpenAiChat, &delta(json!({"index": 0, "function": {"arguments": "{\"a\":1}"}}))));
+        // id-only, name-only, and id+name are legitimate tool deltas.
+        assert!(qualify_chunk(Dialect::OpenAiChat, &delta(json!({"index": 0, "id": "call_1", "function": {"arguments": ""}}))));
+        assert!(qualify_chunk(Dialect::OpenAiChat, &delta(json!({"index": 0, "function": {"name": "bash", "arguments": ""}}))));
+        assert!(qualify_chunk(Dialect::OpenAiChat, &delta(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "bash", "arguments": ""}}))));
+        // Content still qualifies as before.
+        assert!(qualify_chunk(Dialect::OpenAiChat, &json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]})));
+    }
+
+    fn test_upstream_stream(chunks: Vec<&'static str>) -> UpstreamStream {
+        let items: Vec<Result<Bytes, UpstreamError>> = chunks.into_iter().map(|s| Ok(Bytes::from_static(s.as_bytes()))).collect();
+        UpstreamStream {
+            status: 200,
+            headers: HeaderMap::new(),
+            state: CommitState::Buffering,
+            keepalive_ms: 0,
+            body: Box::pin(futures_util::stream::iter(items)),
+            meta: StreamMeta {
+                provider: "prov".into(),
+                model: "m".into(),
+                connection_id: "prov".into(),
+                started_ms: 0,
+                extra: JsonMap::new(),
+                redactor_seeds: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn buffer_and_commit_normalizes_name_only_and_refuses_nameless_first_delta() {
+        let ok_chunks = vec![
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let mut options = CommitOptions {
+            dialect: Dialect::OpenAiChat,
+            stream: true,
+            keepalive_interval_ms: 0,
+            client_include_usage: true,
+            ..CommitOptions::default()
+        };
+        options.target = ModelRef { provider: "prov".into(), model: "m".into(), variant: None, cost_per_1k: None };
+        let mut committed = buffer_and_commit(
+            test_upstream_stream(ok_chunks),
+            options.clone(),
+            Arc::new(PriceBook::default()),
+            Arc::new(NoopObserver),
+        )
+        .await
+        .expect("name-only tool delta commits and normalizes");
+        let mut bytes = Vec::new();
+        while let Some(item) = committed.body.next().await {
+            bytes.extend_from_slice(&item.unwrap());
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let chunks = data_chunks(&text);
+        let tc = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc["id"], "call_0");
+        assert_eq!(tc["function"]["name"], "bash");
+        assert!(text.contains("data: [DONE]\n\n"), "terminator intact: {text}");
+        assert!(text.contains("{\\\"cmd\\\":\\\"ls\\\"}"), "arguments intact: {text}");
+        // Nameless arguments-only stream never commits (pre-commit fails, so
+        // the walk can try another candidate instead of serving a phantom
+        // tool call).
+        let bad_chunks = vec![
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\":1}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let err = buffer_and_commit(
+            test_upstream_stream(bad_chunks),
+            options,
+            Arc::new(PriceBook::default()),
+            Arc::new(NoopObserver),
+        )
+        .await
+        .expect_err("nameless first tool delta must not commit");
+        assert!(err.pre_commit, "stays pre-commit: {err:?}");
+    }
 }
 
 impl Stream for PostCommitStream {
@@ -4919,6 +5626,19 @@ mod tests {
         assert!(classify_pre_token_error(generic).is_fallback());
         assert_eq!(classify_walk_error(400, "bad request"), ErrorClass::BadRequest);
         assert_eq!(classify_error(400, generic, None), ErrorClass::BadRequest);
+    }
+
+    #[test]
+    fn provider_transient_400_is_fallback_not_bad_request() {
+        // Provider-wrapped 400 ("please retry later") is a provider fault,
+        // not a client malformed request: it must walk to the next candidate.
+        let transient = r#"{"error":{"message":"upstream HTTP 400: {\"error\":{\"message\":\"[code=upstream_error] Upstream model service failed to complete the request. Please retry later.\",\"type\":\"upstream_error\",\"code\":\"upstream_error\"}}","type":"invalid_request_error"}}"#;
+        assert_eq!(classify_walk_error(400, transient), ErrorClass::Server);
+        assert!(classify_walk_error(400, transient).is_fallback());
+        assert_eq!(
+            classify_walk_error(400, r#"{"error":{"message":"unknown field xyz"}}"#),
+            ErrorClass::BadRequest
+        );
     }
 
     #[test]

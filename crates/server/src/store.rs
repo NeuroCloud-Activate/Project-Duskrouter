@@ -282,8 +282,8 @@ fn catalog_upsert_sql() -> String {
              supports_effort_param=COALESCE(excluded.supports_effort_param, catalog_models.supports_effort_param), \
              dialect=COALESCE(excluded.dialect, catalog_models.dialect), \
              opencode_only=excluded.opencode_only, \
-             input_per_m=COALESCE(excluded.input_per_m, catalog_models.input_per_m), \
-             output_per_m=COALESCE(excluded.output_per_m, catalog_models.output_per_m), \
+             input_per_m=CASE WHEN json_extract(excluded.caps_extra_json, '$.pricing.basis') IN ('request','image','audio','dynamic') THEN NULL WHEN excluded.input_per_m IS NULL AND (catalog_models.input_per_m < 0 OR json_extract(catalog_models.caps_extra_json, '$.pricing.basis') IN ('request','image','audio','dynamic')) THEN NULL ELSE COALESCE(excluded.input_per_m, catalog_models.input_per_m) END, \
+             output_per_m=CASE WHEN json_extract(excluded.caps_extra_json, '$.pricing.basis') IN ('request','image','audio','dynamic') THEN NULL WHEN excluded.output_per_m IS NULL AND (catalog_models.output_per_m < 0 OR json_extract(catalog_models.caps_extra_json, '$.pricing.basis') IN ('request','image','audio','dynamic')) THEN NULL ELSE COALESCE(excluded.output_per_m, catalog_models.output_per_m) END, \
              cached_input_per_m=COALESCE(excluded.cached_input_per_m, catalog_models.cached_input_per_m), \
              cache_write_per_m=COALESCE(excluded.cache_write_per_m, catalog_models.cache_write_per_m), \
              price_steps_json=COALESCE(excluded.price_steps_json, catalog_models.price_steps_json), supports_document=COALESCE(excluded.supports_document, catalog_models.supports_document), supports_audio=COALESCE(excluded.supports_audio, catalog_models.supports_audio), supports_video=COALESCE(excluded.supports_video, catalog_models.supports_video), \
@@ -527,6 +527,12 @@ CREATE TABLE IF NOT EXISTS key_spend (
 );
 CREATE TABLE IF NOT EXISTS auth_meta (
   k TEXT PRIMARY KEY, v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_users (
+  username TEXT PRIMARY KEY COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  profile TEXT NOT NULL DEFAULT 'Chat',
+  created_ms INTEGER NOT NULL
 );
 ";
 
@@ -1742,6 +1748,51 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+mod lane_cat_store_tests {
+    use super::*;
+
+    fn row(conn: &str, model: &str, input: Option<f64>, output: Option<f64>, caps: serde_json::Value) -> CatalogRow {
+        CatalogRow {
+            conn: conn.to_string(),
+            model: model.to_string(),
+            input_per_m: input,
+            output_per_m: output,
+            caps_extra_json: Some(caps.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upsert_repairs_negative_and_non_token_prices() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.upsert_catalog(vec![
+            row("or", "openrouter/auto", Some(-1_000_000.0), Some(-1_000_000.0), serde_json::json!({})),
+            row("or", "google/lyria-4", Some(0.0), Some(0.0), serde_json::json!({})),
+            row("or", "openai/gpt-6.2-cyber", Some(5.0), Some(25.0), serde_json::json!({})),
+        ]).unwrap();
+        // Refresh: negative sentinel now dynamic with None; stale 0.0 now request basis None.
+        store.upsert_catalog(vec![
+            row("or", "openrouter/auto", None, None, serde_json::json!({"pricing":{"basis":"dynamic"}})),
+            row("or", "google/lyria-4", None, None, serde_json::json!({"pricing":{"basis":"request","requestUsd":0.1}})),
+            row("or", "openai/gpt-6.2-cyber", Some(6.0), Some(30.0), serde_json::json!({"pricing":{"basis":"token"}})),
+        ]).unwrap();
+        let rows = store.catalog_rows_for_conn("or").unwrap();
+        let get = |m: &str| rows.iter().find(|r| r.model == m).unwrap_or_else(|| panic!("missing {m}"));
+        let dynm = get("openrouter/auto");
+        assert_eq!(dynm.input_per_m, None, "negative input cleared");
+        assert_eq!(dynm.output_per_m, None, "negative output cleared");
+        let req = get("google/lyria-4");
+        assert_eq!(req.input_per_m, None, "stale 0.0 cleared for request basis");
+        assert_eq!(req.output_per_m, None, "stale 0.0 cleared for request basis");
+        let norm = get("openai/gpt-6.2-cyber");
+        assert_eq!(norm.input_per_m, Some(6.0));
+        assert_eq!(norm.output_per_m, Some(30.0));
+        store.shutdown().unwrap();
+    }
+}
+
 /// One virtual-key row (B16/Task 22). `key_hash` is the SHA-256 hex
 /// digest of the plaintext token; plaintext is never stored.
 #[derive(Debug, Clone)]
@@ -1963,6 +2014,84 @@ impl Store {
                 "INSERT INTO auth_meta (k, v) VALUES (?1,?2) \
                  ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                 params![k, v],
+            )?;
+            Ok(())
+        })
+    }
+
+    // ------------------------------------------- auth_users (GUI user accounts)
+
+    pub fn auth_users_list(&self) -> Result<Vec<AuthUserRow>> {
+        self.with_read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT username, password_hash, profile, created_ms FROM auth_users ORDER BY username COLLATE NOCASE",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AuthUserRow {
+                    username: r.get(0)?,
+                    password_hash: r.get(1)?,
+                    profile: r.get(2)?,
+                    created_ms: r.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn auth_user_get(&self, username: &str) -> Result<Option<AuthUserRow>> {
+        self.with_read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT username, password_hash, profile, created_ms FROM auth_users WHERE username = ?1 COLLATE NOCASE",
+            )?;
+            let mut rows = stmt.query(params![username.trim()])?;
+            match rows.next()? {
+                Some(r) => Ok(Some(AuthUserRow {
+                    username: r.get(0)?,
+                    password_hash: r.get(1)?,
+                    profile: r.get(2)?,
+                    created_ms: r.get(3)?,
+                })),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn auth_user_insert(&self, row: &AuthUserRow) -> Result<()> {
+        self.auth_write(|c| {
+            c.execute(
+                "INSERT INTO auth_users (username, password_hash, profile, created_ms) VALUES (?1,?2,?3,?4)",
+                params![row.username, row.password_hash, row.profile, row.created_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn auth_user_delete(&self, username: &str) -> Result<()> {
+        self.auth_write(|c| {
+            c.execute("DELETE FROM auth_users WHERE username = ?1 COLLATE NOCASE", params![username.trim()])?;
+            Ok(())
+        })
+    }
+
+    pub fn auth_user_set_password(&self, username: &str, password_hash: &str) -> Result<()> {
+        self.auth_write(|c| {
+            c.execute(
+                "UPDATE auth_users SET password_hash = ?1 WHERE username = ?2 COLLATE NOCASE",
+                params![password_hash, username.trim()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn auth_user_set_profile(&self, username: &str, profile: &str) -> Result<()> {
+        self.auth_write(|c| {
+            c.execute(
+                "UPDATE auth_users SET profile = ?1 WHERE username = ?2 COLLATE NOCASE",
+                params![profile, username.trim()],
             )?;
             Ok(())
         })
@@ -3714,5 +3843,68 @@ mod tests {
         let v = store.auth_get_key(&row.id).unwrap().unwrap().last_used_ms.unwrap();
         assert_eq!(v, 100_000, "touch after the window must advance last_used_ms");
         store.shutdown().unwrap();
+    }
+}
+
+/// Row in `auth_users`: extra GUI/API user accounts created on the Users
+/// page. `password_hash` is an Argon2id PHC string; never rendered.
+#[derive(Debug, Clone)]
+pub struct AuthUserRow {
+    pub username: String,
+    pub password_hash: String,
+    pub profile: String,
+    pub created_ms: i64,
+}
+
+#[cfg(test)]
+mod lane_keys_store_tests {
+    use super::*;
+
+    #[test]
+    fn auth_users_crud_case_insensitive_unique_and_persistent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let row = AuthUserRow {
+            username: "sam".to_string(),
+            password_hash: "$argon2id$v=19$m=65536,t=3,p=2$c29tZXNhbHQAAAAAAAAAAA$A7V8k5Q1m9xP2yR4sT6uW8aB0cD2eF4gH6iJ8kL0mNQ".to_string(),
+            profile: "Viewer".to_string(),
+            created_ms: 1234,
+        };
+        store.auth_user_insert(&row).unwrap();
+        let dup = AuthUserRow { username: "SAM".to_string(), ..row.clone() };
+        assert!(store.auth_user_insert(&dup).is_err(), "duplicate username rejected case-insensitively");
+        let list = store.auth_users_list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].username, "sam");
+        assert_eq!(list[0].profile, "Viewer");
+        let got = store.auth_user_get("  SAM ").unwrap().expect("lookup is trimmed and case-insensitive");
+        assert_eq!(got.username, "sam");
+        assert_eq!(got.password_hash, row.password_hash);
+        store.auth_user_set_password("sam", "new-hash").unwrap();
+        assert_eq!(store.auth_user_get("sam").unwrap().unwrap().password_hash, "new-hash");
+        store.shutdown().unwrap();
+        let store2 = Store::open(dir.path()).unwrap();
+        assert_eq!(store2.auth_users_list().unwrap().len(), 1, "auth_users persists across reopen");
+        store2.auth_user_delete("SAM").unwrap();
+        assert!(store2.auth_user_get("sam").unwrap().is_none());
+        store2.shutdown().unwrap();
+    }
+
+    #[test]
+    fn r1_auth_user_set_profile_persists_case_insensitive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.auth_user_insert(&AuthUserRow {
+            username: "sam".to_string(),
+            password_hash: "hash".to_string(),
+            profile: "Chat".to_string(),
+            created_ms: 1,
+        }).unwrap();
+        store.auth_user_set_profile("  SAM ", "Viewer").unwrap();
+        assert_eq!(store.auth_user_get("sam").unwrap().unwrap().profile, "Viewer");
+        store.shutdown().unwrap();
+        let store2 = Store::open(dir.path()).unwrap();
+        assert_eq!(store2.auth_user_get("sam").unwrap().unwrap().profile, "Viewer");
+        store2.shutdown().unwrap();
     }
 }

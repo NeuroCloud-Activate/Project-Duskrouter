@@ -371,6 +371,20 @@ pub struct Session {
     pub csrf: String,
     pub created_ms: i64,
     pub last_seen_ms: i64,
+    /// Signed-in account: the admin username or an `auth_users` row.
+    pub username: String,
+    /// True only for the built-in admin account.
+    pub is_admin: bool,
+    /// Profile name for `auth_users` sessions ("" for admin).
+    pub profile: String,
+}
+
+/// Public view of who owns a session (never carries any secret).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUser {
+    pub username: String,
+    pub is_admin: bool,
+    pub profile: String,
 }
 
 /// Authenticated identity for one `/api` request (middleware-inserted).
@@ -380,6 +394,12 @@ pub enum AuthIdentity {
     Master,
     /// GUI admin password session.
     GuiAdmin,
+    /// GUI session of an `auth_users` account: profile-gated, never admin.
+    GuiUser {
+        username: String,
+        profile: String,
+        permissions: Vec<String>,
+    },
     /// Virtual key with its profile permissions.
     Virtual {
         key_id: String,
@@ -418,7 +438,8 @@ impl AuthIdentity {
     pub fn has_permission(&self, permission: &str) -> bool {
         match self {
             AuthIdentity::Master | AuthIdentity::GuiAdmin => true,
-            AuthIdentity::Virtual { permissions, .. } => {
+            AuthIdentity::GuiUser { permissions, .. }
+            | AuthIdentity::Virtual { permissions, .. } => {
                 permissions.iter().any(|p| p == permission)
             }
         }
@@ -875,6 +896,12 @@ impl AuthService {
     /// password, so nobody is locked out before they run
     /// `duskrouter reset-login`.
     pub async fn verify_login(&self, username: &str, password: &str) -> bool {
+        self.verify_admin_login(username, password).await
+    }
+
+    /// Built-in admin password check (legacy installs with no stored
+    /// username accept any username with the admin password).
+    async fn verify_admin_login(&self, username: &str, password: &str) -> bool {
         let (stored_user, phc) = self.with_secrets(|s| {
             (
                 s.get("adminUsername")
@@ -898,6 +925,137 @@ impl AuthService {
             return false;
         }
         verify_password_blocking(password.to_string(), phc).await
+    }
+
+    /// GUI login check for both the built-in admin and `auth_users`
+    /// accounts. Returns the identity to bind to the new session, or
+    /// `None` on any mismatch (wrong user and wrong password look alike;
+    /// unknown users still burn an Argon2id verify).
+    pub async fn verify_login_identity(&self, username: &str, password: &str) -> Option<SessionUser> {
+        let admin_name = self.admin_username();
+        let is_admin_name = match admin_name.as_deref() {
+            Some(stored) => stored.eq_ignore_ascii_case(username.trim()),
+            None => true,
+        };
+        if is_admin_name {
+            if self.verify_admin_login(username, password).await {
+                return Some(SessionUser {
+                    username: admin_name.unwrap_or_else(|| username.trim().to_string()),
+                    is_admin: true,
+                    profile: String::new(),
+                });
+            }
+            // Named admin account: never falls through to auth_users.
+            if self.admin_username().is_some() {
+                return None;
+            }
+        }
+        let row = self.store.auth_user_get(username.trim()).ok().flatten();
+        let Some(row) = row else {
+            let _ = verify_password_blocking(password.to_string(), DUMMY_PHC.to_string()).await;
+            return None;
+        };
+        if verify_password_blocking(password.to_string(), row.password_hash.clone()).await {
+            Some(SessionUser {
+                username: row.username,
+                is_admin: false,
+                profile: row.profile,
+            })
+        } else {
+            None
+        }
+    }
+
+    // ------------------------------------------------------- auth_users CRUD
+
+    /// Extra user accounts without their password hashes.
+    pub fn list_users(&self) -> Result<Vec<crate::store::AuthUserRow>, String> {
+        self.store.auth_users_list().map_err(|e| e.to_string())
+    }
+
+    pub fn create_user(&self, username: &str, password: &str, profile: &str) -> Result<crate::store::AuthUserRow, String> {
+        let username = validate_username(username)?;
+        if password.chars().count() < 10 {
+            return Err("password must be at least 10 characters".to_string());
+        }
+        if !username.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+            return Err("username may use letters, digits and . _ - only".to_string());
+        }
+        if let Some(admin) = self.admin_username() {
+            if admin.eq_ignore_ascii_case(&username) {
+                return Err(format!("`{username}` is the admin account"));
+            }
+        }
+        let profile_in = if profile.trim().is_empty() { "Chat" } else { profile.trim() };
+        let canonical_profile = match self.keys.get_profile(profile_in) {
+            Some(p) => p.name,
+            None => return Err(format!("unknown profile `{profile_in}`")),
+        };
+        if self.store.auth_user_get(&username).map_err(|e| e.to_string())?.is_some() {
+            return Err(format!("user `{username}` already exists"));
+        }
+        let phc = hash_password(password)?;
+        let row = crate::store::AuthUserRow {
+            username,
+            password_hash: phc,
+            profile: canonical_profile,
+            created_ms: crate::keys::now_ms(),
+        };
+        self.store.auth_user_insert(&row).map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    /// Remove an extra user account and drop its live sessions. Keys
+    /// whose owner names this user keep their owner label (history).
+    pub fn delete_user(&self, username: &str) -> Result<(), String> {
+        let row = self
+            .store
+            .auth_user_get(username)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown user `{}`", username.trim()))?;
+        self.store.auth_user_delete(&row.username).map_err(|e| e.to_string())?;
+        self.drop_user_sessions(&row.username);
+        Ok(())
+    }
+
+    pub fn set_user_password(&self, username: &str, password: &str) -> Result<(), String> {
+        if password.chars().count() < 10 {
+            return Err("password must be at least 10 characters".to_string());
+        }
+        let row = self
+            .store
+            .auth_user_get(username)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown user `{}`", username.trim()))?;
+        let phc = hash_password(password)?;
+        self.store.auth_user_set_password(&row.username, &phc).map_err(|e| e.to_string())?;
+        self.drop_user_sessions(&row.username);
+        Ok(())
+    }
+
+    pub fn set_user_profile(&self, username: &str, profile: &str) -> Result<(), String> {
+        let row = self
+            .store
+            .auth_user_get(username)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown user `{}`", username.trim()))?;
+        let profile_in = profile.trim();
+        if profile_in.is_empty() {
+            return Err("profile required".to_string());
+        }
+        let prof = self.keys.get_profile(profile_in)
+            .ok_or_else(|| format!("unknown profile `{profile_in}`"))?;
+        if crate::keys::is_helper_only_profile(&prof) {
+            return Err(format!("profile `{profile_in}` is not assignable"));
+        }
+        self.store.auth_user_set_profile(&row.username, &prof.name).map_err(|e| e.to_string())?;
+        self.drop_user_sessions(&row.username);
+        Ok(())
+    }
+
+    fn drop_user_sessions(&self, username: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|_, s| s.is_admin || !s.username.eq_ignore_ascii_case(username));
     }
 
     /// `reset-login` recovery: drop the admin username + password so
@@ -1063,7 +1221,18 @@ impl AuthService {
 
     // --------------------------------------------------------------- sessions
 
+    /// New admin session (bootstrap, password change, admin login).
     pub fn create_session(&self) -> (String, String) {
+        let user = SessionUser {
+            username: self.admin_username().unwrap_or_default(),
+            is_admin: true,
+            profile: String::new(),
+        };
+        self.create_session_for(&user)
+    }
+
+    /// New session bound to a verified identity (admin or `auth_users`).
+    pub fn create_session_for(&self, user: &SessionUser) -> (String, String) {
         let id = random_hex(32);
         let csrf = random_hex(32);
         let now = crate::keys::now_ms();
@@ -1073,9 +1242,22 @@ impl AuthService {
                 csrf: csrf.clone(),
                 created_ms: now,
                 last_seen_ms: now,
+                username: user.username.clone(),
+                is_admin: user.is_admin,
+                profile: user.profile.clone(),
             },
         );
         (id, csrf)
+    }
+
+    /// Session identity (username + admin flag + profile), validating
+    /// expiry like `session()`.
+    pub fn session_user(&self, id: &str) -> Option<SessionUser> {
+        self.session(id).map(|s| SessionUser {
+            username: s.username,
+            is_admin: s.is_admin,
+            profile: s.profile,
+        })
     }
 
     /// Validate a session id; refreshes idle expiry on use. Expired
@@ -1604,8 +1786,23 @@ pub async fn api_auth_middleware(
             _ => None,
         },
         None => cookie_value(req.headers(), SESSION_COOKIE)
-            .and_then(|id| svc.session(&id))
-            .map(|_| AuthIdentity::GuiAdmin),
+            .and_then(|id| svc.session_user(&id))
+            .map(|u| {
+                if u.is_admin {
+                    AuthIdentity::GuiAdmin
+                } else {
+                    let permissions = svc
+                        .keys()
+                        .get_profile(&u.profile)
+                        .map(|p| p.permissions)
+                        .unwrap_or_else(|| vec![crate::keys::PERM_CHAT.to_string()]);
+                    AuthIdentity::GuiUser {
+                        username: u.username,
+                        profile: u.profile,
+                        permissions,
+                    }
+                }
+            }),
     };
 
     let Some(identity) = identity else {
@@ -1655,7 +1852,7 @@ pub async fn api_auth_middleware(
     }
 
     // Browser writes under a GUI session need a matching CSRF token.
-    if is_write && matches!(identity, AuthIdentity::GuiAdmin) {
+    if is_write && matches!(identity, AuthIdentity::GuiAdmin | AuthIdentity::GuiUser { .. }) {
         let header_ok = req
             .headers()
             .get("x-csrf-token")
@@ -2431,5 +2628,80 @@ mod tests {
         {
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn auth_users_create_login_identity_and_session_roles() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
+        svc.bootstrap("admin", "correct horse battery").unwrap();
+        let row = svc.create_user("sam", "sam-password-123", "Viewer").unwrap();
+        assert_eq!(row.username, "sam");
+        assert_eq!(row.profile, "Viewer");
+        assert!(row.password_hash.starts_with("$argon2id$"), "argon2id hash stored: {}", row.password_hash);
+        assert!(svc.create_user("SAM", "sam-password-123", "Viewer").is_err(), "duplicate rejected case-insensitively");
+        assert!(svc.create_user("bad name", "sam-password-123", "Viewer").is_err(), "space rejected");
+        assert!(svc.create_user("alice", "short", "Viewer").is_err(), "short password rejected");
+        assert!(svc.create_user("alice", "alice-password-123", "Nope").is_err(), "unknown profile rejected");
+        assert!(svc.create_user("admin", "admin-password-123", "Chat").is_err(), "admin name reserved");
+        assert_eq!(svc.list_users().unwrap().len(), 1);
+        let admin = svc.verify_login_identity("admin", "correct horse battery").await.expect("admin login");
+        assert!(admin.is_admin);
+        assert_eq!(admin.username, "admin");
+        let user = svc.verify_login_identity("SAM", "sam-password-123").await.expect("user login");
+        assert!(!user.is_admin);
+        assert_eq!(user.username, "sam");
+        assert_eq!(user.profile, "Viewer");
+        assert!(svc.verify_login_identity("sam", "wrong password here").await.is_none());
+        assert!(svc.verify_login_identity("ghost", "sam-password-123").await.is_none());
+        assert!(!svc.verify_login("sam", "sam-password-123").await, "verify_login stays admin-only");
+        let (admin_sid, _) = svc.create_session_for(&admin);
+        let (user_sid, _) = svc.create_session_for(&user);
+        assert!(svc.session_user(&admin_sid).unwrap().is_admin);
+        assert_eq!(svc.session_user(&user_sid).unwrap().username, "sam");
+        assert!(!svc.session_user(&user_sid).unwrap().is_admin);
+        svc.delete_user("sam").unwrap();
+        assert!(svc.session_user(&user_sid).is_none(), "deleted user session dropped");
+        assert!(svc.session_user(&admin_sid).is_some(), "admin session kept");
+        assert!(svc.delete_user("sam").is_err(), "deleting a missing user errors");
+    }
+
+    #[tokio::test]
+    async fn auth_users_set_password_changes_login_and_drops_sessions() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
+        svc.bootstrap("admin", "correct horse battery").unwrap();
+        svc.create_user("sam", "sam-password-123", "Chat").unwrap();
+        let user = svc.verify_login_identity("sam", "sam-password-123").await.unwrap();
+        let (sid, _) = svc.create_session_for(&user);
+        assert!(svc.set_user_password("sam", "short").is_err(), "short password rejected");
+        svc.set_user_password("sam", "brand-new-user-pw").unwrap();
+        assert!(svc.session_user(&sid).is_none(), "sessions dropped after password reset");
+        assert!(svc.verify_login_identity("sam", "sam-password-123").await.is_none(), "old password dead");
+        assert!(svc.verify_login_identity("sam", "brand-new-user-pw").await.is_some(), "new password works");
+    }
+
+    #[tokio::test]
+    async fn r1_auth_set_user_profile_validates_and_drops_sessions() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
+        svc.bootstrap("admin", "correct horse battery").unwrap();
+        svc.create_user("sam", "sam-password-123", "Chat").unwrap();
+        svc.keys().create_profile("ClaudeHelperPush", &["usage_push".to_string()]).unwrap();
+        let user = svc.verify_login_identity("sam", "sam-password-123").await.unwrap();
+        let (sid, _) = svc.create_session_for(&user);
+        assert!(svc.set_user_profile("ghost", "Viewer").is_err(), "unknown user rejected");
+        assert!(svc.set_user_profile("sam", "Nope").is_err(), "unknown profile rejected");
+        assert!(svc.set_user_profile("sam", "   ").is_err(), "blank profile rejected");
+        assert!(svc.set_user_profile("sam", "ClaudeHelperPush").is_err(), "helper-only profile rejected");
+        assert!(svc.session_user(&sid).is_some(), "failed updates keep sessions");
+        svc.set_user_profile("SAM", "Viewer").unwrap();
+        assert!(svc.session_user(&sid).is_none(), "live sessions dropped after profile change");
+        let relog = svc.verify_login_identity("sam", "sam-password-123").await.unwrap();
+        assert_eq!(relog.profile, "Viewer");
+        assert_eq!(svc.list_users().unwrap()[0].profile, "Viewer");
     }
 }

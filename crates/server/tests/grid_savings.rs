@@ -209,7 +209,8 @@ fn sub_summary() -> serde_json::Value {
 /// #1 legacy claude-headless meets its fee (analytics keys claude-bridge);
 /// #2 shared fee: one row, all conns summed, fee once;
 /// #3 no-traffic subscription still has a fee row + headline fee;
-/// #6 partial list knowledge: excluded from headline, `—` row, named;
+/// #15 partial list knowledge: counted in headline with `+`, numeric row;
+/// genuinely unpriced conns stay excluded (never `$0`);
 /// #8/#9 headline estimated flag + excluded-conn list for row marks.
 #[test]
 fn savings_headline_meets_fees_and_marks_exclusions() {
@@ -228,15 +229,15 @@ fn savings_headline_meets_fees_and_marks_exclusions() {
     assert_eq!(idle.2, Some(0.0), "#3 idle API list honest 0");
     assert_eq!(idle.3, Some(10.0), "#3 idle fee in Actual");
     assert_eq!(idle.4, 0, "#3 idle requests 0");
-    // Headline: API 100+30+0=130 (partial-conn out), Actual 20+40+10=70.
-    assert_eq!(calc.sub_api_list_usd, Some(130.0), "#6 partial-list actual must not enter headline");
-    assert_eq!(calc.sub_actual_usd, Some(70.0), "#2/#3 fees counted once each");
-    assert_eq!(calc.sub_saved_usd, Some(60.0), "saved = list - actual");
-    assert_eq!(calc.sub_value, Some(130.0 / 70.0), "value multiple");
-    let pc = calc.sub_by_conn.iter().find(|r| r.0 == "partial-conn").expect("#6 row shown");
-    assert_eq!(pc.2, None, "#6 row API list unknown");
-    assert_eq!(pc.3, None, "#6 row Actual unknown (never $99 billed alone)");
-    assert!(calc.sub_excluded_conns.contains(&"partial-conn".to_string()), "#9 excluded conn named");
+    // Headline: API 100+30+0+40=170 (partial list counted with `+`), Actual 20+40+10+99=169.
+    assert_eq!(calc.sub_api_list_usd, Some(170.0), "#15 partial list counted in headline");
+    assert_eq!(calc.sub_actual_usd, Some(169.0), "#15 partial actual counted; fees counted once each");
+    assert_eq!(calc.sub_saved_usd, Some(1.0), "saved = list - actual");
+    assert_eq!(calc.sub_value, Some(170.0 / 169.0), "value multiple");
+    let pc = calc.sub_by_conn.iter().find(|r| r.0 == "partial-conn").expect("#15 row shown");
+    assert_eq!(pc.2, Some(40.0), "#15 row API list known");
+    assert_eq!(pc.3, Some(99.0), "#15 row Actual known");
+    assert!(!calc.sub_excluded_conns.contains(&"partial-conn".to_string()), "#15 only genuinely unpriced conns excluded, never $0");
     assert!(calc.sub_counted_est, "#8 headline est. when any included fee estimated");
     // #5 basis=actual must not change any subscription figure.
     let calc_a = duskrouter_server::gui::savings_calc_from_summary(&sub_summary(), "7d", "actual", &json!({}));
@@ -381,7 +382,7 @@ fn savings_all_time_note_plain_date_only_for_all() {
 #[test]
 fn providers_sub_line_short_and_last_used_in_stats() {
     let tpl = include_str!("../templates/providers.html");
-    let sub_end = tpl.find("row-summary").expect("collapsed row summary");
+    let sub_end = tpl.find("row-summary provider-summary").expect("collapsed provider row summary");
     let sub = &tpl[sub_end..sub_end + 900];
     assert!(sub.contains("ready_label"), "collapsed summary shows readiness");
     assert!(sub.contains("summary_usage_label"), "collapsed summary shows one short usage figure");
@@ -476,8 +477,10 @@ fn keys_menu_first_column_inflow_and_create_page_trimmed() {
     let enhance = include_str!("../assets/enhance.css");
     assert!(enhance.contains(".keys-menu-panel { position: absolute"), "shipping menu panel is the absolute overlay (enhance.css)");
     assert!(enhance.contains("right: calc(100%"), "menu opens beside its button, never below the last row");
-    // Create page only: own heading when no table; no intro paragraph.
-    assert!(keys.contains("{% if !show_keys_table %}<h2>Create a key</h2>"), "create page has its own heading");
+    // Create page: dedicated create-details disclosure with a direct link; no intro paragraph.
+    assert!(keys.contains("id=\"create-key-details\""), "create details disclosure present");
+    assert!(keys.contains("class=\"row-card key-create-details\""), "create details class present");
+    assert!(keys.contains("<summary><a href=\"/gui/api-keys/new\">Create a key</a></summary>"), "create page has its own heading link");
     assert!(!keys.contains("Addresses and keys, profiles, and backup stay"), "create/list intro paragraph dropped");
     // Savings finding 4: distinct Really paid labels, old wording gone.
     assert!(TPL.contains(">Really paid (all traffic)</span>"), "token-costs tile renamed distinct");

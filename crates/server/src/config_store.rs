@@ -1332,19 +1332,18 @@ pub fn migrate_router_tiers_to_grouped_keys(
         value: &Value,
     ) -> Option<(String, bool)> {
         let r = autorouter_core_impl::config::parse_ref_value(value)?;
+        // #21: never drop `#effort` when mapping to a bare grouped key.
+        let suffix = match &r.variant {
+            Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("default") => format!("#{v}"),
+            _ => String::new(),
+        };
         if r.provider.is_empty() {
-            return Some((r.model, true));
+            return Some((format!("{}{}", r.model, suffix), true));
         }
         let key = normalized_model_key(&r.model);
         match crate::grouping::grouped_members(doc, by_conn, &key) {
-            Some(members) if !members.is_empty() => Some((key, true)),
-            _ => Some((
-                match &r.variant {
-                    Some(v) => format!("{}/{}#{v}", r.provider, r.model),
-                    None => format!("{}/{}", r.provider, r.model),
-                },
-                false,
-            )),
+            Some(members) if !members.is_empty() => Some((format!("{key}{suffix}"), true)),
+            _ => Some((format!("{}/{}{}", r.provider, r.model, suffix), false)),
         }
     }
     // One ladder: map refs, dedupe keeping first occurrence. Any
@@ -3202,6 +3201,15 @@ if let Some(po) = merged.get("duskrouter").and_then(|v| v.get("priceOverrides"))
                     }
                 }
             }
+            for k in ["creditCap", "creditUnitUsd"] {
+                if let Some(n) = obj.get(k) {
+                    if !n.is_null()
+                        && !n.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0)
+                    {
+                        return Err(format!("duskrouter.connections.{id}.{k}: must be non-negative finite number|null"));
+                    }
+                }
+            }
             // Slice A: declared served models. Array of non-empty
             // strings, or comma/newline string (trim, drop empties;
             // at least one name when the string is non-blank). The
@@ -3499,6 +3507,28 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn credit_cap_and_credit_unit_usd_validate_numeric_nonnegative() {
+        let mut doc = sample();
+        doc["duskrouter"]["connections"]["el"] = json!({"type": "elevenlabs", "creditCap": 10.0, "creditUnitUsd": 0.001});
+        assert!(validate_duskrouter(&build_runtime(&doc.to_string()).unwrap()).is_ok());
+        for bad in [json!("abc"), json!(-1.0), json!(-0.01)] {
+            for k in ["creditCap", "creditUnitUsd"] {
+                let mut d = doc.clone();
+                d["duskrouter"]["connections"]["el"][k] = bad.clone();
+                let err = validate_duskrouter(&build_runtime(&d.to_string()).unwrap()).unwrap_err();
+                assert!(err.contains(&format!("duskrouter.connections.el.{k}")), "{err}");
+            }
+        }
+        for k in ["creditCap", "creditUnitUsd"] {
+            let mut d = doc.clone();
+            d["duskrouter"]["connections"]["el"][k] = Value::Null;
+            assert!(validate_duskrouter(&build_runtime(&d.to_string()).unwrap()).is_ok());
+            d["duskrouter"]["connections"]["el"].as_object_mut().unwrap().remove(k);
+            assert!(validate_duskrouter(&build_runtime(&d.to_string()).unwrap()).is_ok());
+        }
     }
 
     #[test]
@@ -3907,30 +3937,34 @@ mod tests {
         ]);
         let (out, changed) = migrate_router_tiers_to_grouped_keys(&doc, &by_conn);
         assert!(changed, "first pass must report a change");
+        // #21: bare grouped mapping preserves #effort, so different
+        // effort variants never collapse into one bare key.
         assert_eq!(
             out["auto"]["tiers"]["SIMPLE"].as_array().unwrap().len(),
-            4,
-            "6 refs dedupe to 4 (muse + haiku + sonnet + swift): {:?}",
+            6,
+            "6 refs keep distinct #effort variants: {:?}",
             out["auto"]["tiers"]["SIMPLE"]
         );
-        assert_eq!(out["auto"]["tiers"]["SIMPLE"][0], json!("muse-ember-1.1"), "groupable ref maps to bare key");
-        assert_eq!(out["auto"]["tiers"]["SIMPLE"][1], json!("claude-haiku-5-5"), "groupable ref maps to bare key");
+        assert_eq!(out["auto"]["tiers"]["SIMPLE"][0], json!("muse-ember-1.1#xhigh"), "groupable ref maps to bare key with effort");
+        assert_eq!(out["auto"]["tiers"]["SIMPLE"][1], json!("muse-ember-1.1#max"), "distinct effort kept");
+        assert_eq!(out["auto"]["tiers"]["SIMPLE"][2], json!("muse-ember-1.1#high"), "distinct effort kept");
+        assert_eq!(out["auto"]["tiers"]["SIMPLE"][3], json!("claude-haiku-5-5#high"), "groupable ref maps to bare key with effort");
         assert_eq!(
-            out["auto"]["tiers"]["SIMPLE"][2],
+            out["auto"]["tiers"]["SIMPLE"][4],
             json!("claude-bridge/claude-sonnet-5-6#xhigh"),
             "ref with no groupable member stays verbatim"
         );
         assert_eq!(
-            out["auto"]["tiers"]["SIMPLE"][3],
+            out["auto"]["tiers"]["SIMPLE"][5],
             json!("local/swift-qwen4-35b#xhigh"),
             "off-catalog ref stays verbatim"
         );
-        assert_eq!(out["auto"]["tiers"]["MEDIUM"], json!(["muse-ember-1.1"]));
+        assert_eq!(out["auto"]["tiers"]["MEDIUM"], json!(["muse-ember-1.1#max"]));
         assert_eq!(out["auto"]["shareGroups"], json!({}), "top-level shareGroups cleared");
         assert_eq!(
             out["auto"]["routers"]["sub"]["tiers"]["SIMPLE"],
-            json!(["muse-ember-1.1", "claude-haiku-5-5"]),
-            "named router ladder migrates + dedupes"
+            json!(["muse-ember-1.1#xhigh", "muse-ember-1.1#max", "claude-haiku-5-5#high"]),
+            "named router ladder migrates + preserves effort"
         );
         assert_eq!(
             out["auto"]["routers"]["sub"]["tiers"]["MEDIUM"],

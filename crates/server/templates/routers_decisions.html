@@ -12,7 +12,7 @@
 {% for card in named_decision_cards %}
 <section class="card" id="{{ card.card_id }}">
 <h2>{{ card.title }} — <code>{{ card.key }}</code></h2>
-<p class="muted">Call this router as <code>{{ card.key }}</code> in decision requests. Models are tried in order, first first.</p>
+<p class="muted">Call this router as <code class="router-call-model">{{ card.key }}</code> in decision requests. Models are tried in order, first first.</p>
 {% if card.is_designated %}<p class="muted">Active judge.</p>{% endif %}
 <form method="post" action="/gui/routers/decision-chains" id="{{ card.form_id }}" data-autosave data-decision-chain data-config-revision="{{ decision_config_revision }}">
 <input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
@@ -48,28 +48,23 @@
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <script type="application/json" data-judge-options>{{ judge_models_json|safe }}</script>
 <div class="field-grid judge-pick-grid">
-<label>Provider
-<select name="judge_provider" id="judge-provider-sel" title="Judge provider">
-{% for p in judge_providers %}<option value="{{ p.value }}"{% if p.selected %} selected{% endif %}>{{ p.label }}</option>{% endfor %}
-</select>
-</label>
 <label>Model
-<select name="judge_model" id="judge-model-sel" title="Judge model for the chosen provider">
+<select name="judge_model" id="judge-model-sel" title="Judge model (decision-capable models only)">
 {% for m in judge_models %}<option value="{{ m.value }}"{% if m.selected %} selected{% endif %} data-provider="{{ m.provider }}"{% if m.zdr_private %} data-zdr-private="1"{% endif %}>{{ m.label }}</option>{% endfor %}
 </select>
 </label>
 </div>
-<p><label class="check-label"><input type="checkbox" data-zdr-only aria-label="ZDR/private only"> ZDR/private only</label></p>
+<p><input type="hidden" name="judge_zdr_only" value="0"><label class="check-label"><input type="checkbox" name="judge_zdr_only" value="1" data-zdr-only aria-label="ZDR/private only"{% if judge_zdr_only %} checked{% endif %}> ZDR/private only</label></p>
 <p class="judge-endpoint-line muted">Endpoint host: {{ judge_endpoint_host }}</p>
 <details class="row-card judge-presets" id="judge-presets-card">
 <summary>Judge wait and jobs</summary>
 <div class="field-grid judge-presets-grid">
-<label>Judge wait limit
+<label>Judge wait limit (ms)
 <select name="jev_timeout_ms" title="Judge wait limit">
 {% for o in judge_timeout_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
 </select>
 </label>
-<label>Judge jobs at once
+<label>Judge jobs at once (parallel requests)
 <select name="jev_max_in_flight" title="Judge jobs at once">
 {% for o in judge_in_flight_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
 </select>
@@ -100,7 +95,7 @@
 <input type="hidden" name="judge_fallbacks" id="judge-fallbacks-json" value='{{ judge_fallbacks_json }}'>
 <ol class="judge-fallback-list" id="judge-fallback-list">
 {% if judge_fallback_rows.len() == 0 %}<li class="muted judge-fallback-empty">No fallback judges configured.</li>{% endif %}
-{% for f in judge_fallback_rows %}<li class="judge-fallback-row" data-fallback-provider="{{ f.provider }}" data-fallback-model="{{ f.model }}"><span class="judge-fallback-num">{{ loop.index }}.</span> <span class="judge-fallback-label">{{ f.label }}</span> <span class="judge-fallback-model">{{ f.provider }} — {{ f.model }}</span>{% if f.unavailable %} <span class="muted judge-fallback-unavailable">not available until its connection is configured</span>{% endif %} <label>Reasoning <select class="judge-fallback-reasoning" data-fallback-reasoning aria-label="Reasoning for fallback {{ f.label }}"><option value=""{% if f.reasoning == "" %} selected{% endif %}>Default</option><option value="low"{% if f.reasoning == "low" %} selected{% endif %}>low</option><option value="medium"{% if f.reasoning == "medium" %} selected{% endif %}>medium</option><option value="high"{% if f.reasoning == "high" %} selected{% endif %}>high</option><option value="xhigh"{% if f.reasoning == "xhigh" %} selected{% endif %}>xhigh</option><option value="max"{% if f.reasoning == "max" %} selected{% endif %}>max</option></select></label> <button type="button" class="btn-icon" data-fallback-move="up" aria-label="Move fallback {{ f.label }} up"{% if f.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-fallback-move="down" aria-label="Move fallback {{ f.label }} down"{% if f.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-fallback-remove aria-label="Remove fallback {{ f.label }}">×</button></li>{% endfor %}
+{% for f in judge_fallback_rows %}<li class="judge-fallback-row" data-fallback-provider="{{ f.provider }}" data-fallback-model="{{ f.model }}"><span class="judge-fallback-num">{{ loop.index }}.</span> <span class="judge-fallback-label">{{ f.label }}</span> <span class="judge-fallback-model">{{ f.provider }} — {{ f.model }}</span>{% if f.unavailable %} <span class="muted judge-fallback-unavailable">not available until its connection is configured</span>{% endif %} <button type="button" class="btn-icon" data-fallback-move="up" aria-label="Move fallback {{ f.label }} up"{% if f.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-fallback-move="down" aria-label="Move fallback {{ f.label }} down"{% if f.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-fallback-remove aria-label="Remove fallback {{ f.label }}">×</button></li>{% endfor %}
 </ol>
 <p><label>fallback <select id="judge-fallback-add" class="model-select" aria-label="Add judge fallback"><option value="">Choose a judge model…</option>{% for o in judge_fallback_options %}<option value="{{ o.value }}"{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" id="judge-fallback-add-btn">Add fallback</button></p>
 <p><label>Judge fallback (when judge fails or times out)

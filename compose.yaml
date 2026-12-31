@@ -49,6 +49,8 @@ services:
       # runs; this env line is the container override.
       DUSKROUTER_LISTEN: 0.0.0.0:4141
       DUSKROUTER_DATA_DIR: /data
+      # Internal Claude OAuth sidecar (compose network alias claude-sidecar).
+      DUSKROUTER_CLAUDE_SIDECAR_URL: http://claude-sidecar:4142
       # Secure cookies are request-scoped (auto-on behind a publicHost /
       # https). Force on unconditionally with the line below if the GUI
       # is only ever reached over https:
@@ -62,6 +64,9 @@ services:
       - duskrouter-data:/data
       # Auth setup-token encryption key, kept out of the data volume.
       - ./data-host/storage.key:/run/secrets/storage.key:ro
+      # Shared secret for the internal claude-sidecar HTTP API (host file
+      # must be readable by the container uid 65532).
+      - ./data-host/claude-bridge.secret:/run/secrets/claude-bridge.secret:ro
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
@@ -86,5 +91,37 @@ services:
       retries: 3
       start_period: 10s
 
+  # Internal Claude OAuth bridge (compose network alias claude-sidecar).
+  claude-sidecar:
+    image: darkrouter-claude-sidecar:2.1.354
+    user: "10001:10001"
+    restart: unless-stopped
+    environment:
+      CLAUDE_BRIDGE_HOST: 0.0.0.0
+      CLAUDE_BRIDGE_PORT: 4142
+      CLAUDE_INTERNAL_BRIDGE_PORT: 14142
+      CLAUDE_BRIDGE_STATE_FILE: /run/secrets/claude-bridge.secret
+      CLAUDE_CONFIG_DIR: /home/claude/.claude
+      HOME: /home/claude
+      CLAUDE_EXE: claude
+      DISABLE_UPDATES: 1
+      DARKROUTER_URL: http://duskrouter:4141
+      DARKROUTER_USAGE_CONN_ID: claude-bridge
+    volumes:
+      - claude-creds:/home/claude/.claude
+      - ./data-host/claude-bridge.secret:/run/secrets/claude-bridge.secret:ro
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4142/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+
 volumes:
   duskrouter-data:
+  claude-creds:

@@ -18,11 +18,11 @@
 <section class="card savings-page" id="savings-live-section">
 <section id="savings-headline">
   <h2>What plans saved you</h2>
-  <p class="savings-fig-note">Counted plan connections, selected period. Billed pay-per-use included.</p>
+  <p class="savings-fig-note">Counted plan connections, selected period. Billed pay-per-use included, credits too.</p>
   <p class="muted">{{ headline }}</p>
   <div class="tile-grid tiles-4 savings-tiles">
     <div class="tile"><span class="stat-label">At API list prices</span><span class="stat-value">{{ sub_api_list }}</span><p class="savings-fig-note">Counted usage at published API prices.</p></div>
-    <div class="tile"><span class="stat-label">Really paid</span><span class="stat-value">{{ sub_actual }}{% if sub_est_mark %} <span class="est-mark">est.</span>{% endif %}</span><p class="savings-fig-note">Plan fees for counted plan connections in this period.</p></div>
+    <div class="tile"><span class="stat-label">Really paid</span><span class="stat-value">{{ sub_actual }}{% if sub_est_mark %} <span class="est-mark">est.</span>{% endif %}</span><p class="savings-fig-note">Plan fees, billed pay-per-use, and credit overage.</p></div>
     <div class="tile"><span class="stat-label">Saved vs API list prices</span><span class="stat-value">{{ sub_saved }}</span><p class="savings-fig-note">API list total minus what you really paid.</p></div>
     <div class="tile"><span class="stat-label">Value multiple</span><span class="stat-value">{{ sub_value }}</span><p class="savings-fig-note">How many times the API list price your plans covered.</p></div>
   </div>
@@ -33,7 +33,7 @@
 
 <section class="card savings-page" id="savings-by-provider">
   <h2>By provider</h2>
-  <p class="savings-legend">Saved = API list prices minus really paid, per row. Tap a row to see more.</p>
+  <p class="savings-legend">Saved = API list prices minus really paid, per row. A trailing + marks a partial list sum (some requests had no list price). Tap a row to see more.</p>
   <div class="grid-wrap" data-grid-scroll tabindex="0">
   <table class="grid" id="grid-savings-providers" data-grid>
     <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="num" data-filter="min">At API list prices</th><th data-type="num" data-filter="min">Really paid</th><th data-type="num" data-filter="min">Saved</th><th data-detail data-type="text" data-filter="select">Plan</th><th data-detail data-type="num">Requests</th><th data-detail data-type="text" data-filter="date">Last used</th></tr></thead>
@@ -48,10 +48,10 @@
 
 <section class="card savings-page" id="savings-money">
   <h2>Token costs</h2>
-  <p class="savings-legend">Really paid (all traffic) = billed pay-per-token plus all plan fees.</p>
+  <p class="savings-legend">Really paid (all traffic) = billed pay-per-token plus all plan fees; free credits cover list usage first.</p>
   <details class="disclosure" id="savings-how" data-open-key="savings-how">
     <summary>How this is calculated</summary>
-    <p class="muted">Three honest views: API list price, plan-share actual, and the flat subscription period. Routed savings (below) compare only auto-routed requests against the COMPLEX baseline. Estimated figures are marked <span class="est-mark">est.</span>; unknown is —, never $0.</p>
+    <p class="muted">Three honest views: API list price, plan-share actual, and the flat subscription period. Routed savings (below) compare only auto-routed requests against the COMPLEX baseline. Estimated figures are marked <span class="est-mark">est.</span>; unknown is —, never $0. Pay-per-use and credit-plan usage are counted too: saved = API list prices minus really paid, and a trailing + marks a partial list sum.</p>
   {% if has_classes %}
   <div class="grid-wrap" data-grid-scroll tabindex="0">
   <table class="grid" id="grid-savings-classes" data-grid>

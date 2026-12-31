@@ -28,10 +28,10 @@ assert.equal(core.judgeFallbackCanAdd({ provider: "", model: "m", name: "" }, "s
 assert.equal(core.judgeFallbackCanAdd({ provider: "openrouter", model: "", name: "" }, "shim", "x"), false, "canAdd blank model");
 assert.equal(core.judgeFallbackCanAdd({ provider: "openrouter", model: "  ", name: "" }, "", ""), false, "canAdd blank model spaces");
 
-assert.deepEqual(core.judgeFallbackFromOption("openrouter|org/model"), { provider: "openrouter", model: "org/model", name: "", reasoning: "" }, "fromOption openrouter");
-assert.deepEqual(core.judgeFallbackFromOption("local-judge|my-model"), { provider: "local-judge", model: "my-model", name: "", reasoning: "" }, "fromOption local");
-assert.deepEqual(core.judgeFallbackFromOption("opencode-zen|some/model"), { provider: "opencode-zen", model: "some/model", name: "", reasoning: "" }, "fromOption zen");
-assert.deepEqual(core.judgeFallbackFromOption("openrouter|a|b"), { provider: "openrouter", model: "a|b", name: "", reasoning: "" }, "fromOption keeps pipes in model after first");
+assert.deepEqual(core.judgeFallbackFromOption("openrouter|org/model"), { provider: "openrouter", model: "org/model", name: "" }, "fromOption openrouter");
+assert.deepEqual(core.judgeFallbackFromOption("local-judge|my-model"), { provider: "local-judge", model: "my-model", name: "" }, "fromOption local");
+assert.deepEqual(core.judgeFallbackFromOption("opencode-zen|some/model"), { provider: "opencode-zen", model: "some/model", name: "" }, "fromOption zen");
+assert.deepEqual(core.judgeFallbackFromOption("openrouter|a|b"), { provider: "openrouter", model: "a|b", name: "" }, "fromOption keeps pipes in model after first");
 assert.equal(core.judgeFallbackFromOption(""), null, "fromOption blank -> null");
 assert.equal(core.judgeFallbackFromOption(null), null, "fromOption null -> null");
 assert.equal(core.judgeFallbackFromOption(undefined), null, "fromOption undefined -> null");
@@ -52,19 +52,16 @@ assert.deepEqual(core.judgeFallbackMove(list3, 2, "down"), list3, "move last dow
 assert.deepEqual(core.judgeFallbackMove(list3, 9, "up"), list3, "move out of range is no-op");
 assert.deepEqual(core.judgeFallbackMove(list3, -1, "down"), list3, "move negative is no-op");
 assert.deepEqual(core.judgeFallbackMove(list3, 1, "sideways"), list3, "move bad dir is no-op");
-// Reasoning preservation: normalize keeps allowlisted values, blanks others.
-for (const name of ["judgeFallbackNormalize"]) {
-  assert.equal(typeof core[name], "function", name + " exported");
-}
-for (const bad of ["bogus", "MAX", " high", null, undefined, 5]) {
-  const src = [{ provider: "openrouter", model: "org/a", name: "", reasoning: bad }];
-  assert.deepEqual(core.judgeFallbackNormalize(src), [{ provider: "openrouter", model: "org/a", name: "", reasoning: "" }], `normalize blanks bad reasoning ${String(bad)}`);
-}
-for (const good of ["", "low", "medium", "high", "xhigh", "max"]) {
-  const src = [{ provider: "openrouter", model: "org/a", name: "", reasoning: good }];
-  assert.deepEqual(core.judgeFallbackNormalize(src), src, `normalize keeps reasoning ${JSON.stringify(good)}`);
-}
-assert.deepEqual(core.judgeFallbackNormalize([{ provider: "openrouter", model: "org/a", name: "n" }]), [{ provider: "openrouter", model: "org/a", name: "n", reasoning: "" }], "normalize adds empty reasoning");
+// #27: reasoning is not applicable to decision models — normalize produces
+// 3-key objects { provider, model, name } and drops any legacy reasoning key.
+assert.equal(typeof core.judgeFallbackNormalize, "function", "judgeFallbackNormalize exported");
+assert.equal(typeof core.judgeFallbackReasoning, "function", "judgeFallbackReasoning stays defined");
+assert.deepEqual(core.judgeFallbackNormalize([{ provider: "openrouter", model: "org/a", name: "" }]),
+  [{ provider: "openrouter", model: "org/a", name: "" }], "normalize keeps 3-key shape");
+assert.deepEqual(core.judgeFallbackNormalize([{ provider: "openrouter", model: "org/a", name: "", reasoning: "high" }]),
+  [{ provider: "openrouter", model: "org/a", name: "" }], "normalize drops legacy reasoning key");
+assert.deepEqual(core.judgeFallbackNormalize([{ provider: "openrouter", model: "org/a", name: "n" }]),
+  [{ provider: "openrouter", model: "org/a", name: "n" }], "normalize keeps name");
 assert.deepEqual(core.judgeFallbackNormalize(null), [], "normalize null -> empty");
 assert.deepEqual(core.judgeFallbackNormalize([{ provider: " ", model: "m", reasoning: "high" }]), [], "normalize drops blank provider");
 assert.deepEqual(core.judgeFallbackMove(null, 0, "up"), [], "move null list -> empty");

@@ -10,7 +10,7 @@
 <p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="sharing_form_present" value="1">
-<label class="check-label"><input type="checkbox" name="sharing" value="1"{% if dw_sharing_on %} checked{% endif %}> Share load across plans</label>
+<label class="check-label"><input type="checkbox" name="sharing" value="1"{% if dw_sharing_on %} checked{% endif %}> Share load across plans (all providers)</label>
 <p class="risk-note">{{ go_risk_line }}</p>
 <button type="submit" class="btn-secondary" title="Save sharing choice">Apply</button>
 </form>
@@ -43,7 +43,7 @@
 <option value="order"{% if balanced_order_my %} selected{% endif %}>My order</option>
 </select>
 </label>
-<label>Switch away when cheapest plan is below
+<label>Switch away below (allowance left %)
 <select name="balanced_switch">
 <option value="0"{% if balanced_switch_0 %} selected{% endif %}>0%</option>
 <option value="0.05"{% if balanced_switch_5 %} selected{% endif %}>5%</option>
@@ -60,7 +60,7 @@
 <option value="order"{% if failover_order_my %} selected{% endif %}>My order</option>
 </select>
 </label>
-<label>Switch away when plan is below
+<label>Switch away below (allowance left %)
 <select name="failover_switch">
 <option value="0"{% if failover_switch_0 %} selected{% endif %}>Never (recommended)</option>
 <option value="0.05"{% if failover_switch_5 %} selected{% endif %}>5%</option>
@@ -88,11 +88,27 @@
 <p class="muted">Auto-grouped providers share load and fail over to the same model on another auto-grouped provider. A provider left off never does that: when its plan runs out, a different model is used instead.</p>
 <p class="muted">Pay-per-use providers start unticked.</p>
 {% if !dw_auto_group_on %}<p class="muted" data-dw-provider-hint>Turn on Auto-group above to change these — your ticks are kept while it is off.</p>{% endif %}
+<p class="muted">These choices apply to every provider, not just OpenCode Go.</p>
+<div class="table-wrap">
+<table class="dw-table">
+<thead><tr>
+<th>Provider</th>
+<th>Advertise<small class="muted">Show models from this provider in the model list</small></th>
+<th>Auto group<small class="muted">Share load and fail over to the same model on other checked providers</small></th>
+<th>Always rank last<small class="muted">Only use this provider after the others</small></th>
+</tr></thead>
+<tbody>
 {% for p in dw_providers %}
-<label class="check-label"><input type="checkbox" name="advertiseProvider" value="{{ p.id }}"{% if p.advertised %} checked{% endif %}> {{ p.label }} — Advertise</label>
-<label class="check-label"><input type="checkbox" name="autoGroupProvider" value="{{ p.id }}"{% if p.checked %} checked{% endif %}{% if !dw_auto_group_on %} disabled{% endif %}> {{ p.label }} — auto-group</label>
-<label class="check-label"><input type="checkbox" name="autoGroupLastResort" value="{{ p.id }}"{% if p.last_resort %} checked{% endif %}{% if !p.checked %} disabled{% endif %}> {{ p.label }} — always rank last fallback</label>
+<tr data-provider="{{ p.id }}">
+<td data-label="Provider">{{ p.label }}</td>
+<td data-label="Advertise"><label class="check-label"><input type="checkbox" name="advertiseProvider" value="{{ p.id }}"{% if p.advertised %} checked{% endif %}> Advertise</label></td>
+<td data-label="Auto group"><label class="check-label"><input type="checkbox" name="autoGroupProvider" value="{{ p.id }}"{% if p.checked %} checked{% endif %}{% if !dw_auto_group_on %} disabled{% endif %}> Auto group</label></td>
+<td data-label="Always rank last"><label class="check-label"><input type="checkbox" name="autoGroupLastResort" value="{{ p.id }}"{% if p.last_resort %} checked{% endif %}{% if !p.checked %} disabled{% endif %}> Always rank last</label></td>
+</tr>
 {% endfor %}
+</tbody>
+</table>
+</div>
 <button type="submit" class="btn-secondary" title="Save provider choices">Apply</button>
 </form>
 </div>

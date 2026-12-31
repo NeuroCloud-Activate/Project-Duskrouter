@@ -804,7 +804,7 @@ pub fn tier_of_ref_preferred(
         if cfg
             .tiers
             .get(idx)
-            .is_some_and(|ladder| ladder.iter().any(|m| refs_match(m, target)))
+            .is_some_and(|ladder| ladder.iter().any(|m| tier_ref_matches(m, target)))
         {
             return Some(TIER_NAMES[idx]);
         }
@@ -812,9 +812,21 @@ pub fn tier_of_ref_preferred(
     cfg.tiers.iter().enumerate().find_map(|(idx, ladder)| {
         ladder
             .iter()
-            .any(|m| refs_match(m, target))
+            .any(|m| tier_ref_matches(m, target))
             .then_some(TIER_NAMES[idx])
     })
+}
+
+/// Tier-ladder match for `tier_of_ref_preferred`: exact ref equality, plus a
+/// bare grouped config ref (empty provider, stored on named-router ladders)
+/// matching a served ref by model + canonical variant regardless of the
+/// provider the group expanded to (#32).
+fn tier_ref_matches(config_ref: &ModelRef, target: &ModelRef) -> bool {
+    refs_match(config_ref, target)
+        || (config_ref.provider.is_empty()
+            && config_ref.model == target.model
+            && autorouter_core_impl::canon_variant(&config_ref.variant)
+                == autorouter_core_impl::canon_variant(&target.variant))
 }
 
 /// Canonical upper-case tier name (`"complex"` → `"COMPLEX"`), `None`
@@ -839,23 +851,46 @@ pub fn canonical_tier_name(tier: Option<&str>) -> Option<String> {
 /// OpenAI dialect only), and forces `stream_options.include_usage`
 /// on every OpenAI-dialect request (preserving other options).
 pub fn prepare_openai_body(body: &mut Value, target: &Candidate, ctx: &SessionContext) {
+    let native = target.native_dialect();
+    // #21: a non-default tier/ref variant (`model#effort`) overrides any
+    // harness/device reasoning effort on the outbound body; absent or
+    // `default` leaves the client body untouched.
+    let effort_override = autorouter_core_impl::canon_variant(&target.r.variant)
+        .map(|v| crate::anthropic::map_effort(v, target, None));
+    // Anthropic /v1/messages passthrough: model rewrite plus the variant
+    // effort override (plus the caller's max_tokens already in the body,
+    // only clamped later). Never inject OpenAI chat fields.
+    if native == Dialect::AnthropicMessages {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".to_string(), json!(target.r.model));
+        }
+        if let Some(v) = autorouter_core_impl::canon_variant(&target.r.variant) {
+            crate::anthropic::apply_native_effort_override(body, target, v);
+        }
+        return;
+    }
     let Some(obj) = body.as_object_mut() else {
         return;
     };
     obj.insert("model".to_string(), json!(target.r.model));
     // Responses-native targets receive the client's /v1/responses body
     // verbatim (model rewrite above only) — no chat-only fields ever
-    // injected (decisions §28 passthrough).
+    // injected (decisions §28 passthrough). A variant effort still wins
+    // over the client's `reasoning.effort` while preserving siblings.
     if obj.contains_key("input")
-        && target.native_dialect() == Dialect::Responses
+        && native == Dialect::Responses
         && !obj.contains_key("messages")
     {
-        return;
-    }
-    // Anthropic /v1/messages passthrough: model rewrite only (plus the
-    // caller's max_tokens already in the body, only clamped later).
-    // Never inject OpenAI chat fields.
-    if target.native_dialect() == Dialect::AnthropicMessages {
+        if let Some(mapped) = &effort_override {
+            let mut reasoning = obj
+                .get("reasoning")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            reasoning.insert("effort".into(), json!(mapped));
+            obj.insert("reasoning".into(), Value::Object(reasoning));
+            obj.remove("reasoning_effort");
+        }
         return;
     }
     // Gemini OpenAI-compat: model rewrite only — no prompt_cache_key /
@@ -868,9 +903,22 @@ pub fn prepare_openai_body(body: &mut Value, target: &Candidate, ctx: &SessionCo
         target.meta.get("connectionType").and_then(Value::as_str).unwrap_or(""),
     ) == crate::connections::ConnectionKind::Gemini
     {
+        if let Some(mapped) = &effort_override {
+            // Google's OpenAI-compat endpoint accepts low/medium/high only.
+            let effort = if mapped == "xhigh" { "high" } else { mapped.as_str() };
+            obj.insert("reasoning_effort".to_string(), json!(effort));
+        }
         return;
     }
-    if target.dialect == Dialect::OpenAiChat && target.native_dialect() == Dialect::OpenAiChat {
+    if target.dialect == Dialect::OpenAiChat && native == Dialect::OpenAiChat {
+        if let Some(mapped) = &effort_override {
+            obj.insert("reasoning_effort".to_string(), json!(mapped));
+            if let Some(r) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+                if r.contains_key("effort") {
+                    r.insert("effort".to_string(), json!(mapped));
+                }
+            }
+        }
         let has_cache_key = obj
             .get("prompt_cache_key")
             .and_then(Value::as_str)
@@ -3241,6 +3289,18 @@ pub fn build_decision_row(input: &SettlementInput, prices: &PriceBook) -> Decisi
                 }),
             );
         }
+        // #2: record the shadow pick explicitly so Activity/Home can show
+        // both what the router would have picked and what was served.
+        if let Some(pick) = &input.hypothetical {
+            attempts_obj.insert(
+                "shadowPick".to_string(),
+                json!({
+                    "ref": format!("{}/{}", pick.provider, pick.model),
+                    "model": pick.model,
+                    "provider": pick.provider,
+                }),
+            );
+        }
     }
     // Slice 5 (§5.9): explicit trial flag wins; else `cause=="trial"`.
     // Efficiency stats exclude rows with `trial:true` (control rows only).
@@ -3427,6 +3487,245 @@ mod tests {
         prepare_openai_body(&mut body2, &candidate, &ctx);
         assert_eq!(body2["prompt_cache_key"].as_str().unwrap().chars().count(), 64);
         assert_eq!(body2["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn tier_of_ref_preferred_matches_bare_grouped_refs_by_model() {
+        // Issue #32: named-router ladders store bare grouped refs
+        // (`qwen4-...`), expanded to a concrete provider ref before the
+        // walk. The tier lookup must still find the ladder whose bare ref
+        // expanded to the served model (not fall back to MEDIUM).
+        let bare = ModelRef {
+            provider: "".into(),
+            model: "qwen4-35b-a3b-ud-iq3-xxs".into(),
+            variant: None,
+            cost_per_1k: None,
+        };
+        let medium = ModelRef {
+            provider: "".into(),
+            model: "medium-m".into(),
+            variant: None,
+            cost_per_1k: None,
+        };
+        let cfg = RouterCfg {
+            tiers: vec![vec![bare], vec![medium], vec![], vec![]],
+            ..RouterCfg::default()
+        };
+        let served = ModelRef {
+            provider: "swift-(local)".into(),
+            model: "qwen4-35b-a3b-ud-iq3-xxs".into(),
+            variant: None,
+            cost_per_1k: None,
+        };
+        assert_eq!(
+            tier_of_ref_preferred(&cfg, &served, Some("MEDIUM")),
+            Some("SIMPLE"),
+            "bare grouped ref matches its expanded provider ref; the preferred tier lacking it falls through"
+        );
+        assert_eq!(tier_of_ref(&cfg, &served), Some("SIMPLE"));
+        // Explicit-provider config refs keep exact provider equality.
+        let explicit = RouterCfg {
+            tiers: vec![
+                vec![],
+                vec![ModelRef {
+                    provider: "other-prov".into(),
+                    model: "qwen4-35b-a3b-ud-iq3-xxs".into(),
+                    variant: None,
+                    cost_per_1k: None,
+                }],
+                vec![],
+                vec![],
+            ],
+            ..RouterCfg::default()
+        };
+        assert_eq!(
+            tier_of_ref_preferred(&explicit, &served, Some("MEDIUM")),
+            None,
+            "explicit provider mismatch must not match"
+        );
+        // Bare refs still require the canonical variant to agree.
+        let bare_high = RouterCfg {
+            tiers: vec![
+                vec![ModelRef {
+                    provider: "".into(),
+                    model: "m".into(),
+                    variant: Some("high".into()),
+                    cost_per_1k: None,
+                }],
+                vec![],
+                vec![],
+                vec![],
+            ],
+            ..RouterCfg::default()
+        };
+        let plain = ModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+            variant: None,
+            cost_per_1k: None,
+        };
+        assert_eq!(tier_of_ref_preferred(&bare_high, &plain, None), None);
+        let with_high = ModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+            variant: Some("high".into()),
+            cost_per_1k: None,
+        };
+        assert_eq!(tier_of_ref_preferred(&bare_high, &with_high, None), Some("SIMPLE"));
+    }
+
+    #[test]
+    fn effort_variant_overrides_client_effort_across_dialects() {
+        // Issue #21: a non-default tier variant (`model#effort`) overrides
+        // any harness/device reasoning effort on the outbound body.
+        let ctx = SessionContext::default();
+        let mut base = Candidate::new(ModelRef {
+            provider: "prov".into(),
+            model: "m".into(),
+            variant: None,
+            cost_per_1k: None,
+        });
+        // OpenAI chat: harness reasoning_effort "low" is overridden.
+        base.r.variant = Some("high".into());
+        let mut chat = json!({"model": "Auto", "messages": [], "reasoning_effort": "low"});
+        prepare_openai_body(&mut chat, &base, &ctx);
+        assert_eq!(chat["model"], "m", "variant suffix never reaches the wire model");
+        assert_eq!(chat["reasoning_effort"], "high");
+        // Nested reasoning.effort is overwritten when present.
+        let mut nested = json!({"model": "Auto", "messages": [], "reasoning": {"effort": "low", "keep": 1}});
+        prepare_openai_body(&mut nested, &base, &ctx);
+        assert_eq!(nested["reasoning"]["effort"], "high");
+        assert_eq!(nested["reasoning"]["keep"], 1);
+        // Default/absent variant leaves the client effort untouched.
+        base.r.variant = None;
+        let mut plain = json!({"model": "Auto", "messages": [], "reasoning_effort": "low"});
+        prepare_openai_body(&mut plain, &base, &ctx);
+        assert_eq!(plain["reasoning_effort"], "low");
+        // Catalog effortMap applies (`max` -> `xhigh`).
+        base.r.variant = Some("max".into());
+        base.meta.insert("effortMap".into(), json!({"max": "xhigh"}));
+        let mut mapped = json!({"model": "Auto", "messages": []});
+        prepare_openai_body(&mut mapped, &base, &ctx);
+        assert_eq!(mapped["reasoning_effort"], "xhigh");
+        // Responses-native: reasoning.effort overwritten, summary preserved.
+        let mut resp = Candidate::new(ModelRef {
+            provider: "prov".into(),
+            model: "resp-m".into(),
+            variant: Some("high".into()),
+            cost_per_1k: None,
+        });
+        resp.api = Some("responses".into());
+        let mut rbody = json!({
+            "model": "Auto",
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "reasoning_effort": "low"
+        });
+        prepare_openai_body(&mut rbody, &resp, &ctx);
+        assert_eq!(rbody["model"], "resp-m");
+        assert_eq!(rbody["reasoning"]["effort"], "high");
+        assert_eq!(rbody["reasoning"]["summary"], "auto");
+        assert!(rbody.get("reasoning_effort").is_none(), "chat-only key dropped on Responses: {rbody}");
+        // Responses-native with no reasoning object still receives effort.
+        let mut rbody2 = json!({"model": "Auto", "input": "hi"});
+        prepare_openai_body(&mut rbody2, &resp, &ctx);
+        assert_eq!(rbody2["reasoning"]["effort"], "high");
+        // Anthropic-native output_config path: output_config.effort wins,
+        // client thinking and reasoning_effort are cleared.
+        let mut anth = Candidate::new(ModelRef {
+            provider: "prov".into(),
+            model: "claude-x".into(),
+            variant: Some("high".into()),
+            cost_per_1k: None,
+        });
+        anth.dialect = Dialect::AnthropicMessages;
+        anth.meta.insert("supports_output_config_effort".into(), json!(true));
+        let mut abody = json!({
+            "model": "Auto",
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low",
+            "reasoning": {"effort": "low"},
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "output_config": {"other": 1}
+        });
+        prepare_openai_body(&mut abody, &anth, &ctx);
+        assert_eq!(abody["output_config"]["effort"], "high");
+        assert_eq!(abody["output_config"]["other"], 1);
+        assert!(abody.get("thinking").is_none(), "client thinking cleared when output_config.effort set: {abody}");
+        assert!(abody.get("reasoning_effort").is_none());
+        assert!(abody["reasoning"].get("effort").is_none());
+        // Anthropic-native thinking-budget path (no output_config support).
+        anth.meta.remove("supports_output_config_effort");
+        let mut abody2 = json!({
+            "model": "Auto",
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low"
+        });
+        prepare_openai_body(&mut abody2, &anth, &ctx);
+        assert_eq!(abody2["thinking"]["type"], "enabled");
+        assert_eq!(abody2["thinking"]["budget_tokens"], 24_000, "high budget");
+        assert!(abody2.get("reasoning_effort").is_none());
+        // Native Anthropic client request without variant keeps its effort.
+        let mut noeff = Candidate::new(ModelRef {
+            provider: "prov".into(),
+            model: "claude-x".into(),
+            variant: None,
+            cost_per_1k: None,
+        });
+        noeff.dialect = Dialect::AnthropicMessages;
+        let mut abody3 = json!({
+            "model": "Auto",
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low"
+        });
+        prepare_openai_body(&mut abody3, &noeff, &ctx);
+        assert_eq!(abody3["reasoning_effort"], "low", "default variant leaves client effort untouched");
+    }
+
+    #[test]
+    fn gemini_effort_variant_overrides_client_effort_without_chat_only_fields() {
+        let ctx = SessionContext::default();
+        let mut g = cand(Some("chat-completions"), Dialect::OpenAiChat);
+        g.r.model = "gemini-2.5-pro".into();
+        g.meta.insert("connectionType".into(), json!("gemini"));
+
+        g.r.variant = Some("high".into());
+        let mut body = json!({"model": "duskrouter/auto", "messages": [], "reasoning_effort": "low", "stream": true});
+        prepare_openai_body(&mut body, &g, &ctx);
+        assert_eq!(body["model"], "gemini-2.5-pro");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("stream_options").is_none());
+
+        g.r.variant = Some("xhigh".into());
+        let mut body = json!({"model": "duskrouter/auto", "messages": []});
+        prepare_openai_body(&mut body, &g, &ctx);
+        assert_eq!(body["reasoning_effort"], "high", "xhigh normalized for Gemini: {body}");
+
+        g.r.variant = Some("default".into());
+        let mut body = json!({"model": "duskrouter/auto", "messages": [], "reasoning_effort": "low"});
+        prepare_openai_body(&mut body, &g, &ctx);
+        assert_eq!(body["reasoning_effort"], "low", "default leaves client effort: {body}");
+
+        g.r.variant = None;
+        let mut body = json!({"model": "duskrouter/auto", "messages": [], "reasoning_effort": "medium"});
+        prepare_openai_body(&mut body, &g, &ctx);
+        assert_eq!(body["reasoning_effort"], "medium");
+
+        g.r.variant = Some("max".into());
+        g.meta.insert("effortMap".into(), json!({"max": "minimal"}));
+        let mut body = json!({"model": "duskrouter/auto", "messages": []});
+        prepare_openai_body(&mut body, &g, &ctx);
+        assert_eq!(body["reasoning_effort"], "minimal", "custom effortMap preserved: {body}");
+
+        let mut plain = cand(Some("chat-completions"), Dialect::OpenAiChat);
+        plain.r.variant = Some("xhigh".into());
+        let mut pbody = json!({"model": "duskrouter/auto", "messages": [], "reasoning_effort": "low"});
+        prepare_openai_body(&mut pbody, &plain, &ctx);
+        assert_eq!(pbody["reasoning_effort"], "xhigh", "non-Gemini path unchanged");
     }
 
     #[test]
@@ -4287,6 +4586,31 @@ mod tests {
         // baseline: 10000 @ $30/M = 0.30 + 2000 @ $60/M = 0.12 -> 0.42
         let base = row.baseline_cost.expect("priced baseline");
         assert!((base - 0.42).abs() < 1e-9, "baseline={base}");
+        // Issue #2: shadow rows are self-describing — stamp the shadow pick
+        // explicitly; same pick as served still records both.
+        let same_attempts: Value = serde_json::from_str(&row.attempts_json).unwrap();
+        assert_eq!(same_attempts["shadowPick"]["model"], "m1");
+        assert_eq!(same_attempts["shadowPick"]["ref"], "prov/m1");
+        assert_eq!(same_attempts["shadowBaseline"]["servedModel"], "m1");
+        // Pick differing from served: conn/model stay the pick, baseline
+        // carries the model actually served.
+        let split = build_decision_row(&SettlementInput {
+            served: Some(refm("prov", "served-m")),
+            hypothetical: Some(refm("prov", "pick-m")),
+            baseline_ref: Some(refm("prov", "base")),
+            shadow: true,
+            status: "ok".to_string(),
+            ..row_input_for_test()
+        }, &book);
+        assert_eq!(split.conn.as_deref(), Some("prov"));
+        assert_eq!(split.model.as_deref(), Some("pick-m"), "shadow row model stays the shadow pick");
+        let sp: Value = serde_json::from_str(&split.attempts_json).unwrap();
+        assert_eq!(sp["shadowBaseline"]["servedModel"], "served-m");
+        assert_eq!(sp["shadowBaseline"]["ref"], "prov/served-m");
+        assert_eq!(sp["shadowBaseline"]["provider"], "prov");
+        assert_eq!(sp["shadowPick"]["model"], "pick-m");
+        assert_eq!(sp["shadowPick"]["ref"], "prov/pick-m");
+        assert_eq!(sp["shadowPick"]["provider"], "prov");
 
         // Unpriced served model -> NULL costs, never $0.00 (§8.3).
         let unpriced = build_decision_row(&SettlementInput {
@@ -4339,6 +4663,29 @@ mod tests {
             (wbase - 0.42).abs() < 1e-9,
             "cache-write baseline {wbase} expected 0.42"
         );
+    }
+
+    #[test]
+    fn settlement_row_passes_judge_chain_through_attempts_json() {
+        let input = SettlementInput {
+            attempts: json!({
+                "judgeChain": ["torchcast skipped (resting)", "~pplx answered"],
+                "jevJudge": "torchcast",
+                "other": 1
+            }),
+            share: Some(json!({"shareWeights": {"a": -0.5}})),
+            ..row_input_for_test()
+        };
+        let row = build_decision_row(&input, &crate::pricing::PriceBook::default());
+        let attempts: Value = serde_json::from_str(&row.attempts_json).unwrap();
+        assert_eq!(
+            attempts["judgeChain"],
+            json!(["torchcast skipped (resting)", "~pplx answered"]),
+            "judgeChain array survives settlement unchanged"
+        );
+        assert_eq!(attempts["other"], 1, "unrelated attempts keys survive");
+        assert_eq!(attempts["jevJudge"], "torchcast", "jevJudge merge unaffected");
+        assert_eq!(attempts["shareWeights"]["a"], 0.5, "share weights still magnitudes");
     }
 
     fn row_input_for_test() -> SettlementInput {

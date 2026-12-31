@@ -207,6 +207,11 @@ pub trait GuiBackend: Send + Sync + 'static {
     fn allowance(&self, _conn: &str) -> BoxFut<'static, Option<Value>> {
         Box::pin(async { None })
     }
+    /// Fresh positive `zen_balance` entitlement for a connection used by
+    /// the GUI judge picker / Decision tab. Default: false (fail closed).
+    fn zen_balance_entitled(&self, _conn: &str) -> bool {
+        false
+    }
     /// Latest recorded Test / model-fetch evidence for one connection.
     /// Default: none (honest unknown).
     fn provider_test(&self, _conn: &str) -> BoxFut<'static, Option<Value>> {
@@ -239,6 +244,44 @@ pub trait GuiBackend: Send + Sync + 'static {
         _csrf: &str,
     ) -> BoxFut<'static, Result<(u16, Value), BackendError>> {
         Box::pin(async { Err(BackendError::internal("API forwarding not wired yet")) })
+    }
+    /// Signed-in account name for a GUI session (admin username or an
+    /// `auth_users` account). Default: none.
+    fn session_username(&self, _session_id: &str) -> BoxFut<'static, Option<String>> {
+        Box::pin(async { None })
+    }
+    /// Whether a GUI session belongs to the built-in admin account.
+    /// Default: false (fail closed).
+    fn session_is_admin(&self, _session_id: &str) -> BoxFut<'static, bool> {
+        Box::pin(async { false })
+    }
+    /// Login accepting both the built-in admin and `auth_users` accounts.
+    /// Default: the admin-only login seam.
+    fn login_with_identity(
+        &self,
+        username: &str,
+        password: &str,
+        client: &str,
+        old_session_id: Option<&str>,
+    ) -> BoxFut<'static, Result<LoginOutcome, BackendError>> {
+        self.login(username, password, client, old_session_id)
+    }
+    /// `auth_users` accounts (username/profile/created; never a hash).
+    /// Default: empty.
+    fn users_json(&self) -> BoxFut<'static, Vec<Value>> {
+        Box::pin(async { Vec::new() })
+    }
+    fn users_create(&self, _username: &str, _password: &str, _profile: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        Box::pin(async { Err(BackendError::internal("users not wired yet")) })
+    }
+    fn users_set_password(&self, _username: &str, _password: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        Box::pin(async { Err(BackendError::internal("users not wired yet")) })
+    }
+    fn users_set_profile(&self, _username: &str, _profile: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        Box::pin(async { Err(BackendError::internal("users not wired yet")) })
+    }
+    fn users_delete(&self, _username: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        Box::pin(async { Err(BackendError::internal("users not wired yet")) })
     }
 }
 
@@ -421,6 +464,30 @@ pub fn provider_badge_label(display_name: &str, kind_label: &str) -> String {
     }
 }
 
+/// #9: local-network label for a provider address. Only true loopback hosts
+/// "run on this computer"; private LAN IPs and the Docker host gateway are
+/// "on the local network"; public hosts get no local label.
+pub fn provider_location_label(base_url: &str) -> &'static str {
+    let u = base_url.trim();
+    if u.is_empty() {
+        return "";
+    }
+    let hostport = u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host = crate::proxy::host_of(hostport);
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return "";
+    }
+    if host == "localhost" || host == "::1" || (host.starts_with("127.") && host.parse::<std::net::Ipv4Addr>().is_ok()) {
+        return "Runs on this computer";
+    }
+    if host == "host.docker.internal" || crate::proxy::is_private_ip_literal(&host) {
+        return "On the local network";
+    }
+    ""
+}
+
 /// Plain words for every recorded cause (Home picks + Activity).
 /// Tier names arriving as causes (COMPLEX, SIMPLE, …) reuse the
 /// tier labels already shown in the chip, so nothing repeats.
@@ -467,8 +534,6 @@ pub fn kind_label(kind: &str, id: &str) -> String {
         "Claude subscription token".to_string()
     } else if hay.contains("anthropic") || hay.contains("claude") {
         "Claude plan".to_string()
-    } else if hay.contains("ninfer") || hay.contains("local") {
-        "Runs on this computer".to_string()
     } else if kind.is_empty() {
         "API key".to_string()
     } else {
@@ -912,6 +977,55 @@ pub fn tier_custom_entries(pairs: &[(String, String)], tier: &str) -> Vec<(usize
     out
 }
 
+/// One posted per-cell effort choice: `effort_<TIER>_<row>_<cell>`.
+/// Empty means explicit Default (clears any preserved variant); `-1`
+/// targets the trailing blank new cell.
+pub fn tier_effort_entries(pairs: &[(String, String)], tier: &str) -> Vec<(usize, i64, String)> {
+    let prefix = format!("effort_{tier}_");
+    let mut out: Vec<(usize, i64, String)> = Vec::new();
+    for (k, v) in pairs {
+        let Some(rest) = k.strip_prefix(&prefix) else { continue };
+        let mut parts = rest.split('_');
+        let (Some(row), Some(cell)) = (parts.next().and_then(|p| p.parse::<usize>().ok()), parts.next()) else { continue };
+        if parts.next().is_some() { continue; }
+        let Ok(cell) = cell.parse::<i64>() else { continue };
+        out.push((row, cell, v.trim().to_string()));
+    }
+    out
+}
+
+/// Apply posted effort choices to raw tier cell strings before parsing.
+fn apply_effort_to_raw_rows(rows: &mut BTreeMap<usize, Vec<String>>, pairs: &[(String, String)], tier: &str) {
+    for (row, cell, eff) in tier_effort_entries(pairs, tier) {
+        let eff = eff.to_ascii_lowercase();
+        let clear = eff.is_empty() || eff == "default";
+        if !clear && !EFFORT_ALLOWLIST.contains(&eff.as_str()) { continue; }
+        let Some(vals) = rows.get_mut(&row) else { continue };
+        let idx = if cell < 0 { vals.len().saturating_sub(1) } else { cell as usize };
+        if idx >= vals.len() { continue; }
+        let base = vals[idx].split('#').next().unwrap_or(&vals[idx]).to_string();
+        vals[idx] = if clear { base } else { format!("{base}#{eff}") };
+    }
+}
+
+/// Post-reconcile override: an explicit effort select (including Default)
+/// wins over variant preservation on any autosave that posts effort fields.
+pub fn apply_effort_to_lines(lines: &mut BTreeMap<String, Vec<DraftRow>>, pairs: &[(String, String)]) {
+    for t in TIER_NAMES {
+        for (row, cell, eff) in tier_effort_entries(pairs, t) {
+            let eff = eff.to_ascii_lowercase();
+            let clear = eff.is_empty() || eff == "default";
+            if !clear && !EFFORT_ALLOWLIST.contains(&eff.as_str()) { continue; }
+            let Some(rows) = lines.get_mut(t) else { continue };
+            let Some(dr) = rows.get_mut(row) else { continue };
+            let idx = if cell < 0 { dr.cells.len().saturating_sub(1) } else { cell as usize };
+            if let Some(c) = dr.cells.get_mut(idx) {
+                c.variant = if clear { None } else { Some(eff) };
+            }
+        }
+    }
+}
+
 pub fn tier_rows_from_form(pairs: &[(String, String)], tier: &str) -> Vec<(Vec<LineCell>, Vec<String>)> {
     let prefix = format!("line.{tier}.");
     let mut rows: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -927,18 +1041,8 @@ pub fn tier_rows_from_form(pairs: &[(String, String)], tier: &str) -> Vec<(Vec<L
             }
         }
     }
-    // B1: a typed custom entry replaces that cell's pick (for a blank
-    // new cell, appends one entry) — on every save path (button, blur,
-    // Enter, JS off), so the typed text is never lost.
-    for (row, cell, typed) in tier_custom_entries(pairs, tier) {
-        max_row = max_row.max(row + 1);
-        let vals = rows.entry(row).or_default();
-        if cell >= 0 && (cell as usize) < vals.len() {
-            vals[cell as usize] = typed;
-        } else {
-            vals.push(typed);
-        }
-    }
+    // #21: per-tier effort select attaches #effort to its cell before parsing.
+    apply_effort_to_raw_rows(&mut rows, pairs, tier);
     let mut out: Vec<(Vec<LineCell>, Vec<String>)> = Vec::new();
     for idx in 0..max_row {
         let vals = rows.get(&idx).cloned().unwrap_or_default();
@@ -973,15 +1077,8 @@ pub fn tier_lines_from_form(pairs: &[(String, String)], tier: &str) -> Vec<RankL
             }
         }
     }
-    // B1: same typed-entry replacement as tier_rows_from_form.
-    for (row, cell, typed) in tier_custom_entries(pairs, tier) {
-        let vals = rows.entry(row).or_default();
-        if cell >= 0 && (cell as usize) < vals.len() {
-            vals[cell as usize] = typed;
-        } else {
-            vals.push(typed);
-        }
-    }
+    // #21: same effort attachment as tier_rows_from_form.
+    apply_effort_to_raw_rows(&mut rows, pairs, tier);
     rows.into_values()
         .filter_map(|vals| {
             let cells: Vec<LineCell> = vals
@@ -1659,6 +1756,8 @@ pub fn catalog_row_view(row: &crate::store::CatalogRow) -> Value {
         "contextWindow": row.context_window,
         "maxOutputTokens": row.max_output_tokens,
         "supportsVision": row.supports_vision,
+        "supportsDocument": row.supports_document,
+        "supportsVideo": row.supports_video,
         "supportsTools": row.supports_tools,
         "supportsReasoning": row.supports_reasoning,
         "supportsPromptCaching": row.supports_prompt_caching,
@@ -1686,6 +1785,12 @@ pub fn catalog_row_view(row: &crate::store::CatalogRow) -> Value {
         "shareWeight": caps.get("shareWeight").cloned().unwrap_or(Value::Null),
         "contextAssumed": caps.get("contextAssumed").and_then(Value::as_bool).unwrap_or(false),
         "zdrPrivate": caps.get("zdrPrivate").and_then(Value::as_bool).unwrap_or(false),
+        "effortVariants": crate::catalog::caps_effort_variants(&caps),
+        "zenRestricted": crate::catalog::zen_row_restricted(&caps),
+        "pricingLabel": crate::catalog::pricing_label_for_caps(&caps),
+        "priceBasis": crate::catalog::pricing_basis_for_caps(&caps),
+        "inputModalities": crate::catalog::caps_string_array(&caps, "inputModalities"),
+        "outputModalities": crate::catalog::caps_string_array(&caps, "outputModalities"),
     })
 }
 
@@ -2070,9 +2175,12 @@ impl GuiBackend for AppStateBackend {
             let fetched = tokio::task::spawn_blocking(move || {
                 let now_ms = crate::upstream::now_ms() as i64;
                 let mut all_rows: Vec<crate::store::SavingsRow> = Vec::new();
-                let mut all_meters: Vec<
-                        (String, Option<f64>, Option<f64>, Option<i64>, Option<i64>),
-                    > = Vec::new();
+                // #29: meters stay keyed by connection so one provider's
+                // plan meter can never bill another provider's model.
+                let mut all_meters: BTreeMap<
+                        String,
+                        Vec<(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>)>,
+                    > = BTreeMap::new();
                 for conn_id in &conn_ids {
                     let meters_tuples: Vec<
                             (String, Option<f64>, Option<f64>, Option<i64>, Option<i64>),
@@ -2100,7 +2208,7 @@ impl GuiBackend for AppStateBackend {
                         Ok(mut rs) => all_rows.append(&mut rs),
                         Err(_) => {}
                     }
-                    all_meters.extend(meters_tuples);
+                    all_meters.insert(conn_id.clone(), meters_tuples);
                 }
                 let rates = crate::analytics::load_rates(&store);
                 (all_rows, rates, all_meters, now_ms)
@@ -2110,7 +2218,7 @@ impl GuiBackend for AppStateBackend {
                 Ok(v) => v,
                 Err(_) => return Vec::new(),
             };
-            crate::analytics::provider_model_details_metered(
+            crate::analytics::provider_model_details_metered_by_conn(
                 &all_rows,
                 &rates,
                 &conn_cfg,
@@ -2204,6 +2312,7 @@ impl GuiBackend for AppStateBackend {
                         "plan": conn.get("plan").and_then(Value::as_str).unwrap_or(""),
             "declaredModels": declared_models_of(conn),
                         "monthlyPrice": conn.get("monthlyPrice").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0),
+                        "creditCap": conn.get("creditCap").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0),
                         "configured": stored.as_ref().map(|k| !k.is_empty()).unwrap_or(false),
                         "keyHint": key_hint,
                     })
@@ -2408,6 +2517,13 @@ impl GuiBackend for AppStateBackend {
             (rows, cursor)
         })
     }
+    fn zen_balance_entitled(&self, conn: &str) -> bool {
+        let Some(store) = self.state.auth_service().map(|s| s.store().clone()) else {
+            return false;
+        };
+        crate::catalog::zen_entitlement_from_store(&store, conn, crate::upstream::now_ms() as i64)
+            .unwrap_or(false)
+    }
     fn allowance(&self, conn: &str) -> BoxFut<'static, Option<Value>> {
         let store = self.state.auth_service().map(|s| s.store().clone());
         let catalog = self.state.proxy_runtime().catalog.clone();
@@ -2507,6 +2623,129 @@ impl GuiBackend for AppStateBackend {
             })).collect::<Vec<Value>>()})
         })
     }
+    fn session_username(&self, session_id: &str) -> BoxFut<'static, Option<String>> {
+        let user = self
+            .state
+            .auth_service()
+            .and_then(|s| s.session_user(session_id))
+            .map(|u| u.username)
+            .filter(|u| !u.is_empty());
+        Box::pin(async move { user })
+    }
+    fn session_is_admin(&self, session_id: &str) -> BoxFut<'static, bool> {
+        let admin = match self.state.auth_service() {
+            Some(s) => s.session_user(session_id).map(|u| u.is_admin).unwrap_or(false),
+            None => true, // auth disabled: local open mode
+        };
+        Box::pin(async move { admin })
+    }
+    fn login_with_identity(
+        &self,
+        username: &str,
+        password: &str,
+        client: &str,
+        old_session_id: Option<&str>,
+    ) -> BoxFut<'static, Result<LoginOutcome, BackendError>> {
+        let state = self.state.clone();
+        let username = username.to_string();
+        let password = password.to_string();
+        let client = client.to_string();
+        let old_session_id = old_session_id.map(str::to_string);
+        Box::pin(async move {
+            let Some(s) = state.auth_service() else {
+                return Err(BackendError::new(500, "auth not configured"));
+            };
+            if s.needs_setup() {
+                return Err(BackendError::new(403, "setup has not completed; bootstrap first"));
+            }
+            // Same throttle order as `login`: limit check BEFORE verify.
+            let retry = s.login_retry_after_s(&client);
+            if retry > 0 {
+                return Err(BackendError::new(429, format!("too many login attempts; try again in {retry}s")));
+            }
+            let Some(identity) = s.verify_login_identity(&username, &password).await else {
+                s.record_login_failure(&client);
+                let retry = s.login_retry_after_s(&client);
+                let msg = if retry > 0 {
+                    format!("invalid username or password; try again in {retry}s")
+                } else {
+                    "invalid username or password".to_string()
+                };
+                return Err(BackendError::new(401, msg));
+            };
+            s.clear_login_failures(&client);
+            if let Some(old_id) = old_session_id.as_deref().filter(|v| !v.is_empty()) {
+                s.destroy_session(old_id);
+            }
+            let (session_id, csrf) = s.create_session_for(&identity);
+            Ok(LoginOutcome { session_id, csrf, secure: false })
+        })
+    }
+    fn users_json(&self) -> BoxFut<'static, Vec<Value>> {
+        let users = self
+            .state
+            .auth_service()
+            .map(|s| s.list_users().unwrap_or_default())
+            .unwrap_or_default();
+        Box::pin(async move {
+            users
+                .into_iter()
+                .map(|u| json!({"username": u.username, "profile": u.profile, "created": u.created_ms}))
+                .collect()
+        })
+    }
+    fn users_create(&self, username: &str, password: &str, profile: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        let state = self.state.clone();
+        let (u, p, pr) = (username.to_string(), password.to_string(), profile.to_string());
+        Box::pin(async move {
+            let Some(s) = state.auth_service() else {
+                return Err(BackendError::new(500, "auth not configured"));
+            };
+            match tokio::task::spawn_blocking(move || s.create_user(&u, &p, &pr)).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(BackendError::new(400, e)),
+                Err(e) => Err(BackendError::internal(format!("user create task failed: {e}"))),
+            }
+        })
+    }
+    fn users_set_password(&self, username: &str, password: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        let state = self.state.clone();
+        let (u, p) = (username.to_string(), password.to_string());
+        Box::pin(async move {
+            let Some(s) = state.auth_service() else {
+                return Err(BackendError::new(500, "auth not configured"));
+            };
+            match tokio::task::spawn_blocking(move || s.set_user_password(&u, &p)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(BackendError::new(400, e)),
+                Err(e) => Err(BackendError::internal(format!("user password task failed: {e}"))),
+            }
+        })
+    }
+    fn users_set_profile(&self, username: &str, profile: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        let state = self.state.clone();
+        let (u, p) = (username.to_string(), profile.to_string());
+        Box::pin(async move {
+            let Some(s) = state.auth_service() else {
+                return Err(BackendError::new(500, "auth not configured"));
+            };
+            match tokio::task::spawn_blocking(move || s.set_user_profile(&u, &p)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(BackendError::new(400, e)),
+                Err(e) => Err(BackendError::internal(format!("user profile task failed: {e}"))),
+            }
+        })
+    }
+    fn users_delete(&self, username: &str) -> BoxFut<'static, Result<(), BackendError>> {
+        let state = self.state.clone();
+        let u = username.to_string();
+        Box::pin(async move {
+            let Some(s) = state.auth_service() else {
+                return Err(BackendError::new(500, "auth not configured"));
+            };
+            s.delete_user(&u).map_err(|e| BackendError::new(400, e))
+        })
+    }
     fn lan_url(&self) -> BoxFut<'static, String> {
         let state = self.state.clone();
         Box::pin(async move { server_lan_base_url(&load_merged_doc(&state)) })
@@ -2555,6 +2794,8 @@ pub struct ShellView {
     pub lan_url: String,
     pub mcp_url: String,
     pub openapi_url: String,
+    pub is_admin: bool,
+    pub home_href: String,
 }
 
 #[derive(Clone)]
@@ -2623,6 +2864,9 @@ pub struct CellView {
     /// catalog row says so; empty otherwise. Assigned refs always render.
     pub hidden_hint: String,
     pub model_options: Vec<ModelOptionView>,
+    /// Per-tier reasoning effort chosen on this cell (`""` = Default).
+    pub effort: String,
+    pub effort_options: Vec<ModelOptionView>,
 }
 
 #[derive(Clone)]
@@ -2643,6 +2887,7 @@ pub struct LineView {
     pub cells: Vec<CellView>,
     pub blank_cells: Vec<String>,
     pub blank_options: Vec<ModelOptionView>,
+    pub blank_effort_options: Vec<ModelOptionView>,
     /// Fix 3: unparseable typed values kept visible on this row
     /// (template re-renders them with an error) instead of blank.
     pub invalid_texts: Vec<String>,
@@ -2726,21 +2971,22 @@ fn mk_number_options(values: &[(&str, &str)], current: &str, default: &str) -> V
 pub fn number_threshold_options(current: &str, default: &str) -> Vec<NumberOptionView> {
     let vals: Vec<(String, String)> = (0..=20).map(|i| {
         let v = i as f64 * 0.05;
-        (format!("{v:.2}"), format!("{v:.2}"))
+        (format!("{v:.2}"), format!("{v:.2} ({}% prob)", (v * 100.0).round() as i64))
     }).collect();
     let refs: Vec<(&str, &str)> = vals.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     mk_number_options(&refs, current, default)
 }
 
 pub fn escalation_cap_options(current: &str) -> Vec<NumberOptionView> {
-    let vals: Vec<(String, String)> = (1..=16).map(|i| (i.to_string(), i.to_string())).collect();
+    let vals: Vec<(String, String)> = (1..=16).map(|i| (i.to_string(), format!("{i} step{}", if i == 1 { "" } else { "s" }))).collect();
     let refs: Vec<(&str, &str)> = vals.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     mk_number_options(&refs, current, "1")
 }
 
 pub fn context_limit_options(current: &str) -> Vec<NumberOptionView> {
     let presets = ["32000", "64000", "128000", "256000", "512000", "1000000"];
-    let refs: Vec<(&str, &str)> = presets.iter().map(|v| (*v, *v)).collect();
+    let labels: Vec<String> = presets.iter().map(|v| format!("{v} tokens")).collect();
+    let refs: Vec<(&str, &str)> = presets.iter().zip(labels.iter()).map(|(v, l)| (*v, l.as_str())).collect();
     mk_number_options(&refs, current, "256000")
 }
 
@@ -2755,7 +3001,7 @@ pub fn cooldown_seconds_options(current_secs: &str) -> Vec<NumberOptionView> {
 }
 
 pub fn trial_every_options(current: &str) -> Vec<NumberOptionView> {
-    let vals: Vec<(String, String)> = [2u64, 3, 5, 10, 20].iter().map(|n| (n.to_string(), n.to_string())).collect();
+    let vals: Vec<(String, String)> = [2u64, 3, 5, 10, 20].iter().map(|n| (n.to_string(), format!("{n} tasks"))).collect();
     let refs: Vec<(&str, &str)> = vals.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     mk_number_options(&refs, current, "5")
 }
@@ -2819,22 +3065,81 @@ pub fn picker_options(rows: &[Value], current: &str, allow_blank: bool) -> Vec<M
         add(cur, cur, "current", zdr);
     }
     for r in rows {
+        // #26: non-free Zen rows without a Zen balance are never offered
+        // as new picks; free variants have zenRestricted=false from L-CAT.
+        if r.get("zenRestricted").and_then(Value::as_bool) == Some(true) { continue; }
         let refr = vstr(r, "ref");
         if refr.is_empty() { continue; }
         let zdr = r.get("zdrPrivate").and_then(Value::as_bool).unwrap_or(false);
         add(&refr, &refr, "catalog", zdr);
     }
-    add(MODEL_CUSTOM, "Add custom model…", "custom", false);
     let want = if cur.is_empty() { MODEL_NONE } else { cur };
     for o in &mut out {
         o.selected = o.value == want;
     }
     if !out.iter().any(|o| o.selected) {
-        // Blank picker (chosen placeholder pre-selected above when empty):
-        // keep "__custom__" never pre-selected, or a blank row would
-        // submit/save that literal instead of staying blank.
+        // Blank picker: keep the blank placeholder selected, never a
+        // catalog row (which would save a model nobody picked).
         if let Some(o) = out.iter_mut().find(|o| o.kind == "blank") {
             o.selected = true;
+        }
+    }
+    out
+}
+
+/// Effort choices for a tier cell: Default plus the model's supported
+/// effort variants (or the shared allowlist when unknown). A saved
+/// effort outside the list still appears so it remains visible/removable.
+pub const EFFORT_ALLOWLIST: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+pub fn effort_options(current: &str, variants: &[String]) -> Vec<ModelOptionView> {
+    let cur = current.trim();
+    let mut values: Vec<String> = vec![String::new()];
+    for v in variants {
+        let v = v.trim();
+        if !v.is_empty() && !values.iter().any(|x| x == v) {
+            values.push(v.to_string());
+        }
+    }
+    if variants.is_empty() {
+        for v in EFFORT_ALLOWLIST {
+            if !values.iter().any(|x| x == v) {
+                values.push((*v).to_string());
+            }
+        }
+    }
+    if !cur.is_empty() && !values.iter().any(|x| x.eq_ignore_ascii_case(cur)) {
+        values.push(cur.to_string());
+    }
+    values
+        .into_iter()
+        .map(|v| ModelOptionView {
+            label: if v.is_empty() { "Default".to_string() } else { v.clone() },
+            selected: v.eq_ignore_ascii_case(cur),
+            value: v,
+            kind: String::new(),
+            zdr_private: false,
+        })
+        .collect()
+}
+
+/// Supported effort variants keyed by both qualified `conn/model` and
+/// bare model id from catalog row JSON (`effortVariants`).
+pub fn effort_variants_by_base(rows: &[Value]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in rows {
+        let variants: Vec<String> = r.get("effortVariants")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if variants.is_empty() { continue; }
+        let conn = vstr(r, "conn");
+        let model = vstr(r, "model");
+        if !model.is_empty() {
+            out.entry(model.clone()).or_insert_with(|| variants.clone());
+            if !conn.is_empty() {
+                out.entry(format!("{conn}/{model}")).or_insert(variants);
+            }
         }
     }
     out
@@ -3107,6 +3412,9 @@ pub struct ProviderCardView {
     /// Wizard test-model pick-list: this connection's catalog models.
     pub test_model_options: Vec<String>,
     pub plan: String,
+    /// Monthly free credit cap in USD (blank when none); saved into
+    /// `duskrouter.connections.<id>.creditCap` from the Providers settings form.
+    pub credit_cap: String,
     /// Claude subscription connections only: the Settings "Claude plan"
     /// select is shown with these options (names/prices from
     /// `crate::pricing::CLAUDE_PLAN_PRICES`, the exact set
@@ -3431,6 +3739,23 @@ pub struct ModelListView {
     /// `advertisedModels[row_key]` override wins, else every
     /// offering provider advertised (see `gui_row_advertised`).
     pub advertised: bool,
+    /// Every live member copy of this row (grouped members and folded
+    /// unticked copies) for the expanded row's member list (#30).
+    pub members: Vec<ModelMemberView>,
+    /// True when a grouped row has a free member that routing tries
+    /// before paid/plan members (#30).
+    pub free_first: bool,
+}
+
+/// One member copy listed in the Models expanded row (#30).
+#[derive(Debug, Clone)]
+pub struct ModelMemberView {
+    /// `conn/model` as listed in the catalog.
+    pub label: String,
+    /// Free model tried before paid/plan members (`is_free_ref_parts`).
+    pub is_free: bool,
+    /// False for a folded copy whose provider is not ticked to group.
+    pub in_group: bool,
 }
 
 /// One provider's per-model usage line in the Models "Details"
@@ -3476,9 +3801,122 @@ fn ctx_fmt(w: Option<i64>) -> String {
     }
 }
 
+/// Caps object carried under `caps` on a row, when a caller nests it.
+fn row_caps(v: &Value) -> Option<&Value> {
+    v.get("caps").filter(|c| c.is_object())
+}
+
+/// String field from a row, falling back to a nested `caps` object.
+fn row_str_field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key)
+        .and_then(Value::as_str)
+        .or_else(|| row_caps(v).and_then(|c| c.get(key)).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+/// #8: output-side modality labels from `outputModalities` / `audioKind`
+/// (contract A.5). Static labels so callers dedupe against their
+/// existing capability words.
+fn modality_extra_labels(v: &Value) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let out_mods: Vec<String> = v
+        .get("outputModalities")
+        .or_else(|| row_caps(v).and_then(|c| c.get("outputModalities")))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+    let audio_kind = row_str_field(v, "audioKind").trim().to_ascii_lowercase();
+    if audio_kind == "speech" || audio_kind == "transcription" {
+        out.push("audio");
+        out.push(if audio_kind == "speech" { "speech" } else { "transcription" });
+    }
+    for m in &out_mods {
+        match m.as_str() {
+            "image" => out.push("image out"),
+            "audio" => out.push("audio"),
+            "speech" => out.push("speech"),
+            "transcription" => out.push("transcription"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// #8: non-token pricing label from `pricingLabel` (verbatim) or the
+/// caps `pricing.basis` (dynamic, per-request, image/audio priced,
+/// free). Empty when normal token prices apply.
+fn pricing_basis_label(v: &Value) -> String {
+    let direct = row_str_field(v, "pricingLabel").trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    let pricing = v.get("pricing").or_else(|| row_caps(v).and_then(|c| c.get("pricing")));
+    let basis = {
+        let b = row_str_field(v, "priceBasis").trim().to_ascii_lowercase();
+        if !b.is_empty() {
+            b
+        } else {
+            pricing.and_then(|p| p.get("basis")).and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase()
+        }
+    };
+    match basis.as_str() {
+        "dynamic" => "dynamic".to_string(),
+        "request" => {
+            let usd = v
+                .get("requestUsd")
+                .and_then(Value::as_f64)
+                .or_else(|| pricing.and_then(|p| p.get("requestUsd")).and_then(Value::as_f64));
+            match usd {
+                Some(r) if r.is_finite() && r >= 0.0 => format!("{} / request", money2_opt(Some(r))),
+                _ => "per-request pricing".to_string(),
+            }
+        }
+        "image" => match pricing.and_then(|p| p.get("imageUsd")).and_then(Value::as_f64) {
+            Some(r) if r.is_finite() && r >= 0.0 => format!("{} / image", money2_opt(Some(r))),
+            _ => "image-priced".to_string(),
+        },
+        "audio" => match pricing.and_then(|p| p.get("audioUsd")).and_then(Value::as_f64) {
+            Some(r) if r.is_finite() && r >= 0.0 => format!("{} / audio", money2_opt(Some(r))),
+            _ => "audio-priced".to_string(),
+        },
+        "free" => "free".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// #8: stored price with the negative dynamic sentinel mapped to None
+/// (never render negative dollars).
+fn nonneg_price(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+/// Providers map shaped for `is_free_ref_parts` (id -> kind/plan): the
+/// GUI provider rows carry `id`, `type` and `plan` (#30).
+fn free_ref_providers_doc(providers: &[Value]) -> Value {
+    let mut m = serde_json::Map::new();
+    for p in providers {
+        let id = vstr(p, "id");
+        if id.is_empty() {
+            continue;
+        }
+        let entry = json!({"type": vstr(p, "type"), "plan": vstr(p, "plan")});
+        m.insert(id.to_ascii_lowercase(), entry.clone());
+        if !m.contains_key(&id) {
+            m.insert(id, entry);
+        }
+    }
+    Value::Object(m)
+}
+
 fn caps_fmt(v: &Value) -> String {
     let mut caps: Vec<&str> = Vec::new();
-    let truthy = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let caps_obj = row_caps(v);
+    let truthy = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_bool)
+            .or_else(|| caps_obj.and_then(|c| c.get(k)).and_then(Value::as_bool))
+            .unwrap_or(false)
+    };
     if truthy("supportsVision") { caps.push("vision"); }
     if truthy("supportsTools") { caps.push("tools"); }
     if truthy("supportsReasoning") { caps.push("thinking"); }
@@ -3486,6 +3924,13 @@ fn caps_fmt(v: &Value) -> String {
     if truthy("supportsDocument") { caps.push("document"); }
     if truthy("supportsAudio") { caps.push("audio"); }
     if truthy("supportsVideo") { caps.push("video"); }
+    // #8: output-side modality labels (image out / audio / speech /
+    // transcription), skipping duplicates of tokens already shown.
+    for label in modality_extra_labels(v) {
+        if !caps.contains(&label) {
+            caps.push(label);
+        }
+    }
     // Non-chat catalog rows (listed on the Models page only): say what
     // they are instead of an empty capability cell.
     let m = vstr(v, "model").to_ascii_lowercase();
@@ -3758,6 +4203,11 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
     let mut by_model: BTreeMap<String, ModelListView> = BTreeMap::new();
     let mut provs: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     let mut prices: BTreeMap<String, (Option<f64>, Option<f64>, Option<f64>)> = BTreeMap::new();
+    // #8: non-token pricing label per row (pricingLabel / pricing basis)
+    // and #30: every live member copy per row (grouped + folded copies).
+    let mut price_basis: BTreeMap<String, String> = BTreeMap::new();
+    let mut row_copies: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let free_doc = free_ref_providers_doc(providers);
     let mut catalog_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for v in raw {
         // Chat-ineligible rows drop out (routing/wizard picks), except
@@ -3780,6 +4230,13 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
         // bare-key row — unticked providers add no separate row.
         let key = model_list_row_key(&group_of, &conn, &model);
         catalog_pairs.insert((conn.to_ascii_lowercase(), model.clone()));
+        {
+            let copies = row_copies.entry(key.clone()).or_default();
+            let pair = (conn.clone(), model.clone());
+            if !copies.contains(&pair) {
+                copies.push(pair);
+            }
+        }
         let label = conn_names.get(&conn).cloned().unwrap_or_else(|| provider_display_name(&conn, &conn, ""));
         // Task 2 folded copies: rows the grouping rules do NOT
         // consider members (unticked providers folded into the
@@ -3820,10 +4277,20 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
             provs.entry(key.clone()).or_default().insert(label);
             let pr = prices.entry(key.clone()).or_insert((None, None, None));
             for (slot, field) in [(0usize, "inputPerM"), (1usize, "outputPerM"), (2usize, "cachedInputPerM")] {
-                if let Some(x) = v.get(field).and_then(Value::as_f64).filter(|x| x.is_finite()) {
+                // #8: the negative dynamic sentinel (-1 per token stored as
+                // -1e6/1M) is unknown, never a candidate for the min price.
+                if let Some(x) = v.get(field).and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0) {
                     let cur = match slot { 0 => pr.0, 1 => pr.1, _ => pr.2 };
                     let best = match cur { None => Some(x), Some(c) => Some(c.min(x)) };
                     match slot { 0 => pr.0 = best, 1 => pr.1 = best, _ => pr.2 = best }
+                }
+            }
+            let basis_label = pricing_basis_label(v);
+            if !basis_label.is_empty() {
+                let explicit = !row_str_field(v, "pricingLabel").trim().is_empty();
+                let slot = price_basis.entry(key.clone()).or_insert_with(String::new);
+                if slot.is_empty() || (explicit && slot.as_str() != basis_label.as_str()) {
+                    *slot = basis_label;
                 }
             }
         }
@@ -3844,7 +4311,13 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
             list_short_label: "\u{2014}".to_string(),
             list_sort: None,
             list_sort_label: "-1".to_string(),
-            model_short: model.rsplit('/').next().unwrap_or(&model).to_string(),
+            // #30: a grouped row is titled with its group key so the
+            // visible name matches its identity and the Routers picker.
+            model_short: if key.starts_with("m:") {
+                model.rsplit('/').next().unwrap_or(&model).to_string()
+            } else {
+                key.rsplit('/').next().unwrap_or(&key).to_string()
+            },
             has_price: false,
             aa_sort, tb_sort,
             omni_label: bench.map(|b| pct1(b.aa_omniscience_accuracy)).unwrap_or_default(),
@@ -3869,6 +4342,8 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
             usage_details: Vec::new(),
             has_usage_details: false,
             last_used_label: "—".to_string(),
+            members: Vec::new(),
+            free_first: false,
         });
     }
     // Audio-chain models with no catalog row (endpoint has no /models
@@ -3934,6 +4409,8 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
                     usage_details: Vec::new(),
                     has_usage_details: false,
                     last_used_label: "—".to_string(),
+                    members: Vec::new(),
+                    free_first: false,
                 });
             }
         }
@@ -3973,14 +4450,27 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
         }
         row.providers_label = provs.get(&key).map(|s| s.iter().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
         let (i, o, c) = prices.get(&key).copied().unwrap_or((None, None, None));
+        // #8: negative stored prices never display as negative dollars.
+        let i = i.filter(|x| x.is_finite() && *x >= 0.0);
+        let o = o.filter(|x| x.is_finite() && *x >= 0.0);
+        let c = c.filter(|x| x.is_finite() && *x >= 0.0);
+        let basis_label = price_basis.get(&key).cloned().unwrap_or_default();
         row.has_price = i.is_some() || o.is_some() || c.is_some();
         let mut parts: Vec<String> = Vec::new();
-        if let Some(v) = i { parts.push(format!("${v:.2} in")); }
-        if let Some(v) = o { parts.push(format!("${v:.2} out")); }
-        if let Some(v) = c { parts.push(format!("${v:.2} cached")); }
-        row.price_label = if parts.is_empty() { String::new() } else { format!("{}, per 1M tokens", parts.join(" / ")) };
+        if let Some(v) = i { parts.push(format!("{} in", money2_opt(Some(v)))); }
+        if let Some(v) = o { parts.push(format!("{} out", money2_opt(Some(v)))); }
+        if let Some(v) = c { parts.push(format!("{} cached", money2_opt(Some(v)))); }
+        row.price_label = if parts.is_empty() {
+            basis_label.clone()
+        } else {
+            format!("{}, per 1M tokens", parts.join(" / "))
+        };
         let short_parts: Vec<String> = [i, o].iter().filter_map(|v| v.map(|x| money2_opt(Some(x)))).collect();
-        let short = if short_parts.is_empty() { "\u{2014}".to_string() } else { short_parts.join(" / ") };
+        let short = if short_parts.is_empty() {
+            if basis_label.is_empty() { "\u{2014}".to_string() } else { basis_label }
+        } else {
+            short_parts.join(" / ")
+        };
         row.list_label = short.clone();
         row.list_short_label = short;
         row.list_sort = i.filter(|x| x.is_finite() && *x >= 0.0);
@@ -4011,6 +4501,26 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
         }
         let member_set: std::collections::HashSet<(String, String)> =
             members.iter().map(|(c, m)| (c.to_ascii_lowercase(), m.clone())).collect();
+        // #30: expanded-row member list — every live copy folded into
+        // this row (grouped members and folded unticked copies, the
+        // latter labelled "not grouped"); free members marked via the
+        // same core rule routing uses for free-first ordering.
+        let copies = row_copies.remove(&key).unwrap_or_default();
+        let mut member_views: Vec<ModelMemberView> = copies
+            .into_iter()
+            .map(|(c, m)| ModelMemberView {
+                label: format!("{c}/{m}"),
+                is_free: autorouter_core_impl::allowance::is_free_ref_parts(&c, &m, Some(&free_doc)),
+                in_group: member_set.is_empty() || member_set.contains(&(c.to_ascii_lowercase(), m.clone())),
+            })
+            .collect();
+        member_views.sort_by(|a, b| {
+            (!a.is_free, !a.in_group)
+                .cmp(&(!b.is_free, !b.in_group))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        row.free_first = member_views.len() > 1 && member_views.iter().any(|m| m.is_free && m.in_group);
+        row.members = member_views;
         let mut reqs: i64 = 0;
         let mut tokens: i64 = 0;
         let mut actual: Option<f64> = None;
@@ -4124,6 +4634,12 @@ pub struct ActivityRowView {
     pub tier_css: String,
     pub model: String,
     pub provider_label: String,
+    /// Shadow rows only: model actually served (from `attempts_json.
+    /// shadowBaseline`), or `"not recorded"` when a legacy row lacks the
+    /// baseline. Empty for live/direct rows.
+    pub served_model: String,
+    /// Shadow rows only: display label of the served provider ("" unknown).
+    pub served_provider_label: String,
     pub tokens_short: String,
     pub why: String,
     pub status_word: String,
@@ -4452,6 +4968,10 @@ pub struct WizardTemplate {
     /// Step 2 fresh form for an already-set-up key kind (from step 1,
     /// no connection id): the form adds another account. Empty otherwise.
     pub fresh_account_note: String,
+    /// #31 step-2 Sharing & ranking defaults (advertise / auto-group / always rank last).
+    pub dw_advertise: bool,
+    pub dw_auto_group: bool,
+    pub dw_last_resort: bool,
 }
 
 #[derive(Template)]
@@ -4520,6 +5040,8 @@ pub struct RoutersTemplate {
     pub mode_label: String,
     pub is_shadow_checked: bool,
     pub is_enforce_checked: bool,
+    pub zdr_only: bool,
+    pub usage_preview_html: String,
     pub conns: Vec<ConnChipView>,
     pub tier_cards: Vec<TierCardView>,
     pub load_profile: String,
@@ -4680,6 +5202,11 @@ pub struct ProvidersTemplate {
     pub test_conn_id: String,
     pub confirm_delete_id: String,
     pub claude_note: String,
+    /// #10/#12 top-level Provider settings card state.
+    pub long_lived_prompt_cache: bool,
+    pub dw_sharing_on: bool,
+    pub dw_checked_count: usize,
+    pub dw_provider_count: usize,
 }
 
 /// One saved judge fallback row on the Decisions tab (Task 8).
@@ -4690,7 +5217,6 @@ pub struct JudgeFallbackRowView {
     pub model: String,
     pub name: String,
     pub label: String,
-    pub reasoning: String,
     pub unavailable: bool,
     pub up_disabled: bool,
     pub down_disabled: bool,
@@ -4712,7 +5238,7 @@ pub struct RoutersDecisionsTemplate {
     pub decision_benchmark_note: String,
     pub decision_routers: Vec<DecisionRouterView>,
     pub decision_config_revision: String,
-    pub judge_providers: Vec<JudgePickOptionView>,
+    pub judge_zdr_only: bool,
     pub judge_models: Vec<JudgePickOptionView>,
     pub judge_models_json: String,
     pub judge_endpoint_host: String,
@@ -4953,50 +5479,6 @@ pub fn judge_endpoint_for_provider(
     }
 }
 
-/// Provider dropdown for the active judge. Values are persisted
-/// `duskrouter.jevProvider` kinds (`shim`/`openrouter`/`custom`);
-/// every offered model row's provider maps onto one of them (see
-/// `judge_pick_view`). The stored provider is always present and
-/// selected, even if no listing offers it.
-pub fn judge_provider_options(current: &str) -> Vec<JudgePickOptionView> {
-    let cur = crate::jev::JevProvider::parse_strict(current)
-        .map(|k| k.as_str().to_string())
-        .unwrap_or_else(|| current.trim().to_string());
-    let mut out = vec![
-        JudgePickOptionView {
-            value: "shim".to_string(),
-            label: "Local judge (shim)".to_string(),
-            selected: cur == "shim",
-            provider: String::new(),
-            zdr_private: false,
-        },
-        JudgePickOptionView {
-            value: "openrouter".to_string(),
-            label: "OpenRouter".to_string(),
-            selected: cur == "openrouter",
-            provider: String::new(),
-            zdr_private: false,
-        },
-        JudgePickOptionView {
-            value: "custom".to_string(),
-            label: "Custom endpoint".to_string(),
-            selected: cur == "custom",
-            provider: String::new(),
-            zdr_private: false,
-        },
-    ];
-    if !["shim", "openrouter", "custom"].contains(&cur.as_str()) && !cur.is_empty() {
-        out.push(JudgePickOptionView {
-            value: cur.clone(),
-            label: format!("{cur} (current)"),
-            selected: true,
-            provider: String::new(),
-            zdr_private: false,
-        });
-    }
-    out
-}
-
 #[derive(Clone)]
 pub struct DecisionRouterView {
     pub key: String,
@@ -5172,7 +5654,8 @@ pub struct KeysPartialTemplate {
     pub has_keys: bool,
     pub profiles: Vec<ProfileOptionView>,
     pub profile_cards: Vec<ProfileOptionView>,
-    pub owners: Vec<String>,
+    pub owner_options: Vec<OwnerOptionView>,
+    pub has_owner_options: bool,
     pub has_new_key: bool,
     pub new_key_value: String,
     pub new_key_id: String,
@@ -5184,11 +5667,24 @@ pub struct KeysPartialTemplate {
     pub confirm_revoke_id: String,
     pub return_to: String,
     pub show_create_form: bool,
+    pub open_create: bool,
     pub create_form_token: String,
     pub show_profiles_mcp: bool,
     pub show_keys_table: bool,
+    /// False for non-admin sessions: hides create/delete/update controls.
+    pub is_admin: bool,
     /// Picker options for the Create form (same list every key row uses).
     pub create_model_options: Vec<KeyModelOptionView>,
+}
+
+/// One selectable key-owner account (admin username or `auth_users` row).
+#[derive(Clone)]
+pub struct OwnerOptionView {
+    pub name: String,
+    /// Profile preset applied to the Profile picker when chosen ("" = keep).
+    pub profile: String,
+    pub selected: bool,
+    pub is_admin: bool,
 }
 
 #[derive(Template)]
@@ -5389,6 +5885,8 @@ pub fn build_shell(
         lan_url: lan_url.to_string(),
         mcp_url: format!("{lan_url}/mcp"),
         openapi_url: format!("{lan_url}/api/openapi.json"),
+        is_admin: true,
+        home_href: "/gui/home".to_string(),
     }
 }
 
@@ -5457,6 +5955,8 @@ pub fn build_line_views(lines: &[RankLine], blank_rows: &[usize], extra_cell_row
                 is_bridge: is_bridge_ref(&c.ref_string()),
                 hidden_hint: String::new(),
                 model_options: picker_options(&[], &legacy_bridge_ref(&c.ref_string()), false),
+                effort: c.variant.clone().unwrap_or_default(),
+                effort_options: Vec::new(),
             });
         }
         let extra = extra_cell_rows
@@ -5473,6 +5973,7 @@ pub fn build_line_views(lines: &[RankLine], blank_rows: &[usize], extra_cell_row
             cells,
             blank_cells: if blank_rows.contains(&i) { vec!["".to_string()] } else { vec![String::new(); extra] },
             blank_options: picker_options(&[], "", false),
+            blank_effort_options: Vec::new(),
             invalid_texts: Vec::new(),
             up_value: format!("up:{tier}:{i}"),
             down_value: format!("down:{tier}:{i}"),
@@ -5552,6 +6053,17 @@ pub fn tier_model_list(lines: &[RankLine], _conn_names: &BTreeMap<String, String
     tier_grouped_model_names(lines).join(", ")
 }
 
+/// Keyless local endpoints wired into the setup wizard.
+pub const SWIFT_URL: &str = "http://127.0.0.1:8090/v1";
+pub const SWIFT_MODEL: &str = "qwen4-35b-a3b-ud-iq3-xxs";
+pub const TORCHCAST_JEV_URL: &str = "http://127.0.0.1:8013/v1/systemone";
+pub const TORCHCAST_JEV_MODEL: &str = "torchcast-decision-4b-v1.3";
+
+/// Declared model prefill for local chat kinds with a known model id.
+pub fn local_default_declared_models(kind: &str) -> &'static str {
+    if kind.eq_ignore_ascii_case("swift") { SWIFT_MODEL } else { "" }
+}
+
 pub fn default_url_for_kind(kind: &str) -> &'static str {
     match kind {
         "openai-compat-go" | "opencode-go" | "go" => "https://opencode.ai/inference/go",
@@ -5570,6 +6082,8 @@ pub fn default_url_for_kind(kind: &str) -> &'static str {
         "command-code" | "commandcode" => "https://api.commandcode.ai/provider/v1",
         "open-design" | "opendesign" => "https://amr-link.open-design.ai/v1",
         "ninfer" | "ninfer-live" => "http://192.168.1.10:8013/v1",
+        "swift" => SWIFT_URL,
+        "torchcast" => TORCHCAST_JEV_URL,
         // Unknown/generic kinds get no prefill: pre-filling a wrong
         // localhost URL silently mis-routes the first connection.
         _ => "",
@@ -5640,7 +6154,7 @@ pub fn known_address_options() -> Vec<KnownAddressView> {
     [
         "claude-bridge", "opencode-go", "opencode-zen", "anthropic", "openai",
         "gemini", "openrouter", "deepseek", "nvidia", "cloudflare", "elevenlabs",
-        "command-code", "open-design", "ninfer-live",
+        "command-code", "open-design", "ninfer-live", "swift", "torchcast",
     ]
     .iter()
     .filter_map(|k| {
@@ -5668,6 +6182,8 @@ pub fn url_defaults_json() -> String {
         "command-code": default_url_for_kind("command-code"),
         "open-design": default_url_for_kind("open-design"),
         "ninfer-live": default_url_for_kind("ninfer-live"),
+        "swift": default_url_for_kind("swift"),
+        "torchcast": default_url_for_kind("torchcast"),
     })
     .to_string()
 }
@@ -6152,6 +6668,7 @@ pub fn build_provider_cards_with_extras(
             let name = vstr(p, "name");
             let base_url = vstr(p, "baseUrl");
             let plan = vstr(p, "plan");
+            let credit_cap = p.get("creditCap").and_then(Value::as_f64).map(|v| format!("{v}")).unwrap_or_default();
             let key_hint = p.get("keyHint").and_then(Value::as_str).unwrap_or("");
             let configured = p.get("configured").and_then(Value::as_bool).unwrap_or(false);
             let display_name = name_map
@@ -6327,7 +6844,8 @@ pub fn build_provider_cards_with_extras(
             } else {
                 0.0
             };
-            let kind_label = kind_label(&kind, &id);
+            let loc = provider_location_label(&base_url);
+            let kind_label = if loc.is_empty() { kind_label(&kind, &id) } else { loc.to_string() };
         let declared_models = declared_models_of(p).join(", ");
             let updated_label: String = {
                 let entry = allowance_by_id.get(&id).and_then(|o| o.as_ref());
@@ -6366,6 +6884,7 @@ pub fn build_provider_cards_with_extras(
                 test_model_options: Vec::new(),
                 base_url,
                 plan,
+                credit_cap,
                 is_claude_sub,
                 claude_plan_options,
                 plan_options,
@@ -6728,21 +7247,50 @@ pub fn catalog_entry_to_view(v: &Value, cap_filter: &str, free_only: bool, _unus
         "free" if !model.to_ascii_lowercase().contains("free") => return None,
         _ => {}
     }
-    let price = |k: &str| match v.get(k).and_then(Value::as_f64) {
-        Some(x) => format!("${x:.2}"),
-        None => "—".to_string(),
+    // #8 (contract A.5): a negative stored price is unknown (never show
+    // negative dollars); a non-empty pricingLabel shows verbatim; with no
+    // token price the caps pricing basis labels dynamic / per-request /
+    // image-priced / audio-priced / free; numeric rates use money2_opt.
+    let in_p = nonneg_price(v, "inputPerM");
+    let out_p = nonneg_price(v, "outputPerM");
+    let cached_p = nonneg_price(v, "cachedInputPerM");
+    let price_label = {
+        let explicit = row_str_field(v, "pricingLabel").trim();
+        if !explicit.is_empty() {
+            explicit.to_string()
+        } else if in_p.is_none() && out_p.is_none() {
+            let basis = pricing_basis_label(v);
+            if basis.is_empty() {
+                format!("{} / {} / {}", money2_opt(in_p), money2_opt(out_p), money2_opt(cached_p))
+            } else {
+                basis
+            }
+        } else {
+            format!("{} / {} / {}", money2_opt(in_p), money2_opt(out_p), money2_opt(cached_p))
+        }
     };
-    let price_label = format!("{} / {} / {}", price("inputPerM"), price("outputPerM"), price("cachedInputPerM"));
     let ctx = v.get("contextWindow").and_then(Value::as_i64);
     let mut context_label = ctx.map(|c| c.to_string()).unwrap_or_else(|| "—".to_string());
     if v.get("contextAssumed").and_then(Value::as_bool).unwrap_or(false) {
         context_label.push_str(" (assumed)");
     }
-    let mut caps = Vec::new();
-    if vision { caps.push("vision"); }
-    if tools { caps.push("tools"); }
-    if reasoning { caps.push("thinking"); }
-    if caching { caps.push("cache"); }
+    let document = v.get("supportsDocument").and_then(Value::as_bool).unwrap_or(false);
+    let audio = v.get("supportsAudio").and_then(Value::as_bool).unwrap_or(false);
+    let video = v.get("supportsVideo").and_then(Value::as_bool).unwrap_or(false);
+    let mut caps: Vec<String> = Vec::new();
+    if vision { caps.push("vision".to_string()); }
+    if tools { caps.push("tools".to_string()); }
+    if reasoning { caps.push("thinking".to_string()); }
+    if caching { caps.push("cache".to_string()); }
+    if document { caps.push("document".to_string()); }
+    if audio { caps.push("audio".to_string()); }
+    if video { caps.push("video".to_string()); }
+    // #8: output-side modality + audioKind labels (same rules as caps_fmt).
+    for label in modality_extra_labels(v) {
+        if !caps.iter().any(|c| c == label) {
+            caps.push(label.to_string());
+        }
+    }
     let tags_label = v.get("tags").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
@@ -6848,12 +7396,30 @@ pub fn has_any_tiers(auto: &Value) -> bool {
 /// `duskrouter.connections`. Empty refs and refs to providers the
 /// user has not added do not count.
 pub fn router_has_usable_refs(router_obj: &Value, conns: Option<&serde_json::Map<String, Value>>) -> bool {
+    // #24a: bare grouped/object refs have no provider on the cell. They
+    // are usable when declared by a configured connection, or when no
+    // connection declares a `models` list (catalog-driven grouping), so
+    // a genuinely populated router never triggers the Home "no models" banner.
+    let declared_any = conns.map(|m| m.values().any(|v| v.get("models").is_some())).unwrap_or(false);
+    let declared_has = |model: &str| -> bool {
+        let norm = crate::config_store::normalized_model_key(model);
+        conns.map(|m| m.values().any(|v| {
+            let s = match v.get("models") {
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            s.split([',', '\n', ';']).any(|piece| crate::config_store::normalized_model_key(piece.trim()) == norm && !norm.is_empty())
+        })).unwrap_or(false)
+    };
     TIER_NAMES.iter().any(|t| {
         router_tier_lines(router_obj, t).iter().any(|l| {
             l.cells.iter().any(|c| {
-                !c.provider.is_empty()
-                    && !c.model.is_empty()
-                    && conns.map(|m| m.contains_key(&c.provider)).unwrap_or(false)
+                if c.model.is_empty() { return false; }
+                if c.provider.is_empty() {
+                    return if !declared_any { true } else { declared_has(&c.model) };
+                }
+                conns.map(|m| m.contains_key(&c.provider)).unwrap_or(false)
             })
         })
     })
@@ -7344,6 +7910,46 @@ pub fn decision_to_activity_view_with_caller(
     let is_ok = st_lower == "ok" || st_lower == "200" || st_lower.starts_with('2');
     let attempts_raw = vstr(row, "attempts_json");
     let attempts_parsed: Value = serde_json::from_str(&attempts_raw).unwrap_or(Value::Null);
+    // #2: shadow rows show both the shadow pick (`model` above) and the
+    // model actually served. The served ref lives in
+    // `attempts_json.shadowBaseline = {provider, ref, servedModel}`; legacy
+    // rows without it say "not recorded" (never guess the requested model
+    // as served). Live/direct rows carry no served hint.
+    let (served_model, served_provider_label) = if is_shadow {
+        match attempts_parsed.get("shadowBaseline").filter(|b| b.is_object()) {
+            Some(b) => {
+                let provider = b.get("provider").and_then(Value::as_str).unwrap_or("").trim();
+                let served = b
+                    .get("servedModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let r = b.get("ref").and_then(Value::as_str).unwrap_or("").trim();
+                        if r.is_empty() {
+                            return None;
+                        }
+                        if !provider.is_empty() {
+                            if let Some(rest) = r.strip_prefix(&format!("{provider}/")) {
+                                return Some(rest.to_string());
+                            }
+                        }
+                        Some(r.rsplit_once('/').map(|(_, t)| t).unwrap_or(r).to_string())
+                    })
+                    .unwrap_or_else(|| "not recorded".to_string());
+                let prov_lbl = if provider.is_empty() {
+                    String::new()
+                } else {
+                    conn_display_label(provider, conn_names)
+                };
+                (served, prov_lbl)
+            }
+            None => ("not recorded".to_string(), String::new()),
+        }
+    } else {
+        (String::new(), String::new())
+    };
     let attempts_count = attempts_parsed.as_array().map(|a| a.len() as i64)
         .or_else(|| attempts_parsed.get("attempts").and_then(Value::as_array).map(|a| a.len() as i64))
         .unwrap_or(0);
@@ -7361,6 +7967,9 @@ pub fn decision_to_activity_view_with_caller(
     let prob_note = {
         let jp = attempts_parsed.get("jevProbs");
         let jj = attempts_parsed.get("jevJudge");
+        // `~` is a config naming convention (a pinned judge name), never
+        // display text.
+        let clean = |s: &str| s.trim().trim_start_matches('~').trim().to_string();
         let choice = jp
             .and_then(|x| x.get("choice"))
             .and_then(Value::as_str)
@@ -7382,25 +7991,63 @@ pub fn decision_to_activity_view_with_caller(
             }
             parts.push(head);
         }
-        if let Some(label) = jj
+        let label = jj
             .and_then(|x| x.get("label"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            parts.push(label.trim().to_string());
+            .map(clean)
+            .filter(|s| !s.is_empty());
+        let model = jj
+            .and_then(|x| x.get("model"))
+            .and_then(Value::as_str)
+            .map(clean)
+            .filter(|s| !s.is_empty());
+        let fallback = jj.and_then(|x| x.get("fallback")).and_then(Value::as_bool).unwrap_or(false);
+        // #32: when a fallback's label and model name the same judge, show
+        // it once as `<judge> (fallback)`; a distinct model keeps the
+        // `fallback <model>` form.
+        match &label {
+            Some(l) => {
+                if fallback && model.as_deref().map_or(true, |m| m.eq_ignore_ascii_case(l)) {
+                    parts.push(format!("{l} (fallback)"));
+                } else {
+                    parts.push(l.clone());
+                }
+            }
+            None => {
+                if fallback && model.is_none() {
+                    parts.push("fallback".to_string());
+                }
+            }
         }
-        if jj.and_then(|x| x.get("fallback")).and_then(Value::as_bool).unwrap_or(false) {
-            let m = jj
-                .and_then(|x| x.get("model"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty());
-            match m {
-                Some(model) => parts.push(format!("fallback {}", model.trim())),
-                None => parts.push("fallback".to_string()),
+        if fallback {
+            if let Some(m) = model.as_deref() {
+                if label.as_deref().map_or(true, |l| !m.eq_ignore_ascii_case(l)) {
+                    parts.push(format!("fallback {m}"));
+                }
             }
         }
         if let Some(ms) = row.get("jev_ms").and_then(Value::as_i64).filter(|v| *v > 0) {
             parts.push(format!("{ms} ms"));
+        }
+        // #32(c): a fresh live judge walk records skipped/timed-out/failed
+        // steps that never served a verdict of their own (e.g. a resting
+        // local judge); surface them alongside the serving judge.
+        if let Some(chain) = attempts_parsed.get("judgeChain").and_then(Value::as_array) {
+            let mut items: Vec<String> = Vec::new();
+            for raw in chain.iter().filter_map(Value::as_str) {
+                if raw.trim().is_empty() { continue; }
+                if raw.trim().ends_with(" answered") && choice.is_some() { continue; }
+                let item = clean(raw);
+                if !item.is_empty() && !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+            for item in items.iter().take(4) {
+                parts.push(item.clone());
+            }
+            if items.len() > 4 {
+                parts.push(format!("+{} more", items.len() - 4));
+            }
         }
         parts.join(" · ")
     };
@@ -7494,6 +8141,8 @@ pub fn decision_to_activity_view_with_caller(
         tier_css: tier_css_key(tier_raw).to_string(),
         model: model_only,
         provider_label,
+        served_model,
+        served_provider_label,
         tokens_short,
         why,
         status_word,
@@ -8209,14 +8858,15 @@ pub fn savings_calc_from_summary(summary: &Value, range: &str, basis: &str, conf
     let ttft_p50 = jnum(lat.get("ttft_p50"));
     let ttft_p95 = jnum(lat.get("ttft_p95"));
     // Subscription-plans view (all traffic, basis-independent).
-    // One row per fee line: all conns in `conns` summed, fee once
+    // One row per fee/credit line: all conns in `conns` summed, fee once
     // (analytics folds claude-headless into claude-bridge; a legacy
     // headless rollup key still meets the bridge fee). A fee line
     // with no traffic in range still shows (list 0, fee, negative
-    // saved). A conn whose billed requests include unknown list
-    // price is left out of the headline on BOTH sides and marked
-    // excluded. Pay-per-use conns (no fee line) count billed actual
-    // only when every billed request has a known list price.
+    // saved). #15: saved = API list prices - actually paid. Pay-per-use
+    // rows and credit grants (free credits cover list usage first; only
+    // spend beyond the allowance is billed) are counted even when list
+    // coverage is partial (+ in the view). Only genuinely unknown
+    // fees/prices stay out of the totals and are named excluded.
     let mut sub_by_conn: Vec<(String, String, Option<f64>, Option<f64>, usize, Option<i64>)> = Vec::new();
     let mut sub_api_list_usd: Option<f64> = None;
     let mut sub_actual_usd: Option<f64> = None;
@@ -8224,17 +8874,15 @@ pub fn savings_calc_from_summary(summary: &Value, range: &str, basis: &str, conf
     let mut sub_counted_est = false;
     let mut sub_excluded_conns: Vec<String> = Vec::new();
     {
-        struct SubRoll { list: Option<f64>, billed: Option<f64>, list_partial: bool, reqs: usize, last: Option<i64> }
+        struct SubRoll { list: Option<f64>, billed: Option<f64>, reqs: usize, last: Option<i64> }
         let mut roll: std::collections::HashMap<String, SubRoll> = std::collections::HashMap::new();
         if let Some(rows) = summary.get("by_provider").and_then(Value::as_array) {
             for r in rows {
                 let conn = vstr(r, "key");
                 let canon = if conn.eq_ignore_ascii_case("claude-headless") { "claude-bridge".to_string() } else { conn.clone() };
                 let reqs = r.get("requests").and_then(Value::as_i64).unwrap_or(0).max(0);
-                let list_known = r.get("list_known").and_then(Value::as_i64).unwrap_or(0).max(0);
-                let e = roll.entry(canon).or_insert(SubRoll { list: None, billed: None, list_partial: false, reqs: 0, last: None });
+                let e = roll.entry(canon).or_insert(SubRoll { list: None, billed: None, reqs: 0, last: None });
                 e.reqs += reqs as usize;
-                if list_known < reqs { e.list_partial = true; }
                 if let Some(l) = jnum(r.get("list_usd")) { e.list = Some(e.list.unwrap_or(0.0) + l); }
                 if let Some(b) = jnum(r.get("actual_usd")) { e.billed = Some(e.billed.unwrap_or(0.0) + b); }
                 if let Some(m) = r.get("last_used_ms").and_then(Value::as_i64) { e.last = Some(e.last.map_or(m, |x: i64| x.max(m))); }
@@ -8257,48 +8905,57 @@ pub fn savings_calc_from_summary(summary: &Value, range: &str, basis: &str, conf
             let fee = s.get("period_usd").and_then(Value::as_f64).filter(|x: &f64| x.is_finite());
             let est = s.get("estimated").and_then(Value::as_bool).unwrap_or(false)
                 || s.get("window_estimated").and_then(Value::as_bool).unwrap_or(false);
+            let credit_cap = s.get("credit_cap_usd").and_then(Value::as_f64).filter(|x: &f64| x.is_finite() && *x >= 0.0);
             let mut list_sum: Option<f64> = None;
             let mut reqs = 0usize;
             let mut last: Option<i64> = None;
-            let mut partial = false;
             for c in &conns {
                 let canon = if c.eq_ignore_ascii_case("claude-headless") { "claude-bridge".to_string() } else { c.clone() };
                 if let Some(e) = roll.get(&canon) {
                     reqs += e.reqs;
-                    if e.list_partial { partial = true; }
                     if let Some(l) = e.list { list_sum = Some(list_sum.unwrap_or(0.0) + l); }
                     if let Some(m) = e.last { last = Some(last.map_or(m, |x: i64| x.max(m))); }
                 }
             }
             let key = if fee_conn.trim().is_empty() { conns.first().cloned().unwrap_or_default() } else { fee_conn };
+            // Known fee + computable list (or an idle line with no usage) counts;
+            // a partial list sum still contributes (the view marks it with +).
             match fee {
-                Some(f) if !partial => {
+                Some(f) if list_sum.is_some() || reqs == 0 => {
                     let list_row = list_sum.unwrap_or(0.0);
+                    // #15 credit grant: credits cover the first `credit_cap` USD of
+                    // list usage; only spend beyond the allowance is billed.
+                    let paid = match credit_cap {
+                        Some(cap) => f + (list_row - cap).max(0.0),
+                        None => f,
+                    };
                     sub_api_list_usd = Some(sub_api_list_usd.unwrap_or(0.0) + list_row);
-                    sub_actual_usd = Some(sub_actual_usd.unwrap_or(0.0) + f);
+                    sub_actual_usd = Some(sub_actual_usd.unwrap_or(0.0) + paid);
                     if est { sub_counted_est = true; }
-                    sub_by_conn.push((key, plan, Some(list_row), Some(f), reqs, last));
+                    sub_by_conn.push((key, plan, Some(list_row), Some(paid), reqs, last));
                 }
                 _ => {
                     sub_has_unknown = true;
                     for c in &conns { if !sub_excluded_conns.contains(c) { sub_excluded_conns.push(c.clone()); } }
-                    sub_by_conn.push((key, plan, if partial { None } else { list_sum }, None, reqs, last));
+                    sub_by_conn.push((key, plan, list_sum, None, reqs, last));
                 }
             }
         }
         for (canon, e) in roll.iter() {
             if covered.contains(&canon.to_ascii_lowercase()) { continue; }
-            if e.list_partial {
-                sub_has_unknown = true;
-                if !sub_excluded_conns.contains(canon) { sub_excluded_conns.push(canon.clone()); }
-                sub_by_conn.push((canon.clone(), "Pay per use".to_string(), None, None, e.reqs, e.last));
-            } else if let Some(billed) = e.billed {
-                if let Some(l) = e.list { sub_api_list_usd = Some(sub_api_list_usd.unwrap_or(0.0) + l); }
-                sub_actual_usd = Some(sub_actual_usd.unwrap_or(0.0) + billed);
-                sub_by_conn.push((canon.clone(), "Pay per use".to_string(), e.list, Some(billed), e.reqs, e.last));
-            } else {
-                if !sub_excluded_conns.contains(canon) { sub_excluded_conns.push(canon.clone()); }
-                sub_by_conn.push((canon.clone(), "Pay per use".to_string(), e.list, None, e.reqs, e.last));
+            // #15 pay-per-use: API list and actually paid are both counted, even
+            // when list coverage is partial (+ marks it); unknown stays `—`, never $0.
+            match (e.list, e.billed) {
+                (Some(l), Some(billed)) => {
+                    sub_api_list_usd = Some(sub_api_list_usd.unwrap_or(0.0) + l);
+                    sub_actual_usd = Some(sub_actual_usd.unwrap_or(0.0) + billed);
+                    sub_by_conn.push((canon.clone(), "Pay per use".to_string(), e.list, Some(billed), e.reqs, e.last));
+                }
+                (list, billed) => {
+                    sub_has_unknown = true;
+                    if !sub_excluded_conns.contains(canon) { sub_excluded_conns.push(canon.clone()); }
+                    sub_by_conn.push((canon.clone(), "Pay per use".to_string(), list, billed, e.reqs, e.last));
+                }
             }
         }
         sub_by_conn.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
@@ -8863,13 +9520,25 @@ async fn build_home(
     // Home shows only the 3 newest (deduped above); Activity carries the rest.
     let picks: Vec<PickView> = picks_raw.iter().take(3).map(|r| {
         let av = decision_to_activity_view_with_names(r, &home_conn_names);
+        // #2: shadow picks carry a served hint in `why` (PickView is fixed,
+        // no new fields): what the router would pick vs what was served.
+        let why = if av.is_shadow {
+            let served = if av.served_model.is_empty() { "not recorded".to_string() } else { av.served_model.clone() };
+            if av.why.is_empty() {
+                format!("Shadow pick · served {served}")
+            } else {
+                format!("{} · Shadow pick · served {served}", av.why)
+            }
+        } else {
+            av.why
+        };
         PickView {
             time: av.time,
             router: av.router,
             tier_label: av.tier_label,
             tier_css: av.tier_css,
             model: av.model,
-            why: av.why,
+            why,
             is_direct: av.is_direct,
         }
     }).collect();
@@ -9192,6 +9861,8 @@ async fn build_wizard_sel(
     } else {
         String::new()
     };
+    // #28: custom providers finish on step 2 (no Models & key step 3).
+    let step = if selected_kind.eq_ignore_ascii_case("custom") && step > 2 { 2 } else { step };
     let mut tiles = wizard_tiles_with_setup(tiles_all.clone(), &cards);
     // Step 2 renders `selected` only; build a card for a fresh tile
     // with no connection yet so name/address/plan render once each.
@@ -9228,10 +9899,11 @@ async fn build_wizard_sel(
                 base_url: base_url.clone(),
                 base_url_options: url_opts,
                 base_url_is_custom: is_custom && url_opts_is_empty,
-                declared_models: String::new(),
+                declared_models: local_default_declared_models(&selected_kind).to_string(),
                 show_base_url_field: is_custom,
                 test_model_options: Vec::new(),
                 plan,
+                credit_cap: String::new(),
                 is_claude_sub: provider_is_claude_sub(&tile.kind, ""),
                 claude_plan_options: Vec::new(),
                 plan_options: opts,
@@ -9303,6 +9975,16 @@ async fn build_wizard_sel(
                 for o in &mut s.base_url_options { o.selected = o.value.eq_ignore_ascii_case(&err.id); }
             }
             s.base_url = cur;
+        }
+        // Local chat kinds show "Models served" with their known model id
+        // prefilled so saving writes connection `models` for step 3.
+        let local_models = local_default_declared_models(&s.kind);
+        if !local_models.is_empty() {
+            if s.declared_models.trim().is_empty() {
+                s.declared_models = local_models.to_string();
+            }
+            s.base_url_is_custom = true;
+            s.show_base_url_field = true;
         }
         let cur_plan = if !err_text.is_empty() { err.plan.clone() } else { s.plan.clone() };
         let popts = plan_options_for_kind(&s.kind, &s.id, &cur_plan);
@@ -9397,6 +10079,43 @@ async fn build_wizard_sel(
     } else {
         String::new()
     };
+    // #31: wizard Sharing & ranking defaults from the same config helpers the
+    // Dynamic Weighting page reads.
+    let (dw_advertise, dw_auto_group, dw_last_resort) = if step == 2
+        && !selected_kind.is_empty()
+        && !is_acp_kind(&selected_kind)
+        && !selected_kind.eq_ignore_ascii_case("torchcast")
+    {
+        let conn_id = selected.as_ref().map(|c| c.id.clone()).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sel.id.trim().to_string());
+        let stored = !conn_id.is_empty()
+            && config.pointer(&format!("/duskrouter/connections/{conn_id}")).is_some();
+        let lookup_id = if conn_id.is_empty() { "__new_provider__".to_string() } else { conn_id.clone() };
+        let adv = crate::config_store::provider_advertised(&config, &lookup_id);
+        let ag = if stored {
+            crate::connections::auto_group_ticked_in_doc(&config, &lookup_id)
+        } else {
+            let settings = crate::connections::dw_settings_for(&config, "balanced");
+            match &settings.auto_group_providers {
+                Some(list) => list.iter().any(|x| x == &lookup_id),
+                None => {
+                    let kind = crate::connections::ConnectionKind::parse(&selected_kind);
+                    let plan = selected.as_ref().map(|c| c.plan.clone()).unwrap_or_default();
+                    let base = selected.as_ref().map(|c| c.base_url.clone()).unwrap_or_default();
+                    crate::connections::auto_group_default_for_entry(
+                        kind,
+                        !plan.trim().is_empty(),
+                        false,
+                        if base.trim().is_empty() { None } else { Some(base.as_str()) },
+                    )
+                }
+            }
+        };
+        let lr = stored && crate::connections::last_resort_providers_in_doc(&config).contains(&lookup_id);
+        (adv, ag, lr)
+    } else {
+        (false, false, false)
+    };
     WizardTemplate {
         shell: wizard_shell,
         step: step.clamp(1, 3),
@@ -9422,6 +10141,9 @@ async fn build_wizard_sel(
         chat_key_name: String::new(),
         saved_done,
         fresh_account_note,
+        dw_advertise,
+        dw_auto_group,
+        dw_last_resort,
         auto_note: if step != 3 || auto_has_usable_refs(&config) {
             String::new()
         } else if !model_options.is_empty() {
@@ -9450,6 +10172,19 @@ async fn wizard_get(backend: State<Shared>, req: Request<Body>) -> Response {
     let q = parse_query_pairs(req.uri().query());
     let step = query_get(&q, "step").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
     let sel = wizard_selection_from_get(&q);
+    let mut wants_custom = sel.kind.eq_ignore_ascii_case("custom");
+    if !wants_custom && sel.kind.is_empty() && !sel.id.is_empty() {
+        let cfg = backend.config().await;
+        wants_custom = cfg
+            .pointer(&format!("/duskrouter/connections/{}/type", sel.id))
+            .and_then(Value::as_str)
+            .map(|t| t.eq_ignore_ascii_case("custom"))
+            .unwrap_or(false);
+    }
+    // #28: the Models & key page is gone for custom providers.
+    if step == 3 && wants_custom {
+        return Redirect::to("/gui/providers?msg=Custom%20providers%20finish%20on%20the%20Providers%20page.").into_response();
+    }
     let tpl = build_wizard_sel(&backend, req.headers(), step, query_get(&q, "msg").unwrap_or(""), frame390_from_q(&q), &sel, &WizardSelectionInput::default(), "").await;
     render_html(&tpl, StatusCode::OK)
 }
@@ -9537,6 +10272,8 @@ pub const KIND_URL_DEFAULTS: &[(&str, &str)] = &[
     ("opendesign", "https://amr-link.open-design.ai/v1"),
     ("ninfer", "http://192.168.1.10:8013/v1"),
     ("ninfer-live", "http://192.168.1.10:8013/v1"),
+    ("swift", SWIFT_URL),
+    ("torchcast", TORCHCAST_JEV_URL),
 ];
 
 /// Never depend on JS to fill the address (live-bug requirement 1):
@@ -9576,6 +10313,17 @@ async fn wizard_setup_post(backend: State<Shared>, req: Request<Body>) -> Respon
     };
     let is_save = pc.field("save") == "1" || pc.field("save") == "true";
     let kind = sel.kind.clone();
+    // Torchcast is a JEV judge classifier (no chat endpoint): configure
+    // the judge directly, never create a chat connection or probe it.
+    if kind.eq_ignore_ascii_case("torchcast") {
+        let mut doc = backend.config().await;
+        if doc.get("duskrouter").and_then(Value::as_object).is_none() { doc["duskrouter"] = json!({}); }
+        doc["duskrouter"]["jevUrl"] = json!(TORCHCAST_JEV_URL);
+        doc["duskrouter"]["jevModel"] = json!(TORCHCAST_JEV_MODEL);
+        let _ = backend.save_config(doc).await;
+        let notice = format!("Done — Torchcast judge configured ({TORCHCAST_JEV_MODEL}).");
+        return Redirect::to(&format!("/gui/wizard?step=2&kind=torchcast&msg={}", url_encode(&notice))).into_response();
+    }
     let posted_id = sel.id.clone();
     let name_in = sel.name.clone();
     let plan_in = sel.plan.clone();
@@ -9652,7 +10400,10 @@ async fn wizard_setup_post(backend: State<Shared>, req: Request<Body>) -> Respon
     if let Err(e) = crate::ssrf::validate_connection_url(base_url_in.trim()) {
         return render_err(&backend, &pc.headers, format!("Address was not accepted: {e}")).await;
     }
-    let needs_key = !kind.eq_ignore_ascii_case("claude-bridge") && !kind.eq_ignore_ascii_case("gemini-antigravity");
+    let needs_key = !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "claude-bridge" | "gemini-antigravity" | "swift" | "torchcast"
+    );
     if needs_key && api_key_in.trim().is_empty() && posted_id.is_empty() {
         return render_err(&backend, &pc.headers, "Paste this provider's API key.".to_string()).await;
     }
@@ -9707,6 +10458,15 @@ async fn wizard_setup_post(backend: State<Shared>, req: Request<Body>) -> Respon
             let _ = backend.save_config(patched).await;
         }
     }
+    // #31: wizard Sharing & ranking choices write the shared DW config keys.
+    if pc.pairs.iter().any(|(k, _)| k == "dw_opts_present") {
+        let advertise = pc.field("dw_advertise") == "1";
+        let auto_group = pc.field("dw_auto_group") == "1";
+        let last_resort = pc.field("dw_last_resort") == "1";
+        let doc = backend.config().await;
+        let patched = apply_provider_dw_options(doc, &new_id, advertise, auto_group, last_resort);
+        let _ = backend.save_config(patched).await;
+    }
     // Probe the saved connection: on failure keep the provider but
     // say so in place (never a silent return to step 1).
     let probe_body = json!({"save": false});
@@ -9722,6 +10482,8 @@ async fn wizard_setup_post(backend: State<Shared>, req: Request<Body>) -> Respon
         }
     } else if models_fetched {
         "Done — provider saved and models fetched.".to_string()
+    } else if !parse_declared_models(&sel.declared_models).is_empty() {
+        format!("Done — provider saved with {} declared model(s).", parse_declared_models(&sel.declared_models).len())
     } else {
         "Saved, but its models could not be fetched (check the address, API key and network, then use Refresh models on the Models page).".to_string()
     };
@@ -10223,6 +10985,8 @@ fn line_views_from_draft(rows: &[DraftRow], tier: &str, conn_names: &BTreeMap<St
                 is_bridge: is_bridge_ref(&c.ref_string()),
                 hidden_hint: r.hidden_hints.get(c.ref_string().as_str()).cloned().unwrap_or_default(),
                 model_options: picker_options(&[], &legacy_bridge_ref(&c.ref_string()), false),
+                effort: c.variant.clone().unwrap_or_default(),
+                effort_options: Vec::new(),
             }
         }).collect();
         LineView {
@@ -10234,6 +10998,7 @@ fn line_views_from_draft(rows: &[DraftRow], tier: &str, conn_names: &BTreeMap<St
             cells,
             blank_cells: vec![String::new(); r.blanks.max(if n == 0 { 1 } else { 0 })],
             blank_options: picker_options(&[], "", false),
+            blank_effort_options: Vec::new(),
             // Fix 3: invalid typed values ride the view so the
             // template can re-render them (input + visible error).
             invalid_texts: r.invalid_texts.clone(),
@@ -10332,15 +11097,6 @@ fn apply_preview_op(draft: &mut DraftState, op: &str) -> bool {
             true
         }
 
-        ["customcell", t, ridx, cidx] if valid_tier(t) => {
-            // B1: reveal one more blank slot only; the typed entry rides
-            // in the named cell_custom_* field and is folded into the
-            // posted line values by tier_rows_from_form on every save.
-            if let (Ok(r), Ok(_c), Some(rows)) = (ridx.parse::<usize>(), cidx.parse::<i64>(), draft.lines.get_mut(&t.to_ascii_uppercase())) {
-                if r < rows.len() { rows[r].blanks += 1; }
-            }
-            true
-        }
         _ => false,
     }
 }
@@ -10762,6 +11518,8 @@ async fn build_routers(
         can_delete,
         is_shadow_checked: mode_value != "enforce",
         is_enforce_checked: mode_value == "enforce",
+        zdr_only: extra.get("zdrOnly").and_then(Value::as_bool).unwrap_or(false),
+        usage_preview_html: String::new(),
         mode_value: mode_value.clone(),
         mode_label: mode_label(&mode_value).to_string(),
         load_profile: profile.clone(),
@@ -10882,11 +11640,25 @@ async fn build_routers(
     tpl.trial_options = picker_options(&picker_rows, &normalize_picker_current(&trial_cur, &picker_rows), true);
     let baseline_cur = tpl.baseline_model.clone();
     tpl.baseline_options = picker_options(&picker_rows, &normalize_picker_current(&baseline_cur, &picker_rows), true);
+    let effort_variants = effort_variants_by_base(&catalog_rows);
+    let mut allowances: BTreeMap<String, Value> = BTreeMap::new();
+    for id in connection_ids(&config).keys() {
+        if let Some(a) = backend.allowance(id).await {
+            allowances.insert(id.clone(), a);
+        }
+    }
+    tpl.usage_preview_html = usage_preview_html(&usage_preview_rows(
+        &config, &catalog_rows, &allowances, &conn_names, &router_obj,
+    ));
     for card in &mut tpl.tier_cards {
         for line in &mut card.lines {
             line.blank_options = picker_options(&picker_rows, "", false);
+            line.blank_effort_options = effort_options("", &[]);
             for cell in &mut line.cells {
-                cell.model_options = picker_options(&picker_rows, &normalize_picker_current(&cell.ref_str, &picker_rows), false);
+                let base = cell.ref_str.split('#').next().unwrap_or(&cell.ref_str);
+                cell.model_options = picker_options(&picker_rows, &normalize_picker_current(base, &picker_rows), false);
+                let variants = effort_variants.get(base).cloned().unwrap_or_default();
+                cell.effort_options = effort_options(&cell.effort, &variants);
             }
         }
     }
@@ -11027,6 +11799,78 @@ fn save_catalog_by_conn(_config: &Value) -> BTreeMap<String, Vec<String>> {
     BTreeMap::new()
 }
 
+/// Connection-declared model ids, normalized, from
+/// `duskrouter.connections.<id>.models` (array or comma/newline string).
+fn declared_models_by_conn(config: &Value) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(conns) = config.get("duskrouter").and_then(|d| d.get("connections")).and_then(Value::as_object) else {
+        return out;
+    };
+    for (id, entry) in conns {
+        let mut models: Vec<String> = Vec::new();
+        let push = |models: &mut Vec<String>, s: &str| {
+            for piece in s.split([',', '\n', ';']) {
+                let k = crate::config_store::normalized_model_key(piece.trim());
+                if !k.is_empty() && !models.iter().any(|m| m == &k) {
+                    models.push(k);
+                }
+            }
+        };
+        if let Some(arr) = entry.get("models").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() { push(&mut models, s); }
+            }
+        } else if let Some(s) = entry.get("models").and_then(Value::as_str) {
+            push(&mut models, s);
+        }
+        if !models.is_empty() { out.insert(id.clone(), models); }
+    }
+    out
+}
+
+/// #24c: heal a bare model id that is no longer a live grouped key when
+/// exactly one configured connection (catalog or declared models) serves
+/// it, preserving any `#effort` suffix. Returns the rewritten draft.
+fn heal_bare_tier_cells(
+    config: &Value,
+    rows_map: &BTreeMap<String, Vec<DraftRow>>,
+    catalog_by_conn: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<DraftRow>> {
+    let declared = declared_models_by_conn(config);
+    let mut serving: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (conn, models) in catalog_by_conn.iter().chain(declared.iter()) {
+        for m in models {
+            let key = crate::config_store::normalized_model_key(m);
+            if key.is_empty() { continue; }
+            let list = serving.entry(key).or_default();
+            if !list.iter().any(|c| c == conn) { list.push(conn.clone()); }
+        }
+    }
+    let grouped = crate::grouping::grouped_key_set(config, catalog_by_conn);
+    let mut out = rows_map.clone();
+    for rows in out.values_mut() {
+        for row in rows {
+            for cell in &mut row.cells {
+                if !cell.provider.is_empty() || cell.model.is_empty() { continue; }
+                let norm = crate::config_store::normalized_model_key(&cell.model);
+                if grouped.contains(&norm)
+                    || crate::grouping::grouped_members(config, catalog_by_conn, &norm).is_some_and(|m| !m.is_empty())
+                {
+                    continue;
+                }
+                if let Some(conns) = serving.get(&norm) {
+                    if conns.len() == 1 {
+                        let mut healed = cell.clone();
+                        healed.provider = conns[0].clone();
+                        *cell = healed;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn build_router_save_doc(config: &Value, key: &str, pc: &PostCtx, rows_map: &BTreeMap<String, Vec<DraftRow>>) -> Result<Value, String> {
     build_router_save_doc_with_catalog(config, key, pc, rows_map, &save_catalog_by_conn(config))
 }
@@ -11045,7 +11889,8 @@ fn build_router_save_doc_with_catalog(config: &Value, key: &str, pc: &PostCtx, r
     // arbitrary bare strings still fail below. Sibling Task 3 owns
     // config migration of already-saved qualified refs.
     let save_by_conn: BTreeMap<String, Vec<String>> = catalog_by_conn.clone();
-    for (tier, rows) in rows_map {
+    let healed_rows = heal_bare_tier_cells(config, rows_map, &save_by_conn);
+    for (tier, rows) in &healed_rows {
         for row in rows {
             if let Some(bad) = row.invalid_texts.first() {
                 return Err(format!(
@@ -11057,6 +11902,11 @@ fn build_router_save_doc_with_catalog(config: &Value, key: &str, pc: &PostCtx, r
             // except a known bare grouped key (Task 2), saved verbatim.
             // Trimmed-empty cells are already absent here (allowed).
             for cell in &row.cells {
+                if let Some(v) = cell.variant.as_deref().filter(|v| !v.is_empty()) {
+                    if !EFFORT_ALLOWLIST.contains(&v.to_ascii_lowercase().as_str()) {
+                        return Err(format!("line.{tier}: unknown effort {v:?} (expected one of low, medium, high, xhigh, max)"));
+                    }
+                }
                 if cell.provider.is_empty() && !cell.model.is_empty() {
                     let key_known = crate::grouping::grouped_key_set(config, &save_by_conn).contains(&cell.model)
                         || crate::grouping::grouped_members(config, &save_by_conn, &cell.model).is_some_and(|m| !m.is_empty());
@@ -11095,7 +11945,7 @@ fn build_router_save_doc_with_catalog(config: &Value, key: &str, pc: &PostCtx, r
         // routers2: a tier the form did not post at all (draft_from_form
         // omits it) keeps its saved refs/groups verbatim — an autosave
         // or JS-off save of an unrelated field must never drop a tier.
-        let Some(rows) = rows_map.get(t) else {
+        let Some(rows) = healed_rows.get(t) else {
             let stored = stored_tier_lines(&doc, key, t);
             tiers_map.insert(t.to_string(), json!(stored.0));
             if !stored.1.is_empty() {
@@ -11404,6 +12254,17 @@ fn build_router_save_doc_with_catalog(config: &Value, key: &str, pc: &PostCtx, r
     if form_has(&pc.pairs, "recheck_form") {
         extra["recheckCompaction"] = json!(form_has(&pc.pairs, "recheck_compaction"));
     }
+    // #1: sticky per-router ZDR filter (hidden 0 sentinel + named checkbox).
+    // Only stamp when the form owns the field and the value differs, so an
+    // untouched autosave of a legacy router stays byte-identical.
+    if form_has(&pc.pairs, "zdr_form_present") {
+        let zdr = matches!(pc.field("zdr_only"), "1" | "on");
+        if zdr || extra.get("zdrOnly").is_some() {
+            if extra.get("zdrOnly").and_then(Value::as_bool) != Some(zdr) {
+                extra["zdrOnly"] = json!(zdr);
+            }
+        }
+    }
     // Slice 5 (§5.9): mirror the trial block into the per-router extra
     // so it survives saves that rewrite `duskrouter.routers[key]`.
     // A form-present blank clear removes the mirror too; an absent form
@@ -11607,19 +12468,15 @@ async fn routers_save_post(backend: State<Shared>, req: Request<Body>) -> Respon
         let live = live_variant_map(&decisions);
         reconcile_draft_variants(&mut draft.lines, &prev, &live);
     }
+    // #21: explicit effort selects win over preserved variants, including
+    // Default clearing an inherited variant.
+    apply_effort_to_lines(&mut draft.lines, &pc.pairs);
 
     // Structural ops (remove/group/reorder) persist immediately:
     // they edit the saved ladder itself, so leaving the page must
     // never resurrect a deleted line. Add-cell/add-line stay
     // preview-only (blank rows are still being typed).
-    // B1: "Add custom model" with a typed entry persists the typed ref
-    // (it edits a saved cell), so it is structural — it must not preview
-    // only and lose the text. Empty typed box stays preview-only.
-    let customcell_typed = op.starts_with("customcell:")
-        && TIER_NAMES.iter().any(|t| pc.pairs.iter().any(|(k, v)| {
-            k.starts_with(&format!("cell_custom_{t}_")) && !v.trim().is_empty()
-        }));
-    let structural = customcell_typed || ["up:", "down:", "remove:", "removecell:", "group:"].iter().any(|pfx| op.starts_with(pfx));
+    let structural = ["up:", "down:", "remove:", "removecell:", "group:"].iter().any(|pfx| op.starts_with(pfx));
     if op != "" && op != "save" && !structural {
         // autosave2: a preview op must not write under a stale revision
         // either — surface the conflict instead of silently rendering.
@@ -12133,20 +12990,83 @@ pub fn known_provider_tiles() -> Vec<ProviderTileView> {
         ("elevenlabs", "ElevenLabs", "Key only"),
         ("command-code", "Command Code", "Key only"),
         ("open-design", "OpenDesign", "Key only"),
+        ("swift", "Swift (local)", "Local"),
+        ("torchcast", "Torchcast (local judge)", "Local"),
         ("custom", "Custom endpoint", "Address + key"),
     ];
-    base_tiles.iter().map(|(kind, name, hint)| ProviderTileView {
-        kind: kind.to_string(),
-        name: name.to_string(),
-        hint: hint.to_string(),
-        hint_word: if *hint == "Sign-in only" { "Sign-in".to_string() } else { "Key".to_string() },
-        base_url: default_url_for_kind(kind).to_string(),
-        base_url_options: url_options_for_kind(kind, ""),
-        needs_key: *kind != "claude-bridge" && *kind != "gemini-antigravity",
-        already_set_up: false,
-        setup_note: String::new(),
-        plan_options: plan_options_for_kind(kind, "", ""),
+    base_tiles.iter().map(|(kind, name, hint)| {
+        let needs_key = !matches!(*kind, "claude-bridge" | "gemini-antigravity" | "swift" | "torchcast");
+        ProviderTileView {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            hint: hint.to_string(),
+            hint_word: if !needs_key { "Local".to_string() } else { "Key".to_string() },
+            base_url: default_url_for_kind(kind).to_string(),
+            base_url_options: url_options_for_kind(kind, ""),
+            needs_key,
+            already_set_up: false,
+            setup_note: String::new(),
+            plan_options: plan_options_for_kind(kind, "", ""),
+        }
     }).collect()
+}
+
+/// #31: apply one provider's wizard Sharing & ranking choices to the
+/// shared Dynamic Weighting config keys (same keys `dynamic_weighting_post`
+/// writes: advertisedProviders, autoGroupProviders, lastResortProviders).
+pub fn apply_provider_dw_options(mut doc: Value, id: &str, advertise: bool, auto_group: bool, last_resort: bool) -> Value {
+    if doc.get("duskrouter").and_then(Value::as_object).is_none() { doc["duskrouter"] = json!({}); }
+    let mut ids: Vec<String> = doc.pointer("/duskrouter/connections").and_then(Value::as_object)
+        .map(|c| c.keys().cloned().collect()).unwrap_or_default();
+    if !ids.iter().any(|x| x == id) { ids.push(id.to_string()); }
+    ids.sort();
+    // Advertise: absent key = advertise all; materialize the full list so
+    // unchecking one provider really excludes only that provider.
+    let mut advertised: Vec<String> = match doc.pointer("/duskrouter/advertisedProviders").and_then(Value::as_array) {
+        Some(list) => list.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect(),
+        None => ids.clone(),
+    };
+    if advertise {
+        if !advertised.iter().any(|x| x == id) { advertised.push(id.to_string()); }
+    } else {
+        advertised.retain(|x| x != id);
+    }
+    advertised.sort();
+    advertised.dedup();
+    doc["duskrouter"]["advertisedProviders"] = json!(advertised);
+    // Auto-group: explicit saved list wins for every provider; absent list
+    // uses the same entry-aware defaults the DW page renders.
+    let settings = crate::connections::dw_settings_for(&doc, "balanced");
+    let mut ticked: Vec<String> = match &settings.auto_group_providers {
+        Some(list) => list.clone(),
+        None => ids.iter().filter(|cid| crate::connections::auto_group_ticked_in_doc(&doc, cid)).cloned().collect(),
+    };
+    if auto_group {
+        if !ticked.iter().any(|x| x == id) { ticked.push(id.to_string()); }
+    } else {
+        ticked.retain(|x| x != id);
+    }
+    ticked.sort();
+    ticked.dedup();
+    let mut dw = doc["duskrouter"].get("dynamicWeighting").and_then(Value::as_object).cloned().unwrap_or_default();
+    dw.insert("autoGroupProviders".to_string(), json!(ticked));
+    // Always rank last: stored marks intersected with the ticked providers
+    // (same rule as dynamic_weighting_post).
+    let mut marked: Vec<String> = doc.pointer("/duskrouter/dynamicWeighting/lastResortProviders")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    if last_resort && ticked.iter().any(|x| x == id) {
+        if !marked.iter().any(|x| x == id) { marked.push(id.to_string()); }
+    } else {
+        marked.retain(|x| x != id);
+    }
+    marked.retain(|x| ticked.iter().any(|t| t == x));
+    marked.sort();
+    marked.dedup();
+    dw.insert("lastResortProviders".to_string(), json!(marked));
+    doc["duskrouter"]["dynamicWeighting"] = Value::Object(dw);
+    doc
 }
 
 async fn build_providers(
@@ -12168,6 +13088,17 @@ async fn build_providers(
     let (cards, go_share_on, go_forced_off, go_count) =
         build_provider_cards_full(backend, headers, frame390, flash, flash_err, signin_for_conn).await;
     let profile = load_balance_profile(&config);
+    let dw_settings = crate::connections::dw_settings_for(&config, "balanced");
+    let conn_ids: Vec<String> = config.pointer("/duskrouter/connections").and_then(Value::as_object)
+        .map(|c| c.keys().cloned().collect()).unwrap_or_default();
+    let dw_checked_count = if dw_settings.auto_group {
+        conn_ids.iter().filter(|id| crate::connections::auto_group_ticked_in_doc(&config, id)).count()
+    } else {
+        0
+    };
+    let dw_sharing_on = dw_settings.sharing;
+    let dw_provider_count = conn_ids.len();
+    let long_lived_prompt_cache = config.pointer("/duskrouter/longLivedPromptCache").and_then(Value::as_bool).unwrap_or(false);
     let claude_note = if cards.iter().any(|c| c.is_claude_token) {
         "An older Claude token connection is configured. Claude chat is served by the sidecar (claude-bridge).".to_string()
     } else {
@@ -12208,6 +13139,10 @@ async fn build_providers(
         test_conn_id: test_conn_id.to_string(),
         confirm_delete_id: confirm_delete_id.to_string(),
         claude_note,
+        long_lived_prompt_cache,
+        dw_sharing_on,
+        dw_checked_count,
+        dw_provider_count,
     }
 }
 
@@ -12669,7 +13604,6 @@ pub fn judge_fallback_rows(
                 model: fb.model.clone(),
                 name: fb.name.clone(),
                 label,
-                reasoning: fb.reasoning.clone(),
                 unavailable: !callable.iter().any(|c| *c == fb.provider.as_str()),
                 up_disabled: i == 0,
                 down_disabled: i + 1 >= n,
@@ -12737,12 +13671,12 @@ fn fallback_active_pair(settings: &crate::config_store::DuskRouterSettings) -> (
     (provider, settings.jev_model.trim().to_string())
 }
 
-/// Hidden-input JSON for saved fallbacks: `[{"provider","model","name","reasoning"}]`
-/// in saved order (name/reasoning always present, possibly empty).
+/// Hidden-input JSON for saved fallbacks: 3-key `[{"provider","model","name"}]`
+/// in saved order (legacy `reasoning` keys are never produced).
 pub fn judge_fallbacks_json_of(saved: &[crate::config_store::JevFallback]) -> String {
     let arr: Vec<Value> = saved
         .iter()
-        .map(|fb| json!({"provider": fb.provider, "model": fb.model, "name": fb.name, "reasoning": fb.reasoning}))
+        .map(|fb| json!({"provider": fb.provider, "model": fb.model, "name": fb.name}))
         .collect();
     Value::Array(arr).to_string()
 }
@@ -13523,20 +14457,28 @@ async fn judge_pick_save_post(backend: State<Shared>, req: Request<Body>) -> Res
     let settings = crate::config_store::build_runtime(&doc.to_string())
         .map(|rt| rt.duskrouter)
         .unwrap_or_default();
-    let provider_in = pc.field("judge_provider").trim().to_string();
     let model_in = pc.field("judge_model").trim().to_string();
     let custom_in = pc.field("judge_custom_model").trim().to_string();
     let custom_name = pc.field("judge_custom_name").trim().to_string();
     let custom_url = pc.field("judge_custom_url").trim().to_string();
     let custom_key = pc.field("judge_custom_key").to_string();
-    let kind = match crate::jev::JevProvider::parse_strict(&provider_in) {
-        Some(k) => k,
-        None => {
-            return judge_pick_reject(
-                &pc,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Judge provider must be one of the offered providers — nothing was saved.",
-            )
+    // #4: provider kind is derived from the chosen model's own listing
+    // row (no separate provider dropdown). Unoffered models are rejected.
+    let offered = judge_offered_models(backend.as_ref(), &settings, &doc).await;
+    let kind = if !custom_in.is_empty() && !custom_url.is_empty() {
+        crate::jev::JevProvider::Custom
+    } else if model_in.is_empty() || model_in == settings.jev_model.trim() {
+        settings.jev_provider_kind()
+    } else {
+        match offered.iter().find(|(m, _)| m == &model_in).and_then(|(_, k)| crate::jev::JevProvider::parse_strict(k)) {
+            Some(k) => k,
+            None => {
+                return judge_pick_reject(
+                    &pc,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Judge model must be one of the offered models — nothing was saved.",
+                )
+            }
         }
     };
     // Presets: only offered values (stored value is always offered).
@@ -13646,28 +14588,30 @@ async fn judge_pick_save_post(backend: State<Shared>, req: Request<Body>) -> Res
         custom_in
     } else if model_in.is_empty() {
         settings.jev_model.clone()
+    } else if offered.iter().any(|(m, k)| m == &model_in && k == kind.as_str())
+        || model_in == settings.jev_model.trim()
+    {
+        model_in
     } else {
-        // Rebuild offered set from the page's decision data (same
-        // fetch path as the render, bounded by the tab budget).
-        let fake_rows = judge_offered_models(backend.as_ref(), &settings).await;
-        if fake_rows
-            .iter()
-            .any(|(m, k)| m == &model_in && k == kind.as_str())
-            || model_in == settings.jev_model.trim()
-        {
-            model_in
-        } else {
-            return judge_pick_reject(
-                &pc,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Judge model must be one of the offered models (or use Add custom model) — nothing was saved.",
-            );
-        }
+        return judge_pick_reject(
+            &pc,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Judge model must be one of the offered models (or use Add custom model) — nothing was saved.",
+        );
     };
     if doc.get("duskrouter").and_then(Value::as_object).is_none() {
         doc["duskrouter"] = json!({});
     }
     doc["duskrouter"]["jevProvider"] = json!(kind.as_str());
+    // #4: sticky judge ZDR filter (hidden 0 sentinel + named checkbox).
+    // Only a posted judge_zdr_only field owns this key, so unrelated
+    // autosaves on the Decisions tab never clobber it.
+    if form_has(&pc.pairs, "judge_zdr_only") {
+        // Hidden 0 sentinel precedes the checkbox 1 in the DOM, and
+        // form_get takes the FIRST value: use the last posted value.
+        let checked = form_get_all(&pc.pairs, "judge_zdr_only").last().copied().unwrap_or("") == "1";
+        doc["duskrouter"]["judgeZdrOnly"] = json!(checked);
+    }
     doc["duskrouter"]["jevModel"] = json!(model_v.as_str());
     if kind == crate::jev::JevProvider::Custom && !custom_name.is_empty() {
         doc["duskrouter"]["jevName"] = json!(custom_name.as_str());
@@ -13698,7 +14642,7 @@ async fn judge_pick_save_post(backend: State<Shared>, req: Request<Body>) -> Res
         } else {
             let arr: Vec<Value> = list
                 .iter()
-                .map(|fb| json!({"provider": fb.provider, "model": fb.model, "name": fb.name, "reasoning": fb.reasoning}))
+                .map(|fb| json!({"provider": fb.provider, "model": fb.model, "name": fb.name}))
                 .collect();
             doc["duskrouter"]["jevFallbacks"] = Value::Array(arr);
         }
@@ -13730,7 +14674,7 @@ async fn judge_pick_save_post(backend: State<Shared>, req: Request<Body>) -> Res
                 let fbs: Vec<Value> = match (dr.and_then(|d| d.get("jevFallbacks")), &fallbacks_new) {
                     (_, Some(list)) => list
                         .iter()
-                        .map(|fb| json!({"provider": fb.provider, "model": fb.model, "name": fb.name, "reasoning": fb.reasoning}))
+                        .map(|fb| json!({"provider": fb.provider, "model": fb.model, "name": fb.name}))
                         .collect(),
                     (Some(v), None) => v.as_array().cloned().unwrap_or_default(),
                     _ => Vec::new(),
@@ -13778,12 +14722,50 @@ async fn judge_pick_save_post(backend: State<Shared>, req: Request<Body>) -> Res
     }
 }
 
+/// #26 GUI mirror of `systemone::row_zen_entitled`: paid OpenCode Zen
+/// decision rows need a fresh positive `zen_balance` on a Zen connection.
+fn zen_row_entitled_gui(
+    config: &Value,
+    r: &crate::decision_models::DecisionRow,
+    entitled: &dyn Fn(&str) -> bool,
+) -> bool {
+    if r.provider != "opencode-zen"
+        || crate::catalog::zen_model_is_free(
+            &r.model_id,
+            r.prompt_price_per_mtok,
+            r.completion_price_per_mtok,
+        )
+    {
+        return true;
+    }
+    let ids: Vec<String> = match r.connection_id.as_deref() {
+        Some(cid) => vec![cid.to_string()],
+        None => config
+            .get("duskrouter")
+            .and_then(|d| d.get("connections"))
+            .and_then(Value::as_object)
+            .map(|conns| {
+                conns.iter()
+                    .filter(|(_, e)| {
+                        crate::connections::ConnectionKind::parse(
+                            e.get("type").and_then(Value::as_str).unwrap_or(""),
+                        ) == crate::connections::ConnectionKind::OpenCodeZen
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    ids.iter().any(|cid| entitled(cid))
+}
+
 /// Offered judge models for validation: (model id, persisted kind)
 /// from the same listing fetch the Decision tab renders, plus the
 /// stored active model. Never a name guess.
 async fn judge_offered_models(
     backend_ref: &dyn GuiBackend,
     settings: &crate::config_store::DuskRouterSettings,
+    config: &Value,
 ) -> Vec<(String, String)> {
     let providers = backend_ref.providers().await;
     let mut connected_map: std::collections::BTreeMap<String, bool> =
@@ -13805,7 +14787,7 @@ async fn judge_offered_models(
     }
     let key_for = |id: &str| backend_ref.provider_key(id);
     let sources = crate::decision_models::default_listing_sources(settings, &connected_map, &key_for);
-    let data = crate::decision_models::build_decision_models(
+    let mut data = crate::decision_models::build_decision_models(
         &crate::decision_models::DecisionModelsInput {
             settings: settings.clone(),
             connected_providers: connected_map,
@@ -13815,6 +14797,7 @@ async fn judge_offered_models(
         &sources,
     )
     .await;
+    data.rows.retain(|r| zen_row_entitled_gui(config, r, &|cid| backend_ref.zen_balance_entitled(cid)));
     let current_kind = settings.jev_provider_kind().as_str().to_string();
     let mut out: Vec<(String, String)> = data
         .rows
@@ -13858,6 +14841,13 @@ fn quality_scored_label(q: &crate::quality::QualityTaskRow, saved: bool) -> Stri
 fn apply_quality_note(rows: &mut [ModelListView], qrows: &[crate::quality::QualityTaskRow]) {
     for row in rows.iter_mut() {
         let Some(qr) = qrows.iter().find(|qr| qr.model.as_deref().unwrap_or("").trim().to_ascii_lowercase() == row.model.trim().to_ascii_lowercase()) else { continue };
+        // #6: the Models page hides low-sample / not-enough-data notes
+        // (only a settled score of >=30 scored tasks shows); the
+        // quality_scored_label helper keeps its low-sample wording for
+        // Savings and its own tests.
+        if qr.not_enough_data || qr.n_scored < crate::quality::MIN_TASKS_FOR_SCORE {
+            continue;
+        }
         let quality_txt = { let label = quality_scored_label(qr, false); if label == "" { "quality ".to_string() } else { format!("quality {label}") } };
         let cost_txt = money2_opt(qr.cost_per_task.filter(|x| x.is_finite()));
         row.quality_note = if cost_txt.is_empty() || cost_txt == "—" { quality_txt } else { format!("{quality_txt} — cost/task {cost_txt}") };
@@ -13944,6 +14934,154 @@ async fn build_models(
         config_revision_field: gui_config_revision(&config),
     }
 }
+
+#[cfg(test)]
+mod lane_models_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn providers_two() -> Vec<Value> {
+        vec![
+            json!({"id": "100millionseek", "name": "100MillionSeek", "type": "custom", "plan": ""}),
+            json!({"id": "opencode-go", "name": "OpenCode Go", "type": "opencode-go", "plan": "go"}),
+        ]
+    }
+
+    #[test]
+    fn models_caps_fmt_output_modalities_and_audio_kind() {
+        // #8: output-side modality labels and ElevenLabs audioKind.
+        let image_out = json!({"model": "gemini-image", "outputModalities": ["text", "image"]});
+        assert!(caps_fmt(&image_out).contains("image out"), "image output labelled: {}", caps_fmt(&image_out));
+        let speech = json!({"model": "eleven-v4-turbo", "audioKind": "speech"});
+        let c = caps_fmt(&speech);
+        assert!(c.contains("audio") && c.contains("speech"), "audio kind speech labelled: {c}");
+        let stt = json!({"model": "scribe-v3", "audioKind": "transcription", "outputModalities": ["transcription"]});
+        let c2 = caps_fmt(&stt);
+        assert!(c2.contains("audio") && c2.contains("transcription"), "transcription labelled: {c2}");
+        assert_eq!(c2.matches("transcription").count(), 1, "no duplicate transcription: {c2}");
+        let audio_out = json!({"model": "gpt-audio", "supportsAudio": true, "outputModalities": ["text", "audio"]});
+        let c3 = caps_fmt(&audio_out);
+        assert_eq!(c3.matches("audio").count(), 1, "duplicate audio token skipped: {c3}");
+    }
+
+    #[test]
+    fn models_price_display_basis_and_negative_guard() {
+        // #8: negative stored sentinel never renders as negative dollars and
+        // non-token basis labels come from pricingLabel / pricing basis.
+        let lyria = json!({"conn": "openrouter", "model": "google/lyria-4", "eligible": true,
+            "inputPerM": 0.0, "outputPerM": 0.0, "pricingLabel": "$0.10 / request"});
+        let v = catalog_entry_to_view(&lyria, "", false, "").expect("view");
+        assert_eq!(v.price_label, "$0.10 / request");
+        let dynamic = json!({"conn": "openrouter", "model": "openrouter/auto", "eligible": true,
+            "inputPerM": -1000000.0, "outputPerM": -1000000.0, "pricingLabel": "dynamic"});
+        let dv = catalog_entry_to_view(&dynamic, "", false, "").expect("view");
+        assert_eq!(dv.price_label, "dynamic");
+        assert!(!dv.price_label.contains("-$"), "negative sentinel never shown: {}", dv.price_label);
+        let req = json!({"conn": "openrouter", "model": "x/req", "eligible": true,
+            "pricingLabel": "", "caps": {"pricing": {"basis": "request", "requestUsd": 0.08}}});
+        assert_eq!(catalog_entry_to_view(&req, "", false, "").expect("view").price_label, "$0.08 / request");
+        let img = json!({"conn": "openrouter", "model": "x/img", "eligible": true, "priceBasis": "image"});
+        assert_eq!(catalog_entry_to_view(&img, "", false, "").expect("view").price_label, "image-priced");
+        let img_priced = json!({"conn": "openrouter", "model": "x/img2", "eligible": true,
+            "caps": {"pricing": {"basis": "image", "imageUsd": 0.04}}});
+        assert_eq!(catalog_entry_to_view(&img_priced, "", false, "").expect("view").price_label, "$0.04 / image");
+        let audio_priced = json!({"conn": "openrouter", "model": "x/aud", "eligible": true,
+            "caps": {"pricing": {"basis": "audio", "audioUsd": 0.02}}});
+        assert_eq!(catalog_entry_to_view(&audio_priced, "", false, "").expect("view").price_label, "$0.02 / audio");
+        let audio_fallback = json!({"conn": "openrouter", "model": "x/aud2", "eligible": true, "priceBasis": "audio"});
+        assert_eq!(catalog_entry_to_view(&audio_fallback, "", false, "").expect("view").price_label, "audio-priced");
+        let sub = json!({"conn": "openrouter", "model": "x/sub", "eligible": true, "inputPerM": 0.0035, "outputPerM": 0.007});
+        assert_eq!(catalog_entry_to_view(&sub, "", false, "").expect("view").price_label, "$0.0035 / $0.0070 / —");
+    }
+
+    #[test]
+    fn models_catalog_entry_caps_include_document_audio_video_and_output() {
+        let row = json!({"conn": "openrouter", "model": "vendor/tts", "eligible": true,
+            "inputPerM": null, "outputPerM": null,
+            "supportsVision": true, "supportsDocument": true, "supportsAudio": true,
+            "supportsVideo": false, "audioKind": "speech", "outputModalities": ["speech"]});
+        let v = catalog_entry_to_view(&row, "", false, "").expect("view");
+        assert!(v.caps_label.contains("document"), "document label: {}", v.caps_label);
+        assert!(v.caps_label.contains("video") == false, "video false stays off: {}", v.caps_label);
+        assert!(v.caps_label.contains("speech") && v.caps_label.contains("audio"), "audioKind/speech labels: {}", v.caps_label);
+    }
+
+    #[test]
+    fn models_row_price_basis_and_negative_guard() {
+        let providers = vec![json!({"id": "openrouter", "name": "OpenRouter", "type": "openrouter"})];
+        let conn_names = conn_names_map(&providers);
+        let raw = vec![
+            json!({"conn": "openrouter", "model": "openrouter/auto", "eligible": true,
+                   "inputPerM": -1000000.0, "outputPerM": -1000000.0, "pricingLabel": "dynamic"}),
+            json!({"conn": "openrouter", "model": "vendor/sub", "eligible": true,
+                   "inputPerM": 0.0035, "outputPerM": 0.007}),
+        ];
+        let rows = build_model_list_full(&raw, &providers, &conn_names, "", "name", "asc", None, &[], "", true, None);
+        let auto = rows.iter().find(|r| r.model == "openrouter/auto").expect("auto row");
+        assert_eq!(auto.list_short_label, "dynamic", "dynamic basis label shown: {}", auto.list_short_label);
+        assert!(!auto.list_short_label.contains("-$") && !auto.list_short_label.contains("-1"), "no negative dollar: {}", auto.list_short_label);
+        let sub = rows.iter().find(|r| r.model == "vendor/sub").expect("sub row");
+        assert_eq!(sub.list_short_label, "$0.0035 / $0.0070", "sub-cent rates use 4dp: {}", sub.list_short_label);
+    }
+
+    #[test]
+    fn models_grouped_row_uses_group_key_as_short_name() {
+        let providers = providers_two();
+        let conn_names = conn_names_map(&providers);
+        let raw = vec![
+            json!({"conn": "100millionseek", "model": "deepseek-v4.1-flash-free", "eligible": true}),
+            json!({"conn": "opencode-go", "model": "deepseek-v4.1-flash", "eligible": true}),
+        ];
+        let doc = json!({"duskrouter": {"connections": {
+            "100millionseek": {"type": "custom"},
+            "opencode-go": {"type": "opencode-go", "plan": "go"},
+        }, "dynamicWeighting": {"autoGroupProviders": ["100millionseek", "opencode-go"]}}});
+        let rows = build_model_list_full(&raw, &providers, &conn_names, "", "name", "asc", None, &[], "", true, Some(&doc));
+        assert_eq!(rows.len(), 1, "both copies fold into one grouped row");
+        assert_eq!(rows[0].model, "deepseek-v4.1-flash");
+        assert_eq!(rows[0].model_short, "deepseek-v4.1-flash", "grouped row title matches its group key");
+    }
+
+    #[test]
+    fn models_grouped_row_lists_members_free_first_and_not_grouped() {
+        let providers = providers_two();
+        let conn_names = conn_names_map(&providers);
+        let raw = vec![
+            json!({"conn": "100millionseek", "model": "deepseek-v4.1-flash-free", "eligible": true,
+                   "inputPerM": 0.0, "outputPerM": 0.0}),
+            json!({"conn": "opencode-go", "model": "deepseek-v4.1-flash", "eligible": true,
+                   "inputPerM": 0.15, "outputPerM": 0.60}),
+        ];
+        let doc = json!({"duskrouter": {"connections": {
+            "100millionseek": {"type": "custom"},
+            "opencode-go": {"type": "opencode-go", "plan": "go"},
+        }, "dynamicWeighting": {"autoGroupProviders": ["100millionseek", "opencode-go"]}}});
+        let rows = build_model_list_full(&raw, &providers, &conn_names, "", "name", "asc", None, &[], "", true, Some(&doc));
+        assert_eq!(rows.len(), 1, "one grouped row");
+        let r = &rows[0];
+        assert!(r.free_first, "ticked free member makes Free first show");
+        let labels: Vec<&str> = r.members.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, vec!["100millionseek/deepseek-v4.1-flash-free", "opencode-go/deepseek-v4.1-flash"], "free member listed first: {labels:?}");
+        assert!(r.members[0].is_free, "custom -free member is free");
+        assert!(!r.members[1].is_free, "Go plan member is never free-first");
+        assert!(r.members.iter().all(|m| m.in_group), "both ticked members are grouped");
+
+        // Unticked provider: its copy folds into the row identity but is
+        // labelled "not grouped" and does not trigger Free first.
+        let doc_unticked = json!({"duskrouter": {"connections": {
+            "100millionseek": {"type": "custom"},
+            "opencode-go": {"type": "opencode-go", "plan": "go"},
+        }, "dynamicWeighting": {"autoGroupProviders": ["opencode-go"]}}});
+        let rows2 = build_model_list_full(&raw, &providers, &conn_names, "", "name", "asc", None, &[], "", true, Some(&doc_unticked));
+        assert_eq!(rows2.len(), 1, "unticked copy still folds into the grouped row identity");
+        let r2 = &rows2[0];
+        let m2 = r2.members.iter().find(|m| m.label == "100millionseek/deepseek-v4.1-flash-free").expect("folded member listed");
+        assert!(!m2.in_group, "unticked folded copy is marked not grouped");
+        assert!(r2.members.iter().find(|m| m.label == "opencode-go/deepseek-v4.1-flash").unwrap().in_group);
+        assert!(!r2.free_first, "unticked free copy does not claim Free first");
+    }
+}
+
 /// Transcription & speech tab (Task 9): two autosave chain cards.
 /// Picker options = catalog audio rows (`supportsAudio` truthy or
 /// `api` audio) plus every ref in either configured chain, deduped.
@@ -14124,7 +15262,7 @@ async fn build_routers_decisions(
     let conn_names = conn_names_map_from(providers);
     let conn_opt: Option<&str> = None;
     // Decision tab data (only fetched on that tab; catalog shape untouched).
-    let (decision_active_model, decision_active_name, decision_active_provider, decision_active_endpoint, decision_status_label, decision_status_detail, decision_rows, decision_fetched_note, decision_unavailable_note, decision_benchmark_note, decision_routers, decision_config_revision, struggle_instructions, struggle_true, struggle_false, struggle_is_custom, quality_instructions, quality_good, quality_poor, quality_is_custom, quality_available_note, judge_custom_name, judge_custom_url, judge_custom_key_set, judge_providers, judge_models, judge_models_json, judge_endpoint_host, judge_timeout_options, judge_in_flight_options, judge_fallback_selected, judge_fallback_rows, judge_fallback_options, judge_fallbacks_json, embeddings_selected, embeddings_json, embedding_options, decision_catalog_rows): (String, String, String, String, String, String, Vec<DecisionRowView>, String, String, String, Vec<DecisionRouterView>, String, String, String, String, bool, String, String, String, bool, String, String, String, bool, Vec<JudgePickOptionView>, Vec<JudgePickOptionView>, String, String, Vec<JudgePickOptionView>, Vec<JudgePickOptionView>, String, Vec<JudgeFallbackRowView>, Vec<JudgePickOptionView>, String, Vec<String>, String, Vec<JudgePickOptionView>, Vec<(String, String)>) =
+    let (decision_active_model, decision_active_name, decision_active_provider, decision_active_endpoint, decision_status_label, decision_status_detail, decision_rows, decision_fetched_note, decision_unavailable_note, decision_benchmark_note, decision_routers, decision_config_revision, struggle_instructions, struggle_true, struggle_false, struggle_is_custom, quality_instructions, quality_good, quality_poor, quality_is_custom, quality_available_note, judge_custom_name, judge_custom_url, judge_custom_key_set, judge_zdr_only, judge_models, judge_models_json, judge_endpoint_host, judge_timeout_options, judge_in_flight_options, judge_fallback_selected, judge_fallback_rows, judge_fallback_options, judge_fallbacks_json, embeddings_selected, embeddings_json, embedding_options, decision_catalog_rows): (String, String, String, String, String, String, Vec<DecisionRowView>, String, String, String, Vec<DecisionRouterView>, String, String, String, String, bool, String, String, String, bool, String, String, String, bool, bool, Vec<JudgePickOptionView>, String, String, Vec<JudgePickOptionView>, Vec<JudgePickOptionView>, String, Vec<JudgeFallbackRowView>, Vec<JudgePickOptionView>, String, Vec<String>, String, Vec<JudgePickOptionView>, Vec<(String, String)>) =
         {
             let settings = crate::config_store::build_runtime(&config.to_string())
                 .map(|r| r.duskrouter)
@@ -14148,11 +15286,12 @@ async fn build_routers_decisions(
             let backend_ref: &dyn GuiBackend = backend.as_ref();
             let key_for = |id: &str| backend_ref.provider_key(id);
             let sources = crate::decision_models::default_listing_sources(&settings, &connected_map, &key_for);
-            let data = crate::decision_models::build_decision_models(
+            let mut data = crate::decision_models::build_decision_models(
                 &crate::decision_models::DecisionModelsInput { settings: settings.clone(), connected_providers: connected_map, clock: None, listing_budget: None },
                 &sources,
             )
             .await;
+            data.rows.retain(|r| zen_row_entitled_gui(config, r, &|cid| backend.zen_balance_entitled(cid)));
             let status = backend.jev_status().await;
             let reachable = status.get("reachable").and_then(Value::as_bool);
             let median = status.get("medianMs").and_then(Value::as_f64);
@@ -14345,7 +15484,7 @@ async fn build_routers_decisions(
                 settings.jev_name.clone(),
                 settings.jev_url.clone(),
                 backend.jev_key_set().await,
-                judge_provider_options(&settings.jev_provider),
+                config.pointer("/duskrouter/judgeZdrOnly").and_then(Value::as_bool).unwrap_or(false),
                 judge_model_options(&data.rows, &settings),
                 {
                     let opts = judge_model_options(&data.rows, &settings);
@@ -14362,7 +15501,7 @@ async fn build_routers_decisions(
                     settings.jev_provider_kind(),
                 )),
                 judge_preset_options(JUDGE_TIMEOUT_PRESETS, settings.jev_timeout_ms, " ms"),
-                judge_preset_options(JUDGE_IN_FLIGHT_PRESETS, settings.jev_max_in_flight, ""),
+                judge_preset_options(JUDGE_IN_FLIGHT_PRESETS, settings.jev_max_in_flight, " jobs"),
                 settings.jev_fallback_tier.clone(),
                 judge_fallback_rows(
                     &settings.jev_fallbacks,
@@ -14525,7 +15664,7 @@ async fn build_routers_decisions(
         judge_custom_name,
         judge_custom_url,
         judge_custom_key_set,
-        judge_providers,
+        judge_zdr_only,
         judge_models,
         judge_models_json,
         judge_endpoint_host,
@@ -14540,6 +15679,346 @@ async fn build_routers_decisions(
         embedding_options,
         named_decision_cards,
         router_new: decision_router_new,
+    }
+}
+/// One rung of the #22 usage & cost order preview.
+#[derive(Clone, Debug)]
+pub struct UsagePreviewRow {
+    pub tier: String,
+    pub provider: String,
+    pub ref_str: String,
+    pub model_base: String,
+    pub label: String,
+    pub class: String,
+    pub cost: Option<f64>,
+    pub cost_label: String,
+    pub exhausted: bool,
+    pub skip_note: String,
+    pub order: usize,
+}
+
+fn rj_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn rj_connection_class(config: &Value, conn: &str) -> &'static str {
+    let ty = config.pointer(&format!("/duskrouter/connections/{conn}/type"))
+        .and_then(Value::as_str).unwrap_or("");
+    if matches!(ty, "opencode-go" | "opencode-zen" | "claude-token" | "claude-bridge" | "opencode") {
+        "subscription"
+    } else {
+        "payg"
+    }
+}
+
+fn rj_allowance_exhausted(allowances: &BTreeMap<String, Value>, conn: &str) -> bool {
+    let Some(a) = allowances.get(conn) else { return false; };
+    if a.get("status").and_then(Value::as_str) == Some("exhausted") { return true; }
+    matches!(a.get("remaining").and_then(Value::as_f64), Some(v) if v <= 0.0)
+}
+
+/// #22: flatten every tier of `router_obj` into one likely-usage order
+/// using class order (free → subscription → payg) then lowest estimated
+/// actual cost (unknown cost last, never $0), with cross-tier skip notes.
+/// Bare refs expand to concrete catalog providers; `#effort` is shown in
+/// the label and stripped before price lookup. Pure: no network calls.
+pub fn usage_preview_rows(
+    config: &Value,
+    catalog: &[Value],
+    allowances: &BTreeMap<String, Value>,
+    conn_names: &BTreeMap<String, String>,
+    router_obj: &Value,
+) -> Vec<UsagePreviewRow> {
+    let mut by_conn_model: BTreeMap<(String, String), &Value> = BTreeMap::new();
+    let mut by_model: BTreeMap<String, Vec<(String, &Value)>> = BTreeMap::new();
+    for r in catalog {
+        let conn = vstr(r, "conn");
+        let model = vstr(r, "model");
+        if conn.is_empty() || model.is_empty() { continue; }
+        let norm = crate::config_store::normalized_model_key(&model);
+        if norm.is_empty() { continue; }
+        by_conn_model.insert((conn.clone(), norm.clone()), r);
+        let list = by_model.entry(norm).or_default();
+        if !list.iter().any(|(c, _)| c == &conn) { list.push((conn, r)); }
+    }
+    let mut out: Vec<UsagePreviewRow> = Vec::new();
+    for (tier_idx, tier) in TIER_NAMES.iter().enumerate() {
+        for (row_idx, line) in router_tier_lines(router_obj, tier).iter().enumerate() {
+            for (cell_idx, cell) in line.cells.iter().enumerate() {
+                let full = cell.ref_string();
+                let (base, effort) = match full.split_once('#') {
+                    Some((b, e)) => (b, e),
+                    None => (full.as_str(), ""),
+                };
+                let base_model = base.rsplit_once('/').map(|(_, m)| m).unwrap_or(base);
+                let norm = crate::config_store::normalized_model_key(base_model);
+                let model_id = base_model.to_ascii_lowercase();
+                let candidates: Vec<(String, Option<&Value>)> = if !cell.provider.is_empty() {
+                    vec![(cell.provider.clone(), by_conn_model.get(&(cell.provider.clone(), norm.clone())).copied())]
+                } else {
+                    match by_model.get(&norm) {
+                        Some(list) if !list.is_empty() => list.iter().map(|(c, r)| (c.clone(), Some(*r))).collect(),
+                        _ => vec![(String::new(), None)],
+                    }
+                };
+                for (provider, row_opt) in candidates {
+                    let in_per_m = row_opt.and_then(|r| r.get("inputPerM")).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0);
+                    let out_per_m = row_opt.and_then(|r| r.get("outputPerM")).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0);
+                    let is_free = (in_per_m == Some(0.0) && out_per_m == Some(0.0))
+                        || row_opt.and_then(|r| r.get("priceBasis")).and_then(Value::as_str) == Some("free")
+                        || norm.contains("-free") || norm.ends_with(":free");
+                    let class = if is_free { "free" } else { rj_connection_class(config, &provider) };
+                    let exhausted = class == "subscription" && rj_allowance_exhausted(allowances, &provider);
+                    let blended_per_m = match (in_per_m, out_per_m) {
+                        (Some(i), Some(o)) => Some(i * 0.7 + o * 0.3),
+                        _ => None,
+                    };
+                    let cost = if is_free {
+                        Some(0.0)
+                    } else if class == "subscription" && !exhausted {
+                        Some(0.0)
+                    } else {
+                        blended_per_m.map(|v| v / 1000.0)
+                    };
+                    let eff_suffix = if effort.is_empty() { String::new() } else { format!("#{effort}") };
+                    let ref_str = if provider.is_empty() {
+                        format!("{base}{eff_suffix}")
+                    } else {
+                        format!("{provider}/{base}{eff_suffix}")
+                    };
+                    let prov_label = conn_names.get(&provider).cloned()
+                        .unwrap_or_else(|| if provider.is_empty() { "Unknown".to_string() } else { provider_display_name(&provider, "", &provider) });
+                    let cost_label = if exhausted {
+                        "Plan (allowance exhausted)".to_string()
+                    } else if class == "subscription" {
+                        "Plan (allowance left)".to_string()
+                    } else if cost == Some(0.0) {
+                        "Free".to_string()
+                    } else {
+                        match cost {
+                            Some(v) => format!("${v:.4} /1k est."),
+                            None => "Cost unknown (config order)".to_string(),
+                        }
+                    };
+                    out.push(UsagePreviewRow {
+                        tier: tier.to_string(),
+                        provider: prov_label,
+                        ref_str,
+                        model_base: model_id.clone(),
+                        label: format!("{model_id}{eff_suffix}"),
+                        class: class.to_string(),
+                        cost,
+                        cost_label,
+                        exhausted,
+                        skip_note: String::new(),
+                        order: tier_idx * 100_000 + row_idx * 100 + cell_idx,
+                    });
+                }
+            }
+        }
+    }
+    let class_rank = |c: &str| match c { "free" => 0usize, "subscription" => 1, _ => 2 };
+    out.sort_by(|a, b| {
+        a.exhausted.cmp(&b.exhausted)
+            .then_with(|| class_rank(&a.class).cmp(&class_rank(&b.class)))
+            .then_with(|| a.cost.is_none().cmp(&b.cost.is_none()))
+            .then_with(|| a.cost.unwrap_or(f64::MAX).total_cmp(&b.cost.unwrap_or(f64::MAX)))
+            .then_with(|| TIER_NAMES.iter().position(|t| *t == a.tier).unwrap_or(9).cmp(&TIER_NAMES.iter().position(|t| *t == b.tier).unwrap_or(9)))
+            .then_with(|| a.order.cmp(&b.order))
+    });
+    // Cross-tier displacement warnings: a rung may be skipped when another
+    // tier offers a different model in a better class or strictly cheaper.
+    for i in 0..out.len() {
+        if out[i].exhausted { continue; }
+        let best = out.iter().enumerate().filter(|(j, o)| {
+            *j != i && !o.exhausted && o.tier != out[i].tier && o.model_base != out[i].model_base
+                && if class_rank(&o.class) != class_rank(&out[i].class) {
+                    class_rank(&o.class) < class_rank(&out[i].class)
+                } else {
+                    match (o.cost, out[i].cost) {
+                        (Some(oc), Some(rc)) => oc < rc,
+                        (Some(_), None) => true,
+                        _ => false,
+                    }
+                }
+        }).min_by(|(_, a), (_, b)| {
+            class_rank(&a.class).cmp(&class_rank(&b.class))
+                .then_with(|| a.cost.unwrap_or(f64::MAX).total_cmp(&b.cost.unwrap_or(f64::MAX)))
+        }).map(|(_, o)| o.clone());
+        if let Some(o) = best {
+            out[i].skip_note = format!("May be skipped — {} in {} is cheaper ({})", o.label, o.tier, o.cost_label);
+        }
+    }
+    out
+}
+
+/// Compact, mobile-safe server-rendered #22 preview (no horizontal scroll).
+pub fn usage_preview_html(rows: &[UsagePreviewRow]) -> String {
+    if rows.is_empty() { return String::new(); }
+    let mut html = String::from(
+        "<details class=\"row-card usage-preview\" data-open-key=\"usage-preview\"><summary>Usage &amp; cost order preview</summary>\
+         <p class=\"muted\">Fresh unpinned picks use class order (Free, then Plan, then Pay-as-you-go) and lowest estimated actual cost; the judge still picks the starting tier and warm pins stay put.</p>\
+         <ol class=\"usage-preview-list\">"
+    );
+    for (i, r) in rows.iter().enumerate() {
+        html.push_str(&format!(
+            "<li><span class=\"usage-preview-rank\">#{}</span> <span class=\"tier-chip tier-{}\">{}</span> <strong>{}</strong> <span class=\"muted\">{}</span> <span class=\"usage-preview-cost\">{}</span>",
+            i + 1,
+            r.tier.to_ascii_lowercase(),
+            rj_escape(&r.tier),
+            rj_escape(&r.label),
+            rj_escape(&r.provider),
+            rj_escape(&r.cost_label),
+        ));
+        if !r.skip_note.is_empty() {
+            html.push_str(&format!("<span class=\"usage-preview-skip\">{}</span>", rj_escape(&r.skip_note)));
+        }
+        html.push_str("</li>");
+    }
+    html.push_str("</ol></details>");
+    html
+}
+
+#[cfg(test)]
+mod lane_rj_tests {
+    use super::*;
+
+    #[test]
+    fn rj_effort_options_and_variants_map() {
+        let opts = effort_options("", &["low".to_string(), "high".to_string()]);
+        assert_eq!(opts[0].value, "", "Default first");
+        assert_eq!(opts[0].label, "Default");
+        assert!(opts[0].selected);
+        assert!(opts.iter().any(|o| o.value == "high" && !o.selected));
+        let cur = effort_options("high", &["low".to_string()]);
+        assert!(cur.iter().any(|o| o.value == "high" && o.selected), "saved effort stays visible");
+        let fallback = effort_options("medium", &[]);
+        assert_eq!(fallback.len(), 6, "Default plus shared allowlist");
+        let map = effort_variants_by_base(&[json!({"conn": "c", "model": "m", "effortVariants": ["low", "high"]})]);
+        assert_eq!(map.get("m").unwrap(), &vec!["low".to_string(), "high".to_string()]);
+        assert_eq!(map.get("c/m").unwrap(), &vec!["low".to_string(), "high".to_string()]);
+    }
+
+    #[test]
+    fn rj_effort_fields_parse_and_clear_on_save() {
+        let pairs = vec![
+            ("line.SIMPLE.0".to_string(), "prov/m".to_string()),
+            ("effort_SIMPLE_0_0".to_string(), "high".to_string()),
+            ("line.SIMPLE.1".to_string(), "prov/n".to_string()),
+            ("effort_SIMPLE_1_0".to_string(), String::new()),
+        ];
+        let rows = tier_rows_from_form(&pairs, "SIMPLE");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0[0].ref_string(), "prov/m#high");
+        assert_eq!(rows[1].0[0].ref_string(), "prov/n");
+        assert_eq!(tier_effort_entries(&pairs, "SIMPLE").len(), 2);
+    }
+
+    #[test]
+    fn rj_picker_options_no_custom_and_zen_restricted_filtered() {
+        let rows = vec![
+            json!({"ref": "prov/free", "zdrPrivate": false}),
+            json!({"ref": "zen/paid", "zenRestricted": true}),
+            json!({"ref": "prov/keep", "zenRestricted": false}),
+        ];
+        let opts = picker_options(&rows, "prov/keep", true);
+        assert!(!opts.iter().any(|o| o.value == MODEL_CUSTOM), "custom option removed");
+        assert!(!opts.iter().any(|o| o.value == "zen/paid"), "zenRestricted row filtered");
+        assert!(opts.iter().any(|o| o.value == "prov/keep" && o.selected));
+        let cur = picker_options(&rows, "zen/paid", false);
+        assert!(cur.iter().any(|o| o.value == "zen/paid" && o.kind == "current"), "saved ref not stranded");
+    }
+
+    #[test]
+    fn rj_judge_fallbacks_json_omits_reasoning() {
+        let saved = vec![crate::config_store::JevFallback {
+            provider: "openrouter".to_string(),
+            model: "org/decider".to_string(),
+            name: "Decider".to_string(),
+            reasoning: "high".to_string(),
+        }];
+        let v: Value = serde_json::from_str(&judge_fallbacks_json_of(&saved)).unwrap();
+        let obj = v[0].as_object().unwrap();
+        assert_eq!(obj.len(), 3, "3-key fallback object: {obj:?}");
+        assert!(!obj.contains_key("reasoning"));
+    }
+
+    #[test]
+    fn rj_usable_refs_counts_bare_and_declared_models() {
+        let conns = connection_ids(&json!({
+            "duskrouter": {"connections": {"swift-(local)": {"models": ["qwen4-35b-a3b-ud-iq3-xxs"]}}}
+        }));
+        let bare = json!({"tiers": {"SIMPLE": ["qwen4-35b-a3b-ud-iq3-xxs"]}});
+        assert!(router_has_usable_refs(&bare, Some(&conns)), "declared bare model usable");
+        let object_form = json!({"tiers": {"SIMPLE": [{"model": "qwen4-35b-a3b-ud-iq3-xxs", "provider": ""}]}});
+        assert!(router_has_usable_refs(&object_form, Some(&conns)), "object-form bare usable");
+        let unknown = json!({"tiers": {"SIMPLE": ["nonesuch-model"]}});
+        assert!(!router_has_usable_refs(&unknown, Some(&conns)), "unknown bare not usable");
+        let cfg = json!({
+            "duskrouter": {"connections": {"swift-(local)": {"models": ["qwen4-35b-a3b-ud-iq3-xxs"]}}},
+            "auto": {"routers": {"r1": {"tiers": {"SIMPLE": ["qwen4-35b-a3b-ud-iq3-xxs"]}}}}
+        });
+        assert!(any_router_has_usable_refs(&cfg));
+    }
+
+    #[test]
+    fn rj_usage_preview_cross_tier_order_and_skip_warnings() {
+        let cfg = json!({
+            "duskrouter": {"connections": {
+                "paid": {"type": "custom"},
+                "free": {"type": "custom"},
+                "plan": {"type": "opencode-go"}
+            }}
+        });
+        let catalog = vec![
+            json!({"conn": "paid", "model": "expensive", "ref": "paid/expensive", "inputPerM": 10.0, "outputPerM": 30.0}),
+            json!({"conn": "free", "model": "cheap-free", "ref": "free/cheap-free", "inputPerM": 0.0, "outputPerM": 0.0}),
+            json!({"conn": "paid", "model": "cheap-paid", "ref": "paid/cheap-paid", "inputPerM": 0.2, "outputPerM": 0.4}),
+            json!({"conn": "plan", "model": "plan-model", "ref": "plan/plan-model", "inputPerM": 3.0, "outputPerM": 15.0}),
+        ];
+        let router_obj = json!({"tiers": {
+            "SIMPLE": ["paid/expensive#high"],
+            "MEDIUM": ["paid/cheap-paid"],
+            "COMPLEX": ["free/cheap-free"],
+            "REASONING": ["plan/plan-model"]
+        }});
+        let rows = usage_preview_rows(&cfg, &catalog, &BTreeMap::new(), &conn_names_map(&[]), &router_obj);
+        assert!(!rows.is_empty(), "preview rows produced");
+        assert_eq!(rows[0].model_base, "cheap-free", "free class first: {rows:?}");
+        let exp = rows.iter().find(|r| r.model_base == "expensive").unwrap();
+        assert!(!exp.skip_note.is_empty(), "expensive simple model flagged as skipped: {rows:?}");
+        assert!(exp.label.contains("#high"), "effort suffix shown in label");
+        assert!(rows.iter().all(|r| r.cost.is_some() || !r.cost_label.contains('$')), "unknown cost never shown as $0");
+        let html = usage_preview_html(&rows);
+        assert!(html.contains("Usage &amp; cost order preview") || html.contains("Usage & cost order preview"));
+        assert!(html.contains("May be skipped"));
+    }
+
+    #[test]
+    fn rj_usage_preview_unknown_cost_never_beats_priced() {
+        let cfg = json!({"duskrouter": {"connections": {"paid": {"type": "custom"}}}});
+        let catalog = vec![
+            json!({"conn": "paid", "model": "unknown", "ref": "paid/unknown"}),
+            json!({"conn": "paid", "model": "priced", "ref": "paid/priced", "inputPerM": 1.0, "outputPerM": 2.0}),
+        ];
+        let router_obj = json!({"tiers": {"SIMPLE": ["paid/unknown", "paid/priced"]}});
+        let rows = usage_preview_rows(&cfg, &catalog, &BTreeMap::new(), &conn_names_map(&[]), &router_obj);
+        assert_eq!(rows[0].model_base, "priced", "known same-class cost outranks unknown");
+        assert_eq!(rows[1].cost_label, "Cost unknown (config order)");
+    }
+
+    #[test]
+    fn rj_option_labels_include_units() {
+        let th = number_threshold_options("0.40", "0.40");
+        assert!(th.iter().any(|o| o.value == "0.40" && o.label.contains("prob")), "{th:?}");
+        let ctx = context_limit_options("256000");
+        assert!(ctx.iter().any(|o| o.value == "256000" && o.label.contains("tokens")), "{ctx:?}");
+        let esc = escalation_cap_options("1");
+        assert!(esc.iter().any(|o| o.value == "1" && o.label.contains("step")), "{esc:?}");
+        let ev = trial_every_options("5");
+        assert!(ev.iter().any(|o| o.value == "5" && o.label.contains("tasks")), "{ev:?}");
+        let jf = judge_preset_options(JUDGE_IN_FLIGHT_PRESETS, 4, " jobs");
+        assert!(jf.iter().any(|o| o.value == "4" && o.label.contains("jobs")), "judge jobs label");
     }
 }
 
@@ -14636,9 +16115,18 @@ async fn providers_create_post(backend: State<Shared>, req: Request<Body>) -> Re
             // and seeded an empty Auto from them when it could. When it
             // could not, say so plainly and tell the user what to do —
             // never leave a silent empty Auto behind a "added" toast.
+            // #19: create path persists declared models like update does.
+            let declared = parse_declared_models(pc.field("declared_models"));
+            if !id.is_empty() && !declared.is_empty() {
+                let doc = backend.config().await;
+                let patched = declared_models_to_doc(doc, &id, &declared);
+                let _ = backend.save_config(patched).await;
+            }
             let models_fetched = v.get("modelsFetched").and_then(Value::as_bool).unwrap_or(false);
             let added_msg = if models_fetched {
                 format!("Provider {id} added. Auto is ready.")
+            } else if !declared.is_empty() {
+                format!("Provider {id} added with {} declared model(s).", declared.len())
             } else {
                 format!(
                     "Provider {id} added, but its models could not be fetched (check the base URL, API key and network, then use Refresh models on the Models page). Auto is not set up yet: add models on Routers, or fix this provider and refresh its models."
@@ -14687,6 +16175,24 @@ async fn providers_update_post(backend: State<Shared>, req: Request<Body>) -> Re
     if id.is_empty() {
         return gui_error(StatusCode::BAD_REQUEST, "provider id required");
     }
+    // #15: optional monthly free credit cap (USD). Outer None = field
+    // absent (never touch stored value); inner None = blank/0 removes it.
+    let credit_cap_value: Option<Option<f64>> = if form_has(&pc.pairs, "creditCap") {
+        let raw = pc.field("creditCap").trim();
+        if raw.is_empty() {
+            Some(None)
+        } else {
+            match raw.parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => Some((v > 0.0).then_some(v)),
+                _ => {
+                    let tpl = build_providers(&backend, &pc.headers, false, "Monthly free credit must be a non-negative number.", true, false, false, "", "", "", None).await;
+                    return render_html(&tpl, StatusCode::BAD_REQUEST);
+                }
+            }
+        }
+    } else {
+        None
+    };
     // Provider-row auto-save: in-place commits (name/plan/address)
     // run the same stale-tab gate as every other auto-save form,
     // and answer with tiny JSON so the row stays open. Plain
@@ -14755,6 +16261,22 @@ async fn providers_update_post(backend: State<Shared>, req: Request<Body>) -> Re
                     }
                 }
             }
+            if let Some(cc) = credit_cap_value {
+                let mut doc = backend.config().await;
+                if doc.get("duskrouter").and_then(Value::as_object).is_none() { doc["duskrouter"] = json!({}); }
+                if doc["duskrouter"].get("connections").and_then(Value::as_object).is_none() { doc["duskrouter"]["connections"] = json!({}); }
+                if let Some(conn) = doc["duskrouter"]["connections"].get_mut(&id).and_then(Value::as_object_mut) {
+                    match cc {
+                        Some(v) => { conn.insert("creditCap".to_string(), json!(v)); }
+                        None => { conn.remove("creditCap"); }
+                    }
+                }
+                if let Err(e) = backend.save_config(doc).await {
+                    let msg = e.message.clone();
+                    let tpl = build_providers(&backend, &pc.headers, false, &msg, true, false, false, "", "", "", None).await;
+                    return render_html(&tpl, e.status());
+                }
+            }
             if form_has(&pc.pairs, "declared_models") {
                 let models = parse_declared_models(pc.field("declared_models"));
                 let doc = backend.config().await;
@@ -14800,9 +16322,33 @@ async fn providers_test_post(backend: State<Shared>, req: Request<Body>) -> Resp
         Ok((_status, v)) => format_test_outcome(&format!("{id} /models"), &v),
         Err(e) => (false, format!("{} (HTTP {})", e.message, e.status)),
     };
-    let sub_tab = if pc.field("tab") == "wizard" { "connections" } else { "connections" };
-    let tpl = build_providers(&backend, &pc.headers, false, "", false, true, ok_flag, &text, &id, "", None).await;
-    render_html(&tpl, StatusCode::OK)
+    let wants_json = pc.headers.get("accept").and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("application/json")).unwrap_or(false)
+        || pc.headers.get("x-requested-with").and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("XMLHttpRequest")).unwrap_or(false);
+    if wants_json {
+        // #17: inline update — return only this card's refreshed labels/text.
+        let tpl = build_providers(&backend, &pc.headers, false, "", false, true, ok_flag, &text, &id, "", None).await;
+        let (ready_label, summary_usage_label) = tpl.providers.iter().find(|c| c.id == id)
+            .map(|c| (c.ready_label.clone(), c.summary_usage_label.clone()))
+            .unwrap_or_default();
+        return axum::Json(json!({
+            "id": id,
+            "ok": ok_flag,
+            "result": text,
+            "ready_label": ready_label,
+            "summary_usage_label": summary_usage_label,
+        })).into_response();
+    }
+    // JS-off fallback: PRG opens the tested card and anchors it (no full
+    // re-render scroll jump on refresh/resubmit).
+    let loc = format!(
+        "/gui/providers?open={}&msg={}#provider-{}",
+        url_encode(&id),
+        url_encode(&text),
+        url_encode(&id)
+    );
+    Redirect::to(&loc).into_response()
 }
 
 async fn providers_refresh_post(backend: State<Shared>, req: Request<Body>) -> Response {
@@ -14905,7 +16451,10 @@ async fn catalog_options_get(backend: State<Shared>, req: Request<Body>) -> Resp
     let qv = parse_query_pairs(req.uri().query());
     let q = query_get(&qv, "q").unwrap_or("");
     let conn = query_get(&qv, "conn").filter(|s| !s.is_empty());
-    let rows = backend.catalog(q, conn, 50).await;
+    let rows: Vec<Value> = backend.catalog(q, conn, 50).await
+        .into_iter()
+        .filter(|r| r.get("zenRestricted").and_then(Value::as_bool) != Some(true))
+        .collect();
     // §35 pull 1: suggestions exclude explicitly hidden/deprecated models,
     // unless the ref is already assigned in the current config. Honest count
     // line: "X of Y models" when filtered, never "all models".
@@ -15209,13 +16758,14 @@ async fn export_activity(backend: State<Shared>, req: Request<Body>, is_csv: boo
     let g = |k: &str, d: &str| query_get(&q, k).unwrap_or(d).to_string();
     let (_tpl, matched) = build_activity(&backend, req.headers(), &g("tier", "all"), &g("router", "all"), &g("result", "all"), &g("q", ""), false, usize::MAX, 0).await;
     let body_text = if is_csv {
-        let mut s = String::from("time_est,router,tier,model,status,why,overhead_ms,ttft_ms,cost,savings,shadow_estimates\n");
+        let mut s = String::from("time_est,router,tier,model,status,why,overhead_ms,ttft_ms,cost,savings,shadow_estimates,served_model\n");
         for r in &matched {
             let v = decision_to_activity_view(r);
             let row = [
                 v.time, v.router, v.tier_label, v.model, v.status_word, v.why,
                 v.overhead_label, v.ttft_label, v.cost_label, v.savings_label,
                 if v.is_shadow { "yes".to_string() } else { "no".to_string() },
+                v.served_model,
             ].iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(",");
             s.push_str(&row);
             s.push('\n');
@@ -15259,11 +16809,88 @@ async fn savings_partial_get(backend: State<Shared>, req: Request<Body>) -> Resp
     // wording changes cannot break the cut; filter tabs stay put.
     // Review A1: anchor on the stable id only (the rendered section
     // carries extra classes), not a brittle full-tag match.
-    let start = html.find("id=\"savings-live-section\"").unwrap_or(0);
+    // #16: back up from the id to the start of its <section tag, so the
+    // partial never begins with stray text `id="savings-live-section">`.
+    let tag_start = html.find("id=\"savings-live-section\"").unwrap_or(0);
+    let start = html[..tag_start].rfind("<section").unwrap_or(tag_start);
     let end = html.find("<div id=\"savings-live-end\"></div>").map(|i| i + "<div id=\"savings-live-end\"></div>".len()).unwrap_or(html.len());
+    let start = start.min(end);
     let partial = html[start..end].to_string();
     render_cache_put(&cache_key, partial.clone(), now_ms);
     render_html_string(&partial, StatusCode::OK)
+}
+
+#[cfg(test)]
+mod lane_us_tests {
+    use super::*;
+    use serde_json::json;
+
+    // #15: a free-credit grant (fee $0, credit cap) pays only spend beyond
+    // the credit allowance; list, paid and saved all appear on the row.
+    #[test]
+    fn savings_free_credit_grant_counts_list_paid_and_saved() {
+        let summary = json!({
+            "total_requests": 1,
+            "savings": {"requests": 0, "list_known": 0, "baseline_known": 0},
+            "by_provider": [
+                {"key": "el", "requests": 1, "list_usd": 10.0, "list_known": 1, "actual_usd": 10.0, "actual_known": 1, "last_used_ms": 1798300000000i64}
+            ],
+            "subscriptions": [
+                {"conn": "el", "conns": ["el"], "plan": "Free credits", "monthly_price_usd": 0.0, "estimated": false, "period_usd": 0.0, "credit_cap_usd": 100.0}
+            ],
+            "by_model": []
+        });
+        let calc = savings_calc_from_summary(&summary, "7d", "api", &json!({}));
+        let row = calc.sub_by_conn.iter().find(|r| r.0 == "el").expect("credit row");
+        assert_eq!(row.2, Some(10.0), "API list price shown, got {:?}", calc.sub_by_conn);
+        assert_eq!(row.3, Some(0.0), "free credits mean $0 actually paid, got {:?}", calc.sub_by_conn);
+        assert_eq!(calc.sub_api_list_usd, Some(10.0), "headline list counts free-credit usage");
+        assert_eq!(calc.sub_actual_usd, Some(0.0), "headline paid is $0 (not unknown, not list)");
+        assert_eq!(calc.sub_saved_usd, Some(10.0), "saved = list - paid");
+    }
+
+    // #15: credit overage beyond the allowance is billed on top of the fee.
+    #[test]
+    fn savings_credit_plan_bills_only_overage_beyond_cap() {
+        let summary = json!({
+            "by_provider": [
+                {"key": "el", "requests": 1, "list_usd": 10.0, "list_known": 1, "actual_usd": 10.0, "actual_known": 1}
+            ],
+            "subscriptions": [
+                {"conn": "el", "conns": ["el"], "plan": "Free credits", "monthly_price_usd": 0.0, "estimated": false, "period_usd": 0.0, "credit_cap_usd": 4.0}
+            ]
+        });
+        let calc = savings_calc_from_summary(&summary, "7d", "api", &json!({}));
+        let row = calc.sub_by_conn.iter().find(|r| r.0 == "el").expect("credit row");
+        assert_eq!(row.2, Some(10.0), "list kept");
+        assert_eq!(row.3, Some(6.0), "paid = overage 10 - 4 credit cap, got {:?}", calc.sub_by_conn);
+        assert_eq!(calc.sub_saved_usd, Some(4.0), "saved = list - overage");
+    }
+
+    // #15: pay-per-use rows are counted even when list coverage is partial
+    // (+ marker comes from summary), and unknown-price rows stay unknown.
+    #[test]
+    fn savings_pay_per_use_partial_list_counted_unknown_stays_unknown() {
+        let summary = json!({
+            "by_provider": [
+                {"key": "custom-a", "requests": 4, "list_usd": 2.0, "list_known": 2, "actual_usd": 2.0, "actual_known": 4},
+                {"key": "mystery", "requests": 2, "list_usd": null, "list_known": 0, "actual_usd": null, "actual_known": 0}
+            ],
+            "subscriptions": []
+        });
+        let calc = savings_calc_from_summary(&summary, "7d", "api", &json!({}));
+        let ppu = calc.sub_by_conn.iter().find(|r| r.0 == "custom-a").expect("pay-per-use row");
+        assert_eq!(ppu.2, Some(2.0), "partial list sum kept, got {:?}", calc.sub_by_conn);
+        assert_eq!(ppu.3, Some(2.0), "billed kept, got {:?}", calc.sub_by_conn);
+        assert_eq!(calc.sub_api_list_usd, Some(2.0), "partial list counts in headline");
+        assert_eq!(calc.sub_actual_usd, Some(2.0), "pay-per-use billed counts in headline");
+        assert_eq!(calc.sub_saved_usd, Some(0.0), "plain pay-per-use has zero savings");
+        let unknown = calc.sub_by_conn.iter().find(|r| r.0 == "mystery").expect("unknown row");
+        assert_eq!(unknown.2, None, "unknown list stays unknown (never $0.00)");
+        assert_eq!(unknown.3, None, "unknown paid stays unknown");
+        assert!(calc.sub_excluded_conns.contains(&"mystery".to_string()), "unknown conn named as excluded");
+        assert!(!calc.sub_excluded_conns.contains(&"custom-a".to_string()), "partial billable row is counted");
+    }
 }
 
 async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
@@ -15317,11 +16944,49 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
     } else {
         "Auto router totals count only rows that have both prices. Rows without both prices are left out.".to_string()
     };
-    let basis_caption = "At API list prices = usage valued at published API list prices. Really paid (headline) = period plan fees plus billed pay-per-use, counted connections only.".to_string();
+    let basis_caption = "At API list prices = usage valued at published API list prices. Really paid (headline) = period plan fees, billed pay-per-use and credit-plan overage (free credits cover list usage first), counted connections only.".to_string();
+    // #15: partial list coverage is still counted; the list figure carries a
+    // trailing + so it never reads as a complete sum.
+    let mut partial_canon: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(rows) = summary.get("by_provider").and_then(Value::as_array) {
+        for r in rows {
+            let reqs = r.get("requests").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let known = r.get("list_known").and_then(Value::as_i64).unwrap_or(0).max(0);
+            if reqs > 0 && known < reqs {
+                let k = vstr(r, "key");
+                let canon = if k.eq_ignore_ascii_case("claude-headless") { "claude-bridge".to_string() } else { k };
+                partial_canon.insert(canon.to_ascii_lowercase());
+            }
+        }
+    }
+    let sub_line_conns: std::collections::HashMap<String, Vec<String>> = summary
+        .get("subscriptions").and_then(Value::as_array)
+        .map(|a| a.iter().map(|s| {
+            let mut cs: Vec<String> = s.get("conns").and_then(Value::as_array)
+                .map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            if cs.is_empty() { let c = vstr(s, "conn"); if !c.is_empty() { cs.push(c); } }
+            let raw = vstr(s, "conn");
+            let key = if raw.trim().is_empty() { cs.first().cloned().unwrap_or_default() } else { raw };
+            (key.to_ascii_lowercase(), cs)
+        }).collect())
+        .unwrap_or_default();
+    let row_list_partial = |conn: &str| -> bool {
+        let group = sub_line_conns.get(&conn.to_ascii_lowercase()).cloned().unwrap_or_else(|| vec![conn.to_string()]);
+        group.iter().any(|c| {
+            let canon = if c.eq_ignore_ascii_case("claude-headless") { "claude-bridge" } else { c.as_str() };
+            partial_canon.contains(&canon.to_ascii_lowercase())
+        })
+    };
+    let sub_list_partial = calc.sub_by_conn.iter()
+        .any(|(conn, _, api_list, actual, _, _)| api_list.is_some() && actual.is_some() && row_list_partial(conn));
+    let with_partial = |v: Option<f64>, partial: bool| {
+        let s = money2_opt(v);
+        if partial && v.is_some() { format!("{s}+") } else { s }
+    };
     // Subscription headline strings: unknown shows —, never $0.
-    let sub_api_list = money2_opt(calc.sub_api_list_usd);
+    let sub_api_list = with_partial(calc.sub_api_list_usd, sub_list_partial);
     let sub_actual = money2_opt(calc.sub_actual_usd);
-    let sub_saved = money2_opt(calc.sub_saved_usd);
+    let sub_saved = with_partial(calc.sub_saved_usd, sub_list_partial);
     let sub_value = calc.sub_value.map(|v| format!("{v:.1}x")).unwrap_or_else(|| "—".to_string());
     let sub_list_unknown = summary.get("unpriced_requests").and_then(Value::as_i64).unwrap_or(0).max(0);
     let sub_list_unknown_note = if sub_list_unknown > 0 {
@@ -15399,18 +17064,27 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
         .map(|a| a.iter().map(|s| (vstr(s, "conn").to_ascii_lowercase(), s.get("fee_clipped").and_then(Value::as_bool).unwrap_or(false))).collect())
         .unwrap_or_default();
     let by_provider: Vec<SavingsProviderView> = calc.sub_by_conn.iter().map(|(conn, plan, api_list, actual_fee, n, last_ms)| {
-        let label = conn_names_sub.get(conn).cloned()
-            .unwrap_or_else(|| provider_display_name(conn, "", conn));
+        let label = if conn.trim().is_empty() {
+            "No provider (failed)".to_string()
+        } else {
+            conn_names_sub.get(conn).cloned()
+                .unwrap_or_else(|| provider_display_name(conn, "", conn))
+        };
         let saved = match (api_list, actual_fee) { (Some(l), Some(a)) => Some(l - a), _ => None };
         let value = match (api_list, actual_fee) { (Some(l), Some(a)) if *a > 0.0 => Some(*l / *a), _ => None };
         let not_counted = calc.sub_excluded_conns.iter().any(|c| c.eq_ignore_ascii_case(conn));
         let est_mark = sub_est_by_key.get(&conn.to_ascii_lowercase()).copied().unwrap_or(false);
+        let partial_list = api_list.is_some() && row_list_partial(conn);
+        let partial_money = |v: Option<f64>| -> String {
+            let s = money2_opt(v);
+            if partial_list && v.is_some() { format!("{s}+") } else { s }
+        };
         SavingsProviderView {
             provider: label,
             requests: n.to_string(),
-            spent: money2_opt(*api_list),
+            spent: partial_money(*api_list),
             without: "—".to_string(),
-            saved: money2_opt(saved),
+            saved: partial_money(saved),
             actual: money2_opt(*actual_fee),
             actual_est_mark: est_mark,
             last_used_label: est_label_ms(*last_ms),
@@ -15710,8 +17384,49 @@ async fn build_settings_mode(backend: &Shared, headers: &HeaderMap, st: Settings
     let mcp_url = format!("{lan_url}/mcp");
     let mcp_local_url = format!("http://127.0.0.1:{port}/mcp");
 
-    let keys_raw = backend.keys_json().await;
-    let owners = distinct_owners(&keys_raw);
+    let admin_name = backend.admin_username().await;
+    let session_username = backend.session_username(&auth.session_id).await.unwrap_or_default();
+    let is_admin = !auth.auth_enabled || backend.session_is_admin(&auth.session_id).await;
+    // #20: non-admin sessions may only see their own owned keys and never
+    // the create form; unowned/admin keys stay invisible.
+    let show_create = show_create && is_admin;
+    let keys_raw: Vec<Value> = if is_admin {
+        backend.keys_json().await
+    } else {
+        let user = session_username.trim().to_ascii_lowercase();
+        backend.keys_json().await.into_iter().filter(|k| {
+            let owner = vstr(k, "owner").trim().to_ascii_lowercase();
+            !owner.is_empty() && owner == user
+        }).collect()
+    };
+    let users_raw = backend.users_json().await;
+    // #20: owner pick-list is the real accounts (admin + Users page), never
+    // a bare "(none)" placeholder; the signed-in account is pre-selected.
+    let mut owner_options: Vec<OwnerOptionView> = Vec::new();
+    if !admin_name.is_empty() {
+        owner_options.push(OwnerOptionView {
+            name: admin_name.clone(),
+            profile: String::new(),
+            selected: admin_name.eq_ignore_ascii_case(session_username.trim()),
+            is_admin: true,
+        });
+    }
+    for u in &users_raw {
+        let name = vstr(u, "username");
+        if name.is_empty() || owner_options.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        owner_options.push(OwnerOptionView {
+            name: name.clone(),
+            profile: vstr(u, "profile"),
+            selected: name.eq_ignore_ascii_case(session_username.trim()),
+            is_admin: false,
+        });
+    }
+    if !owner_options.is_empty() && !owner_options.iter().any(|o| o.selected) {
+        owner_options[0].selected = true;
+    }
+    let has_owner_options = !owner_options.is_empty();
     // Per-key model picker options (12-28): router names first, then
     // direct models from the catalog page (bounded). Helper-only
     // profiles are never offered (see profile filtering below).
@@ -15848,14 +17563,18 @@ async fn build_settings_mode(backend: &Shared, headers: &HeaderMap, st: Settings
     let mcp_snip = serde_json::to_string_pretty(&mcp_snippet_json(&lan_url)).unwrap_or_default();
     let qr = qr_svg(&lan_url);
 
-    let shell_now = simple_shell("settings", "Settings", &auth, &config, &lan_url, frame390, &st.flash, st.flash_err, json!({}));
+    let mut shell_now = simple_shell("settings", "Settings", &auth, &config, &lan_url, frame390, &st.flash, st.flash_err, json!({}));
+    shell_now.is_admin = is_admin;
+    shell_now.home_href = if is_admin { "/gui/home".to_string() } else { "/gui/api-keys".to_string() };
+    let open_create = keys.is_empty() || !st.key_error.is_empty() || st.return_to == "/gui/api-keys/new";
     let keys_html = KeysPartialTemplate {
         shell: shell_now.clone(),
         keys: keys.clone(),
         has_keys: !keys.is_empty(),
         profiles: profiles.clone(),
         profile_cards: profile_cards.clone(),
-        owners,
+        owner_options: owner_options.clone(),
+        has_owner_options,
         has_new_key,
         new_key_value: new_key_value.clone(),
         new_key_id: new_key_id.clone(),
@@ -15865,11 +17584,13 @@ async fn build_settings_mode(backend: &Shared, headers: &HeaderMap, st: Settings
         mcp_url: mcp_url.clone(),
         mcp_snippet_pretty: mcp_snip.clone(),
         confirm_revoke_id: st.confirm_revoke_id.clone(),
-        return_to: if st.return_to == "/gui/api-keys/new" { "/gui/api-keys/new".to_string() } else if st.return_to == "/gui/api-keys" { "/gui/api-keys".to_string() } else { "/gui/settings".to_string() },
+        return_to: if st.return_to == "/gui/api-keys" || st.return_to == "/gui/api-keys/new" { "/gui/api-keys".to_string() } else { "/gui/settings".to_string() },
         show_create_form: show_create,
+        open_create,
         create_form_token: if show_create { new_create_form_token() } else { String::new() },
         show_profiles_mcp: show_profiles_mcp,
         show_keys_table: show_table,
+        is_admin,
         create_model_options: picker_options.iter().map(|(value, label, is_router)| {
             KeyModelOptionView { value: value.clone(), label: label.clone(), checked: false, is_router: *is_router }
         }).collect(),
@@ -15879,7 +17600,7 @@ async fn build_settings_mode(backend: &Shared, headers: &HeaderMap, st: Settings
         config_revision_field: gui_config_revision(&config),
         password_error: st.password_error,
         password_ok: st.password_ok,
-        admin_username: backend.admin_username().await,
+        admin_username: admin_name,
         has_keys: !keys.is_empty(),
         keys,
         profiles,
@@ -15934,7 +17655,9 @@ async fn api_keys_get(backend: State<Shared>, req: Request<Body>) -> Response {
 }
 
 async fn build_api_keys(backend: &Shared, headers: &HeaderMap, st: SettingsState, frame390: bool) -> ApiKeysTemplate {
-    let s = build_settings_mode(backend, headers, st, frame390, true, false, false).await;
+    // #11: list + create form live on one condensed page (form inside a
+    // collapsed <details>).
+    let s = build_settings_mode(backend, headers, st, frame390, true, true, false).await;
     let mut shell = s.shell.clone();
     shell.page = "api".to_string();
     shell.title = "API keys".to_string();
@@ -15942,7 +17665,8 @@ async fn build_api_keys(backend: &Shared, headers: &HeaderMap, st: SettingsState
 }
 
 async fn build_api_key_new(backend: &Shared, headers: &HeaderMap, st: SettingsState, frame390: bool) -> ApiKeyNewTemplate {
-    let s = build_settings_mode(backend, headers, st, frame390, false, true, false).await;
+    // Alias for deep links: the same API keys page with the create form open.
+    let s = build_settings_mode(backend, headers, st, frame390, true, true, false).await;
     let mut shell = s.shell.clone();
     shell.page = "api".to_string();
     shell.title = "New API key".to_string();
@@ -16021,7 +17745,7 @@ async fn settings_config_post(backend: State<Shared>, req: Request<Body>) -> Res
         return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
     }
     // Judge options live on Decision models now. This form writes ONLY
-    // promptLogging / allowRemoteJev — it must never touch any jev* key.
+    // promptLogging / allowRemoteJev / longLivedPromptCache — never any jev* key.
     let mut doc = backend.config().await;
     if let Some(r) = autosave_stale(&pc, &doc) {
         return r;
@@ -16032,6 +17756,9 @@ async fn settings_config_post(backend: State<Shared>, req: Request<Body>) -> Res
     }
     if advanced_setting_present(&pc.pairs, "allow_remote_jev") {
         doc["duskrouter"]["allowRemoteJev"] = json!(advanced_setting_value(&pc.pairs, "allow_remote_jev"));
+    }
+    if advanced_setting_present(&pc.pairs, "long_lived_prompt_cache") {
+        doc["duskrouter"]["longLivedPromptCache"] = json!(advanced_setting_value(&pc.pairs, "long_lived_prompt_cache"));
     }
     let saved_doc = doc.clone();
     match backend.save_config(doc).await {
@@ -16170,9 +17897,16 @@ fn validated_create_return_to(raw: &str) -> &'static str {
 
 async fn keys_create_post(backend: State<Shared>, req: Request<Body>) -> Response {
     let pc = post_ctx(&backend, req).await;
-    let return_to = validated_create_return_to(pc.field("return_to")).to_string();
+    // #20: both API keys paths land on the one list page (Done -> list).
+    let return_to = match validated_create_return_to(pc.field("return_to")) {
+        "/gui/api-keys/new" => "/gui/api-keys".to_string(),
+        other => other.to_string(),
+    };
     if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
         return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if !backend.session_is_admin(&pc.auth.session_id).await {
+        return gui_error(StatusCode::FORBIDDEN, "Admin access required.");
     }
     // Single-use form token: a refresh/double-submit replay creates nothing
     // and lands on the list with a plain message (key shown exactly once).
@@ -16184,18 +17918,41 @@ async fn keys_create_post(backend: State<Shared>, req: Request<Body>) -> Respons
         "name": pc.field("name"),
         "profile": profile,
     });
-    // Owner pick-list: owner_select picks an existing owner (""/__new__ need
-    // the typed box); legacy direct owner field still accepted.
-    let owner_pick = pc.field("owner_select").trim();
-    let owner_new = pc.field("owner_new").trim();
-    let owner = if owner_pick == "__new__" {
-        owner_new
-    } else if !owner_pick.is_empty() {
+    // #20: owner is a user account (admin or Users page). Missing owner
+    // defaults to the signed-in account; unknown names fail closed.
+    let owner_pick = pc.field("owner_select").trim().to_string();
+    let legacy_owner = pc.field("owner").trim().to_string();
+    let session_user = backend.session_username(&pc.auth.session_id).await.unwrap_or_default();
+    let owner_input = if !owner_pick.is_empty() {
         owner_pick
+    } else if !legacy_owner.is_empty() {
+        legacy_owner
     } else {
-        pc.field("owner").trim()
+        session_user.trim().to_string()
     };
-    if !owner.is_empty() {
+    if !owner_input.is_empty() {
+        let admin_user = backend.admin_username().await;
+        let users = backend.users_json().await;
+        let canonical = if !admin_user.is_empty() && admin_user.eq_ignore_ascii_case(&owner_input) {
+            Some(admin_user)
+        } else {
+            users
+                .iter()
+                .map(|u| vstr(u, "username"))
+                .find(|n| n.eq_ignore_ascii_case(&owner_input))
+        };
+        let Some(owner) = canonical else {
+            let st = SettingsState {
+                key_error: format!("Owner `{owner_input}` is not a user account — pick one from the list."),
+                return_to: return_to.clone(),
+                ..Default::default()
+            };
+            return if return_to == "/gui/api-keys" {
+                render_html(&build_api_keys(&backend, &pc.headers, st, false).await, StatusCode::BAD_REQUEST)
+            } else {
+                render_html(&build_settings(&backend, &pc.headers, st, false).await, StatusCode::BAD_REQUEST)
+            };
+        };
         body["owner"] = json!(owner);
     }
     // Per-key model allowlist (12-28): ticked models/routers from the
@@ -16229,10 +17986,7 @@ async fn keys_create_post(backend: State<Shared>, req: Request<Body>) -> Respons
                 return_to: return_to.clone(),
                 ..Default::default()
             };
-            no_store(if return_to == "/gui/api-keys/new" {
-                let tpl = build_api_key_new(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, StatusCode::OK)
-            } else if return_to == "/gui/api-keys" {
+            no_store(if return_to == "/gui/api-keys" {
                 let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
                 render_html(&tpl, StatusCode::OK)
             } else {
@@ -16242,28 +17996,24 @@ async fn keys_create_post(backend: State<Shared>, req: Request<Body>) -> Respons
         }
         Ok((status, v)) => {
             let st = SettingsState { key_error: api_error_message(&v, status), return_to: return_to.clone(), ..Default::default() };
-            if return_to == "/gui/api-keys/new" {
-                let tpl = build_api_key_new(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
-            } else if return_to == "/gui/api-keys" {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            if return_to == "/gui/api-keys" {
                 let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+                render_html(&tpl, code)
             } else {
                 let tpl = build_settings(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+                render_html(&tpl, code)
             }
         }
         Err(e) => {
             let st = SettingsState { key_error: e.message.clone(), return_to: return_to.clone(), ..Default::default() };
-            if return_to == "/gui/api-keys/new" {
-                let tpl = build_api_key_new(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, e.status())
-            } else if return_to == "/gui/api-keys" {
+            let code = e.status();
+            if return_to == "/gui/api-keys" {
                 let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, e.status())
+                render_html(&tpl, code)
             } else {
                 let tpl = build_settings(&backend, &pc.headers, st, false).await;
-                render_html(&tpl, e.status())
+                render_html(&tpl, code)
             }
         }
     }
@@ -16282,6 +18032,9 @@ async fn keys_models_post(backend: State<Shared>, req: Request<Body>) -> Respons
             return (StatusCode::FORBIDDEN, "{\"ok\":false,\"msg\":\"This form has expired — reload the page and try again.\"}".to_string()).into_response();
         }
         return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if !backend.session_is_admin(&pc.auth.session_id).await {
+        return gui_error(StatusCode::FORBIDDEN, "Admin access required.");
     }
     let id = pc.field("key_id").to_string();
     if id.is_empty() {
@@ -16340,6 +18093,9 @@ async fn keys_revoke_post(backend: State<Shared>, req: Request<Body>) -> Respons
     if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
         return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
     }
+    if !backend.session_is_admin(&pc.auth.session_id).await {
+        return gui_error(StatusCode::FORBIDDEN, "Admin access required.");
+    }
     let id = pc.field("key_id").to_string();
     if id.is_empty() {
         return gui_error(StatusCode::BAD_REQUEST, "key id required");
@@ -16374,6 +18130,232 @@ async fn keys_revoke_post(backend: State<Shared>, req: Request<Body>) -> Respons
                 let tpl = build_settings(&backend, &pc.headers, st, false).await;
                 render_html(&tpl, e.status())
             }
+        }
+    }
+}
+
+/// One row on the admin Users page (never carries a password hash).
+#[derive(Clone)]
+pub struct UserRowView {
+    pub username: String,
+    pub profile: String,
+    pub created: String,
+    pub key_count: usize,
+    pub confirm_delete: bool,
+}
+
+#[derive(Template)]
+#[template(path = "users.html")]
+pub struct UsersTemplate {
+    pub shell: ShellView,
+    pub users: Vec<UserRowView>,
+    pub has_users: bool,
+    pub profiles: Vec<String>,
+    pub error: String,
+    pub notice: String,
+}
+
+async fn build_users(backend: &Shared, headers: &HeaderMap, error: &str, notice: &str, confirm_delete: &str, frame390: bool) -> UsersTemplate {
+    let auth = auth_info(backend, headers).await;
+    let config = backend.config().await;
+    let lan_url = backend.lan_url().await;
+    let keys_raw = backend.keys_json().await;
+    let users_raw = backend.users_json().await;
+    let mut profs: Vec<String> = Vec::new();
+    for p in backend.profiles_json().await {
+        let name = vstr(&p, "name");
+        if name.is_empty() {
+            continue;
+        }
+        let perms: Vec<String> = p.get("permissions").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let prof = crate::keys::Profile {
+            name: name.clone(),
+            permissions: perms,
+            builtin: p.get("builtin").and_then(Value::as_bool).unwrap_or(false),
+        };
+        if !crate::keys::is_helper_only_profile(&prof) && !profs.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+            profs.push(name);
+        }
+    }
+    for bp in crate::keys::builtin_profiles() {
+        if !profs.iter().any(|x| x.eq_ignore_ascii_case(&bp.name)) {
+            profs.push(bp.name);
+        }
+    }
+    let users: Vec<UserRowView> = users_raw.iter().map(|u| {
+        let name = vstr(u, "username");
+        let key_count = keys_raw.iter().filter(|k| vstr(k, "owner").eq_ignore_ascii_case(&name)).count();
+        let created_ms = u.get("created").and_then(Value::as_i64).unwrap_or(0);
+        let profile = vstr(u, "profile");
+        UserRowView {
+            username: name.clone(),
+            profile: if profile.is_empty() { "Chat".to_string() } else { profile },
+            created: est_label(created_ms),
+            key_count,
+            confirm_delete: !confirm_delete.is_empty() && confirm_delete.eq_ignore_ascii_case(&name),
+        }
+    }).collect();
+    let shell = simple_shell("users", "Users", &auth, &config, &lan_url, frame390, "", false, json!({}));
+    UsersTemplate {
+        shell,
+        has_users: !users.is_empty(),
+        users,
+        profiles: profs,
+        error: error.to_string(),
+        notice: notice.to_string(),
+    }
+}
+
+/// Users management is admin-only: unauthed -> login redirect (page) or
+/// 403 (form posts); non-admin sessions always get 403.
+async fn users_admin_gate(backend: &Shared, auth: &AuthInfo) -> Option<Response> {
+    if !auth.auth_enabled {
+        return None;
+    }
+    if !auth.authed {
+        return Some(gui_error(StatusCode::FORBIDDEN, "Sign in as the admin account to manage users."));
+    }
+    if !backend.session_is_admin(&auth.session_id).await {
+        return Some(gui_error(StatusCode::FORBIDDEN, "Admin access required."));
+    }
+    None
+}
+
+async fn users_get(backend: State<Shared>, req: Request<Body>) -> Response {
+    let auth = auth_info(&backend, req.headers()).await;
+    if let Some(r) = guard_page(auth.auth_enabled, auth.authed, req.uri()) {
+        return r;
+    }
+    if let Some(r) = users_admin_gate(&backend, &auth).await {
+        return r;
+    }
+    let q = parse_query_pairs(req.uri().query());
+    let flash = query_get(&q, "msg").unwrap_or("").to_string();
+    let tpl = build_users(&backend, req.headers(), "", &flash, "", frame390_from_q(&q)).await;
+    render_html(&tpl, StatusCode::OK)
+}
+
+async fn users_create_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if let Some(r) = users_admin_gate(&backend, &pc.auth).await {
+        return r;
+    }
+    let username = pc.field("username").trim().to_string();
+    let password = pc.field("password").to_string();
+    let profile = pc.field("profile").to_string();
+    match backend.users_create(&username, &password, &profile).await {
+        Ok(()) => Redirect::to(&format!("/gui/users?msg={}", url_encode(&format!("User {username} created.")))).into_response(),
+        Err(e) => {
+            let tpl = build_users(&backend, &pc.headers, &e.message, "", "", false).await;
+            render_html(&tpl, e.status())
+        }
+    }
+}
+
+async fn users_set_password_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if let Some(r) = users_admin_gate(&backend, &pc.auth).await {
+        return r;
+    }
+    let username = pc.field("username").trim().to_string();
+    let password = pc.field("password").to_string();
+    match backend.users_set_password(&username, &password).await {
+        Ok(()) => Redirect::to(&format!("/gui/users?msg={}", url_encode(&format!("Password updated for {username}.")))).into_response(),
+        Err(e) => {
+            let tpl = build_users(&backend, &pc.headers, &e.message, "", "", false).await;
+            render_html(&tpl, e.status())
+        }
+    }
+}
+
+async fn users_set_profile_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if let Some(r) = users_admin_gate(&backend, &pc.auth).await {
+        return r;
+    }
+    let username = pc.field("username").trim().to_string();
+    let profile = pc.field("profile").to_string();
+    match backend.users_set_profile(&username, &profile).await {
+        Ok(()) => Redirect::to(&format!("/gui/users?msg={}", url_encode(&format!("Profile updated for {username}.")))).into_response(),
+        Err(e) => {
+            let tpl = build_users(&backend, &pc.headers, &e.message, "", "", false).await;
+            render_html(&tpl, e.status())
+        }
+    }
+}
+
+async fn users_delete_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if let Some(r) = users_admin_gate(&backend, &pc.auth).await {
+        return r;
+    }
+    let username = pc.field("username").trim().to_string();
+    if username.is_empty() {
+        return gui_error(StatusCode::BAD_REQUEST, "username required");
+    }
+    if pc.field("confirm") != "1" {
+        let notice = format!("Click Confirm delete to remove user {username}.");
+        let tpl = build_users(&backend, &pc.headers, "", &notice, &username, false).await;
+        return render_html(&tpl, StatusCode::OK);
+    }
+    match backend.users_delete(&username).await {
+        Ok(()) => Redirect::to(&format!("/gui/users?msg={}", url_encode(&format!("User {username} deleted.")))).into_response(),
+        Err(e) => {
+            let tpl = build_users(&backend, &pc.headers, &e.message, "", "", false).await;
+            render_html(&tpl, e.status())
+        }
+    }
+}
+
+/// POST /gui/login: signs in the built-in admin or an `auth_users` account.
+/// Same origin check, next handling and throttle as the admin-only login;
+/// non-admin sessions land on the read-only API keys page.
+async fn users_login_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let next_q = parse_query_pairs(req.uri().query());
+    let pc = post_ctx(&backend, req).await;
+    if !origin_ok(&pc.headers) {
+        return gui_error(StatusCode::FORBIDDEN, "Origin does not match Host");
+    }
+    let next_raw = form_get(&pc.pairs, "next").or_else(|| query_get(&next_q, "next")).unwrap_or("/gui/home");
+    let mut next = if is_safe_next(next_raw) { next_raw } else { "/gui/home" };
+    let username = pc.field("username").to_string();
+    let password = pc.field("password").to_string();
+    let client = client_id_for_ctx(&pc);
+    let old_session_id = crate::auth::cookie_value(&pc.headers, crate::auth::SESSION_COOKIE);
+    match backend.login_with_identity(&username, &password, &client, old_session_id.as_deref()).await {
+        Ok(out) => {
+            if next == "/gui/home" && backend.auth_enabled().await && !backend.session_is_admin(&out.session_id).await {
+                next = "/gui/api-keys";
+            }
+            redirect_with_cookies(next, &out.session_id, &out.csrf, pc.secure)
+        }
+        Err(e) => {
+            let tpl = LoginTemplate {
+                shell: {
+                    let mut s = simple_shell("login", "Sign in", &pc.auth, &json!({}), &format!("http://127.0.0.1:{DEFAULT_PORT}"), false, &e.message, true, json!({}));
+                    s.flash = String::new();
+                    s.flash_is_error = false;
+                    s
+                },
+                error: e.message.clone(),
+                next: next.to_string(),
+                show_bootstrap: backend.needs_setup().await,
+            };
+            render_html(&tpl, e.status())
         }
     }
 }
@@ -16590,7 +18572,17 @@ async fn gui_auth_mw(
     }
     let auth = auth_info(&backend, req.headers()).await;
     if auth.authed {
-        return next.run(req).await;
+        if backend.session_is_admin(&auth.session_id).await {
+            return next.run(req).await;
+        }
+        // Non-admin user session: read-only API keys page + sign-out only.
+        let user_ok = (matches!(req.method(), &Method::GET | &Method::HEAD)
+            && matches!(path.as_str(), "/gui/api-keys" | "/gui/api-keys/new"))
+            || (req.method() == Method::POST && path == "/gui/logout");
+        if user_ok {
+            return next.run(req).await;
+        }
+        return gui_error(StatusCode::FORBIDDEN, "Admin access required.");
     }
     // Signed out: never serve content. Browser page navigations get the
     // friendly login redirect (the login page shows bootstrap when the
@@ -16618,6 +18610,7 @@ async fn gui_auth_mw(
                 | "/gui/savings"
                 | "/gui/api-keys"
                 | "/gui/api-keys/new"
+                | "/gui/users"
                 | "/gui/settings"
                 | "/gui/dynamic-weighting"
         );
@@ -16667,7 +18660,7 @@ pub fn gui_router_with_backend(backend: Arc<dyn GuiBackend>) -> Router {
         .route("/", get(gui_index))
         .route("/gui", get(gui_index))
         .route("/gui/", get(gui_index))
-        .route("/gui/login", get(login_page).post(login_post))
+        .route("/gui/login", get(login_page).post(users_login_post))
         .route("/gui/bootstrap", post(bootstrap_post))
         .route("/gui/logout", post(logout_post))
         .route("/gui/wizard", get(wizard_get))
@@ -16709,6 +18702,10 @@ pub fn gui_router_with_backend(backend: Arc<dyn GuiBackend>) -> Router {
         .route("/gui/savings/partial", get(savings_partial_get))
         .route("/gui/api-keys", get(api_keys_get))
         .route("/gui/api-keys/new", get(api_key_new_get))
+        .route("/gui/users", get(users_get).post(users_create_post))
+        .route("/gui/users/delete", post(users_delete_post))
+        .route("/gui/users/password", post(users_set_password_post))
+        .route("/gui/users/profile", post(users_set_profile_post))
         .route("/gui/settings", get(settings_get))
         .route("/gui/settings/password", post(settings_password_post))
         .route("/gui/settings/config", post(settings_config_post))
@@ -17120,9 +19117,8 @@ mod tests {
         let empty_opts = picker_options(&[], "", false);
         assert!(empty_opts.iter().any(|o| o.value == MODEL_NONE && o.selected),
             "empty catalog: blank placeholder selected (saves nothing): {empty_opts:?}");
-        assert!(!empty_opts.iter().any(|o| o.value == MODEL_CUSTOM && o.selected),
-            "empty catalog: custom sentinel must not be pre-selected: {empty_opts:?}");
-        assert!(empty_opts.iter().any(|o| o.value == MODEL_CUSTOM), "custom sentinel still offered: {empty_opts:?}");
+        assert!(!empty_opts.iter().any(|o| o.value == MODEL_CUSTOM),
+            "#23: custom sentinel no longer offered: {empty_opts:?}");
         let pairs = vec![
             ("line.SIMPLE.0".to_string(), MODEL_CUSTOM.to_string()),
             ("line.SIMPLE.1".to_string(), MODEL_NONE.to_string()),
@@ -17138,10 +19134,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn customcell_typed_model_saves_js_on_and_off_nothing_else_changes() {
-        // B1: typed custom model must store via the customcell button
-        // (autosave/JS on) and a plain no-JS save (JS off), replacing only
-        // that cell; bulk config comparison proves nothing else changes.
+    async fn tier_picker_no_custom_and_effort_select_saves_and_clears() {
+        // #23/#21: no custom option; effort select writes/clears #effort.
         let (_dir, state) = authed_state();
         state.set_config_value(json!({
             "auto": {"mode": "shadow", "routers": {"r1": {
@@ -17153,78 +19147,136 @@ mod tests {
         let client = test_client();
         let (sid, csrf) = login_form(&client, &base).await;
         let cookie = session_header(&sid, &csrf);
-        let enc = |s: &str| url_encode(s);
         let head = format!("_csrf={csrf}&router_key=r1&mode=shadow&rule=choice&name=R1&conn_form_present=1");
-        let post = |body: String, autosave: bool| {
+        let page = client.get(format!("{base}/gui/routers?router=r1"))
+            .header("cookie", &cookie).send().await.unwrap();
+        let html = page.text().await.unwrap();
+        assert!(!html.contains("__custom__") && !html.contains("Add custom model"), "tier picker has no custom option");
+        assert!(html.contains("name=\"effort_SIMPLE_0_0\""), "tier cell effort select rendered");
+        let body = format!(
+            "{head}&op=save&line.SIMPLE.0=prov%2Fa-model&effort_SIMPLE_0_0=high&line.COMPLEX.0=prov%2Fkeep-model&cell_custom_SIMPLE_0_0=fakeprov%2Fmodel-custom-xyz"
+        );
+        let resp = client.post(format!("{base}/gui/routers/save"))
+            .header("cookie", &cookie).header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "effort autosave saves");
+        resp.text().await.unwrap();
+        let after = (*state.config_value()).clone();
+        assert_eq!(after["auto"]["routers"]["r1"]["tiers"]["SIMPLE"], json!(["prov/a-model#high"]),
+            "effort attached, stale custom post dropped: {after}");
+        let clear = format!("{head}&op=save&line.SIMPLE.0=prov%2Fa-model%23high&effort_SIMPLE_0_0=&line.COMPLEX.0=prov%2Fkeep-model");
+        let resp = client.post(format!("{base}/gui/routers/save"))
+            .header("cookie", &cookie).header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(clear).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "explicit Default clears effort");
+        resp.text().await.unwrap();
+        assert_eq!((*state.config_value())["auto"]["routers"]["r1"]["tiers"]["SIMPLE"], json!(["prov/a-model"]),
+            "Default cleared the preserved #high variant");
+    }
+
+    #[tokio::test]
+    async fn save_heals_unique_bare_declared_model_and_rejects_unknown() {
+        // #24c: a bare id declared on exactly one connection heals to a
+        // qualified ref (keeping #effort); unknown bare text is rejected.
+        let (_dir, state) = authed_state();
+        state.set_config_value(json!({
+            "duskrouter": {"connections": {"swift-(local)": {"type": "custom", "models": ["qwen4-35b-a3b-ud-iq3-xxs"]}}},
+            "auto": {"mode": "shadow", "routers": {"r1": {
+                "name": "R1", "mode": "shadow",
+                "tiers": {"SIMPLE": ["qwen4-35b-a3b-ud-iq3-xxs"]}
+            }}}
+        }));
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let head = format!("_csrf={csrf}&router_key=r1&mode=shadow&rule=choice&name=R1&conn_form_present=1");
+        let body = format!("{head}&op=save&line.SIMPLE.0=qwen4-35b-a3b-ud-iq3-xxs&effort_SIMPLE_0_0=xhigh");
+        let resp = client.post(format!("{base}/gui/routers/save"))
+            .header("cookie", &cookie).header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "unique declared bare model heals");
+        resp.text().await.unwrap();
+        assert_eq!((*state.config_value())["auto"]["routers"]["r1"]["tiers"]["SIMPLE"],
+            json!(["swift-(local)/qwen4-35b-a3b-ud-iq3-xxs#xhigh"]), "healed ref preserves effort");
+        let bad = format!("{head}&op=save&line.SIMPLE.0=nonesuch-model");
+        let resp = client.post(format!("{base}/gui/routers/save"))
+            .header("cookie", &cookie).header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(bad).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+        let txt = resp.text().await.unwrap();
+        assert!(txt.contains("needs a provider"), "unknown bare error stays clean: {txt}");
+    }
+
+    #[tokio::test]
+    async fn zdr_only_checkbox_persists_per_router_and_survives_autosave() {
+        // #1: named ZDR checkbox autosaves to duskrouter.routers.<key>.zdrOnly.
+        let (_dir, state) = authed_state();
+        state.set_config_value(json!({
+            "auto": {"mode": "shadow", "routers": {
+                "r1": {"name": "R1", "mode": "shadow", "tiers": {"SIMPLE": ["prov/a"]}},
+                "r2": {"name": "R2", "mode": "shadow", "tiers": {"SIMPLE": ["prov/b"]}}
+            }}
+        }));
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let post = |body: String| {
             let client = client.clone();
             let cookie = cookie.clone();
             let base = base.clone();
             async move {
-                let mut req = client.post(format!("{base}/gui/routers/save"))
-                    .header("cookie", &cookie)
-                    .header("content-type", "application/x-www-form-urlencoded");
-                if autosave {
-                    req = req.header("x-autosave", "1");
-                }
-                req.body(body).send().await.unwrap()
+                client.post(format!("{base}/gui/routers/save"))
+                    .header("cookie", &cookie).header("x-autosave", "1")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(body).send().await.unwrap()
             }
         };
-        // JS on: "Add custom model" button posts typed entry + __custom__ pick.
-        let before = (*state.config_value()).clone();
-        let body = format!(
-            "{head}&op=customcell:SIMPLE:0:0&line.SIMPLE.0={}&line.COMPLEX.0=prov%2Fkeep-model&cell_custom_SIMPLE_0_0=fakeprov%2Fmodel-custom-xyz",
-            enc(MODEL_CUSTOM)
-        );
-        let resp = post(body, true).await;
-        assert_eq!(resp.status().as_u16(), 200, "customcell autosave saves");
+        let head = format!("_csrf={csrf}&router_key=r1&mode=shadow&rule=choice&name=R1&conn_form_present=1&zdr_form_present=1&line.SIMPLE.0=prov%2Fa");
+        let resp = post(format!("{head}&zdr_only=1")).await;
+        assert_eq!(resp.status().as_u16(), 200);
         resp.text().await.unwrap();
-        let after = (*state.config_value()).clone();
-        assert_eq!(after["auto"]["routers"]["r1"]["tiers"]["SIMPLE"], json!(["fakeprov/model-custom-xyz"]),
-            "typed custom model stored (JS on): {after}");
-        // Normal save materialization adds MEDIUM/REASONING tiers + rule/
-        // shareGroups/duskrouter extras; assert tier-only diff instead of
-        // whole-doc equality (that's the B1 "nothing else in tier" bar).
-        assert_eq!(after["auto"]["routers"]["r1"]["tiers"]["COMPLEX"], before["auto"]["routers"]["r1"]["tiers"]["COMPLEX"],
-            "untouched tier unchanged (JS on): {after} vs {before}");
-        assert_eq!(after["auto"]["routers"]["r1"]["tiers"]["MEDIUM"], json!([]), "unposted tier materializes empty, nothing invented (JS on)");
-        assert!(!after.to_string().contains("__custom__") && !after.to_string().contains("__none__"),
-            "no picker sentinel saved (JS on): {after}");
+        let cfg = (*state.config_value()).clone();
+        assert_eq!(cfg["duskrouter"]["routers"]["r1"]["zdrOnly"], json!(true));
+        assert!(cfg["duskrouter"]["routers"]["r2"].get("zdrOnly").is_none(), "r2 unaffected");
+        let html = client.get(format!("{base}/gui/routers?router=r1"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("name=\"zdr_only\" value=\"1\" data-zdr-only aria-label=\"ZDR/private only\" checked"), "checked rendered: {html}");
+        let html2 = client.get(format!("{base}/gui/routers?router=r2"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(!html2.contains("ZDR/private only\" checked"), "r2 stays unchecked");
+        let resp = post(head.clone()).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.text().await.unwrap();
+        assert_eq!((*state.config_value())["duskrouter"]["routers"]["r1"]["zdrOnly"], json!(false), "unchecked clears");
+        let no_marker = head.replace("&zdr_form_present=1", "");
+        let resp = post(no_marker).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.text().await.unwrap();
+        assert_eq!((*state.config_value())["duskrouter"]["routers"]["r1"]["zdrOnly"], json!(false), "no marker preserves");
+    }
 
-        // JS off: plain form save (no autosave header), blank typed box
-        // replaced the pick; untouched tier untouched.
-        let before2 = (*state.config_value()).clone();
-        let body = format!(
-            "{head}&op=save&line.SIMPLE.0={}&line.COMPLEX.0=prov%2Fkeep-model&cell_custom_SIMPLE_0_0=fakeprov%2Fmodel-custom-two",
-            enc(MODEL_CUSTOM)
-        );
-        let resp = post(body, false).await;
-        assert_eq!(resp.status().as_u16(), 303, "plain JS-off save redirects");
-        resp.text().await.unwrap();
-        let after2 = (*state.config_value()).clone();
-        assert_eq!(after2["auto"]["routers"]["r1"]["tiers"]["SIMPLE"], json!(["fakeprov/model-custom-two"]),
-            "typed custom model stored (JS off): {after2}");
-        assert_eq!(after2["auto"]["routers"]["r1"]["tiers"]["COMPLEX"], before2["auto"]["routers"]["r1"]["tiers"]["COMPLEX"],
-            "untouched tier unchanged (JS off): {after2} vs {before2}");
-        assert!(!after2.to_string().contains("__custom__") && !after2.to_string().contains("__none__"),
-            "no picker sentinel saved (JS off): {after2}");
-
-        // Blank picker untouched on a plain save stores nothing extra.
-        let before3 = (*state.config_value()).clone();
-        let body = format!(
-            "{head}&op=save&line.SIMPLE.0=__none__&line.COMPLEX.0=prov%2Fkeep-model"
-        );
-        let resp = post(body, false).await;
-        assert_eq!(resp.status().as_u16(), 303, "blank save redirects");
-        resp.text().await.unwrap();
-        let after3 = (*state.config_value()).clone();
-        // Blank placeholder posts __none__ for SIMPLE: that cell stores
-        // nothing (tier empties), every other tier byte-identical.
-        assert_eq!(after3["auto"]["routers"]["r1"]["tiers"]["SIMPLE"], json!([]),
-            "blank placeholder saves nothing for that cell (JS off): {after3}");
-        assert_eq!(after3["auto"]["routers"]["r1"]["tiers"]["COMPLEX"], before3["auto"]["routers"]["r1"]["tiers"]["COMPLEX"],
-            "untouched tier unchanged on blank save: {after3} vs {before3}");
-        assert!(!after3.to_string().contains("__none__") && !after3.to_string().contains("__custom__"),
-            "no picker sentinel saved (blank): {after3}");
+    #[tokio::test]
+    async fn routers_page_renders_usage_cost_preview() {
+        // #22: server-rendered likely-usage order block appears on the page.
+        let (_dir, state) = authed_state();
+        state.set_config_value(json!({
+            "duskrouter": {"connections": {"opencode-go": {"type": "opencode-go"}}},
+            "auto": {"mode": "shadow", "tiers": {"SIMPLE": ["opencode-go/alpha-model"], "COMPLEX": ["opencode-go/beta-model"]}}
+        }));
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let html = client.get(format!("{base}/gui/routers"))
+            .header("cookie", &session_header(&sid, ""))
+            .send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("Usage &amp; cost order preview"), "preview rendered");
+        assert!(html.contains("usage-preview-list") && html.contains("#1"), "ordered rungs rendered");
     }
 
     #[tokio::test]
@@ -18094,13 +20146,18 @@ async fn decision_tab_renders_active_judge_and_questions() {
             "judge pick form rendered on Decision models page"
         );
         assert!(
-            body.contains("name=\"judge_provider\""),
-            "provider dropdown present"
+            !body.contains("name=\"judge_provider\""),
+            "#4: judge provider dropdown removed"
+        );
+        assert!(
+            body.contains("name=\"judge_zdr_only\""),
+            "#4: judge ZDR checkbox present"
         );
         assert!(
             body.contains("name=\"judge_model\""),
             "model dropdown present"
         );
+        assert!(!body.contains("data-fallback-reasoning"), "#27: no reasoning picker on fallbacks");
         assert!(
             body.contains("data-judge-options")
                 || body.contains("fixture-active-model"),
@@ -18124,7 +20181,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
             .post(format!("{base}/gui/models/judge-pick"))
             .header("x-autosave", "1")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body("_csrf=&judge_provider=custom&judge_model=unoffered-model-xyz&jevTimeoutMs=2000&jevMaxInFlight=4")
+            .body("_csrf=&judge_model=unoffered-model-xyz&jevTimeoutMs=2000&jevMaxInFlight=4")
             .send()
             .await
             .unwrap();
@@ -18138,7 +20195,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
             .post(format!("{base}/gui/models/judge-pick"))
             .header("x-autosave", "1")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body("_csrf=&judge_provider=custom&judge_model=fixture-active-model&jevTimeoutMs=2000&jevMaxInFlight=4")
+            .body("_csrf=&judge_model=fixture-active-model&jevTimeoutMs=2000&jevMaxInFlight=4")
             .send()
             .await
             .unwrap();
@@ -18161,6 +20218,44 @@ async fn decision_tab_renders_active_judge_and_questions() {
             saved.pointer("/duskrouter/jevUrl").and_then(Value::as_str),
             Some("http://127.0.0.1:9/v1/systemone"),
             "endpoint derived/kept from the chosen provider, never typed here"
+        );
+        // #4: judge ZDR checkbox persists and re-renders checked.
+        {
+            let mut guard = fake.saved.lock().unwrap();
+            *guard = None;
+        }
+        let zdr_on = client
+            .post(format!("{base}/gui/models/judge-pick"))
+            .header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("_csrf=&judge_zdr_only=0&judge_zdr_only=1&judge_model=fixture-active-model&jevTimeoutMs=2000&jevMaxInFlight=4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zdr_on.status().as_u16(), 200, "judge ZDR on saves");
+        zdr_on.text().await.unwrap();
+        assert_eq!(
+            fake.saved.lock().unwrap().as_ref().and_then(|d| d.pointer("/duskrouter/judgeZdrOnly")),
+            Some(&json!(true)),
+            "judgeZdrOnly persisted true"
+        );
+        fake.config.lock().unwrap()["duskrouter"]["judgeZdrOnly"] = json!(true);
+        let body = client.get(format!("{base}/gui/routers?tab=decisions")).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("name=\"judge_zdr_only\" value=\"1\" data-zdr-only aria-label=\"ZDR/private only\" checked"), "checked rendered");
+        let zdr_off = client
+            .post(format!("{base}/gui/models/judge-pick"))
+            .header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("_csrf=&judge_zdr_only=0&judge_model=fixture-active-model&jevTimeoutMs=2000&jevMaxInFlight=4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zdr_off.status().as_u16(), 200, "judge ZDR off saves");
+        zdr_off.text().await.unwrap();
+        assert_eq!(
+            fake.saved.lock().unwrap().as_ref().and_then(|d| d.pointer("/duskrouter/judgeZdrOnly")),
+            Some(&json!(false)),
+            "hidden 0 sentinel clears judgeZdrOnly"
         );
     }
 
@@ -18242,6 +20337,9 @@ async fn decision_tab_renders_active_judge_and_questions() {
             cfg["duskrouter"]["jevProvider"] = json!("openrouter");
             cfg["duskrouter"]["jevUrl"] = json!(crate::jev::DEFAULT_OPENROUTER_JEV_URL);
             cfg["duskrouter"]["jevModel"] = json!(crate::jev::DEFAULT_OPENROUTER_JEV_MODEL);
+            cfg["duskrouter"]["jevFallbacks"] = json!([
+                {"provider": "local-judge", "model": "local-shim-judge", "name": "Local shim"}
+            ]);
             *fake.config.lock().unwrap() = cfg;
         }
         let base = spawn_decision_fake(fake.clone()).await;
@@ -18269,17 +20367,14 @@ async fn decision_tab_renders_active_judge_and_questions() {
             Some(crate::jev::DEFAULT_OPENROUTER_JEV_URL),
             "openrouter pick keeps canonical URL"
         );
-        // Local (shim) pick keeping the stored model (the stored-model
-        // fallback in the handler): the fake listings offer nothing, but
-        // the stored model is always offered — the endpoint fix, not the
-        // model check, is what this sub-test exercises.
+        // Local (shim) pick: #4 derives the provider kind from the chosen
+        // model's listing row, so post the shim-offered fallback model.
         let shim_pick = client
             .post(format!("{base}/gui/models/judge-pick"))
             .header("x-autosave", "1")
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!(
-                "_csrf=&judge_provider=shim&judge_model={}&jev_timeout_ms=2000&jev_max_in_flight=4&judge_custom_url={}",
-                crate::jev::DEFAULT_OPENROUTER_JEV_MODEL,
+                "_csrf=&judge_provider=shim&judge_model=local-shim-judge&jev_timeout_ms=2000&jev_max_in_flight=4&judge_custom_url={}",
                 crate::jev::DEFAULT_OPENROUTER_JEV_URL
             ))
             .send()
@@ -18290,6 +20385,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(shim_status, 200, "local shim pick: {shim_body}");
         let saved_shim = fake.saved.lock().unwrap().clone().expect("shim pick saved");
         assert_eq!(saved_shim.pointer("/duskrouter/jevProvider").and_then(Value::as_str), Some("shim"));
+        assert_eq!(saved_shim.pointer("/duskrouter/jevModel").and_then(Value::as_str), Some("local-shim-judge"));
         assert_eq!(
             saved_shim.pointer("/duskrouter/jevUrl").and_then(Value::as_str),
             Some(crate::jev::DEFAULT_JEV_URL),
@@ -18313,6 +20409,9 @@ async fn decision_tab_renders_active_judge_and_questions() {
             cfg["duskrouter"]["jevProvider"] = json!("openrouter");
             cfg["duskrouter"]["jevUrl"] = json!(crate::jev::DEFAULT_OPENROUTER_JEV_URL);
             cfg["duskrouter"]["jevModel"] = json!(crate::jev::DEFAULT_OPENROUTER_JEV_MODEL);
+            cfg["duskrouter"]["jevFallbacks"] = json!([
+                {"provider": "local-judge", "model": "local-shim-judge", "name": "Local shim"}
+            ]);
             *fake.config.lock().unwrap() = cfg;
         }
         let base = spawn_decision_fake(fake.clone()).await;
@@ -18322,8 +20421,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
             .header("x-autosave", "1")
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!(
-                "_csrf=&judge_provider=shim&judge_model={}&jev_timeout_ms=2000&jev_max_in_flight=4&judge_custom_url={}",
-                crate::jev::DEFAULT_OPENROUTER_JEV_MODEL,
+                "_csrf=&judge_provider=shim&judge_model=local-shim-judge&jev_timeout_ms=2000&jev_max_in_flight=4&judge_custom_url={}",
                 crate::jev::DEFAULT_OPENROUTER_JEV_URL
             ))
             .send()
@@ -18348,8 +20446,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
             .header("x-autosave", "1")
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!(
-                "_csrf=&judge_provider=shim&judge_model={}&jev_timeout_ms=2000&jev_max_in_flight=4&judge_custom_url={}",
-                crate::jev::DEFAULT_OPENROUTER_JEV_MODEL,
+                "_csrf=&judge_provider=shim&judge_model=local-shim-judge&jev_timeout_ms=2000&jev_max_in_flight=4&judge_custom_url={}",
                 crate::jev::DEFAULT_JEV_URL
             ))
             .send()
@@ -18384,8 +20481,8 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(
             saved.pointer("/duskrouter/jevFallbacks").cloned(),
             Some(json!([
-                {"provider": "openrouter", "model": "org/fb-a", "name": "First fallback", "reasoning": ""},
-                {"provider": "local-judge", "model": "local-fb", "name": "", "reasoning": ""}
+                {"provider": "openrouter", "model": "org/fb-a", "name": "First fallback"},
+                {"provider": "local-judge", "model": "local-fb", "name": ""}
             ])),
             "normalized jevFallbacks persisted in order"
         );
@@ -18544,7 +20641,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
         let saved = fake.saved.lock().unwrap().clone().expect("saved");
         assert_eq!(
             saved.pointer("/duskrouter/jevFallbacks").cloned(),
-            Some(json!([{"provider": "openrouter", "model": "org/fb-a", "name": "", "reasoning": ""}])),
+            Some(json!([{"provider": "openrouter", "model": "org/fb-a", "name": ""}])),
             "name-less entry normalized with empty name"
         );
     }
@@ -18991,6 +21088,46 @@ async fn decision_tab_renders_active_judge_and_questions() {
         let v2 = catalog_row_view(&row2);
         assert_eq!(v2.get("audioKind").and_then(Value::as_str), Some("transcription"), "audioKind carried for per-card options");
         assert_eq!(v2.get("supportsAudio"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn catalog_row_view_carries_document_and_video() {
+        let mut row = crate::store::CatalogRow {
+            conn: "openrouter".to_string(),
+            model: "acme/multimodal".to_string(),
+            context_window: Some(200_000),
+            max_output_tokens: Some(8192),
+            supports_vision: Some(true),
+            supports_document: Some(true),
+            supports_audio: Some(false),
+            supports_video: Some(true),
+            supports_tools: Some(true),
+            supports_reasoning: Some(false),
+            supports_prompt_caching: Some(false),
+            supports_effort_param: None,
+            dialect: Some("chat".to_string()),
+            opencode_only: false,
+            input_per_m: Some(1.0),
+            output_per_m: Some(2.0),
+            cached_input_per_m: None,
+            cache_write_per_m: None,
+            price_steps_json: None,
+            step_inherited: false,
+            tags_json: None,
+            caps_extra_json: Some(r#"{"api":"chat-completions"}"#.to_string()),
+            updated_ms: Some(1),
+        };
+        let v = catalog_row_view(&row);
+        assert_eq!(v.get("supportsDocument"), Some(&Value::Bool(true)), "supportsDocument carried");
+        assert_eq!(v.get("supportsVideo"), Some(&Value::Bool(true)), "supportsVideo carried");
+        assert!(caps_fmt(&v).contains("document") && caps_fmt(&v).contains("video"), "caps_fmt shows document/video: {}", caps_fmt(&v));
+        let entry = catalog_entry_to_view(&v, "", false, "").expect("catalog entry view");
+        assert!(entry.caps_label.contains("document") && entry.caps_label.contains("video"), "Models caps show document/video: {}", entry.caps_label);
+        row.supports_document = None;
+        row.supports_video = Some(false);
+        let off = catalog_row_view(&row);
+        assert_eq!(off.get("supportsDocument"), Some(&Value::Null), "None carried as null");
+        assert_eq!(off.get("supportsVideo"), Some(&Value::Bool(false)), "false carried");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19911,7 +22048,7 @@ fn gui_invalid_typed_text_visible_and_save_refused() {
         let opts = picker_options(&rows, "prov/current-model", true);
         assert!(opts.iter().any(|o| o.value == "prov/current-model" && o.selected), "{opts:?}");
         assert_eq!(opts.iter().filter(|o| o.value == "prov/a-model").count(), 1, "{opts:?}");
-        assert!(opts.iter().any(|o| o.value == "__custom__" && o.kind == "custom"), "{opts:?}");
+        assert!(!opts.iter().any(|o| o.value == "__custom__"), "#23: custom sentinel removed: {opts:?}");
         let blank = picker_options(&rows, "", true);
         assert!(blank.iter().any(|o| o.value == "__none__" && o.selected), "{blank:?}");
         let _ = blank;
@@ -19930,7 +22067,9 @@ fn gui_invalid_typed_text_visible_and_save_refused() {
         assert!(zopts.iter().any(|o| o.value == "prov/priv-model" && o.zdr_private), "catalog private flagged: {zopts:?}");
         assert!(zopts.iter().any(|o| o.value == "prov/pub-model" && !o.zdr_private), "catalog public unflagged: {zopts:?}");
         assert!(zopts.iter().all(|o| o.value != "__none__" || !o.zdr_private), "blank sentinel never private: {zopts:?}");
-        assert!(zopts.iter().all(|o| o.value != "__custom__" || !o.zdr_private), "custom sentinel never private: {zopts:?}");
+        assert!(!zopts.iter().any(|o| o.value == "__custom__"), "#23: no custom sentinel: {zopts:?}");
+        let zen = picker_options(&[json!({"ref": "zen/paid", "zenRestricted": true}), json!({"ref": "zen/free", "zenRestricted": false})], "", false);
+        assert!(!zen.iter().any(|o| o.value == "zen/paid") && zen.iter().any(|o| o.value == "zen/free"), "#26: zenRestricted filtered: {zen:?}");
         let cur = picker_options(&zrows, "prov/priv-model", false);
         assert!(cur.iter().any(|o| o.value == "prov/priv-model" && o.kind == "current" && o.zdr_private), "current carries catalog zdr flag: {cur:?}");
         // Templates render the flag and ship the view-only checkbox.
@@ -20984,6 +23123,30 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(s2.status().as_u16(), 200, "refused enforce stays 200");
         let cfg = state.config_value();
         assert_eq!(cfg["auto"]["routers"]["lead-agent-router"]["mode"].as_str(), before["auto"]["routers"]["lead-agent-router"]["mode"].as_str());
+        // #24a: bare and object-form grouped refs make Home usable.
+        {
+            let (_dir2, state2) = authed_state();
+            let doc2 = json!({
+                "version": 1,
+                "duskrouter": {"connections": {"opencode-go": {"type": "opencode-go"}}},
+                "auto": {"deleted": true, "mode": "shadow", "tiers": {"SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": []},
+                    "routers": {"r1": {"mode": "shadow", "tiers": {
+                        "SIMPLE": ["hy4.1-flash", {"model": "glm-5.3-flash", "provider": ""}],
+                        "MEDIUM": [], "COMPLEX": [], "REASONING": []
+                    }}}}
+            });
+            state2.set_config_value(doc2);
+            let base2 = spawn_gui(state2.clone()).await;
+            let client2 = test_client();
+            let (sid2, csrf2) = login_form(&client2, &base2).await;
+            let cookie2 = session_header(&sid2, &csrf2);
+            let home2 = client2.get(format!("{base2}/gui/home")).header("cookie", &cookie2).send().await.unwrap();
+            assert!(!home2.text().await.unwrap().contains("No router has models yet"), "no false empty banner");
+            let step = client2.post(format!("{base2}/gui/home/mode")).header("cookie", &cookie2)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!("_csrf={csrf2}&mode=enforce&confirm=1")).send().await.unwrap();
+            assert_eq!(step.status().as_u16(), 303, "Live switch allowed with usable bare refs");
+        }
     }
 
     #[tokio::test]
@@ -21434,6 +23597,194 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             "unchosen provider renders no model wall");
         assert!(wizard_step3_model_options(&raw, &providers, "not-a-conn").is_empty(),
             "unknown connection renders nothing");
+    }
+
+    #[test]
+    fn provider_location_label_and_badges_follow_address_not_id() {
+        let cards = build_provider_cards(
+            &[
+                json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.1.10:8765/v1"}),
+                json!({"id": "local-embeddings", "name": "Embed", "type": "custom", "baseUrl": "http://10.0.0.5:8005/v1"}),
+                json!({"id": "ninfer-host", "name": "Host model", "type": "custom", "baseUrl": "http://127.0.0.1:9000/v1"}),
+                json!({"id": "docker-host", "name": "Docker", "type": "custom", "baseUrl": "http://host.docker.internal:11434/v1"}),
+                json!({"id": "public-api", "name": "Public", "type": "custom", "baseUrl": "https://api.example.com/v1"}),
+            ],
+            &BTreeMap::new(),
+            None,
+        );
+        let badge = |id: &str| cards.iter().find(|c| c.id == id).unwrap().badge_label.clone();
+        assert_eq!(badge("local"), "On the local network", "RFC1918 LAN address is local network, not this computer");
+        assert_eq!(badge("local-embeddings"), "On the local network", "10/8 LAN address is local network");
+        assert_eq!(badge("ninfer-host"), "Runs on this computer", "loopback host really runs on this computer");
+        assert_eq!(badge("docker-host"), "On the local network", "Docker host gateway is a different host");
+        assert_eq!(badge("public-api"), "API key", "public provider keeps its normal kind label (no local badge)");
+        assert_eq!(kind_label("local", "local"), "API key", "kind_label no longer claims local id runs on this computer");
+    }
+
+    #[test]
+    fn providers_settings_card_has_dw_status_and_long_lived_cache_toggle() {
+        let tpl = include_str!("../templates/providers.html");
+        assert!(tpl.contains("id=\"provider-settings\""), "top-level Provider settings card present");
+        assert!(tpl.contains("name=\"long_lived_prompt_cache\""), "long-lived cache checkbox present");
+        assert!(tpl.contains("name=\"long_lived_prompt_cache\" value=\"0\""), "hidden 0 sentinel keeps unchecked save false");
+        assert!(tpl.contains("action=\"/gui/settings/config\""), "posts to existing settings config route");
+        assert!(tpl.contains("Load sharing"), "load sharing status lives in the settings card");
+        assert!(tpl.contains("/gui/dynamic-weighting"), "link to Dynamic Weighting kept");
+        assert!(!tpl.contains("OpenCode Go accounts"), "load sharing no longer framed as OpenCode-Go-only");
+        assert!(!tpl.contains("id=\"load-sharing\""), "old bottom load-sharing card removed (single place)");
+        assert!(!tpl.contains("name=\"shareGoAccounts\"") && !tpl.contains("name=\"loadBalanceProfile\""), "no sharing/profile forms on Providers");
+        let css = include_str!("../assets/enhance.css");
+        assert!(css.contains("summary.provider-summary .row-status"), "provider status styled directly under the title");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_lived_prompt_cache_persists_through_settings_config_post() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let resp = client.post(format!("{base}/gui/settings/config")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&long_lived_prompt_cache=0&long_lived_prompt_cache=1"))
+            .send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "settings save redirects: {}", resp.status());
+        assert_eq!(state.config_value().pointer("/duskrouter/longLivedPromptCache").and_then(Value::as_bool), Some(true), "toggle saved on");
+        let resp = client.post(format!("{base}/gui/settings/config")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&long_lived_prompt_cache=0"))
+            .send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "settings off redirects: {}", resp.status());
+        assert_eq!(state.config_value().pointer("/duskrouter/longLivedPromptCache").and_then(Value::as_bool), Some(false), "toggle saved off");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_test_post_answers_json_inline_and_prg_without_json() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {"custom-gw": {"type": "custom", "name": "custom-gw", "baseUrl": "http://127.0.0.1:9/v1"}}}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed custom config");
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let body = format!("_csrf={csrf}&id=custom-gw&op=test");
+        let resp = client.post(format!("{base}/gui/providers/test")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("accept", "application/json")
+            .body(body.clone()).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "inline test response is 200");
+        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        assert!(ct.contains("application/json"), "inline test answers JSON, not a full page: {ct}");
+        let v: Value = resp.json().await.expect("test JSON body");
+        assert_eq!(v.get("id").and_then(Value::as_str), Some("custom-gw"), "payload names tested provider: {v}");
+        assert!(v.get("ok").is_some(), "payload carries ok flag: {v}");
+        assert!(v.get("result").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false), "payload carries result text: {v}");
+        assert!(v.get("ready_label").is_some(), "payload carries refreshed ready label: {v}");
+        // JS-off fallback: PRG with the tested card opened and anchored.
+        let resp = client.post(format!("{base}/gui/providers/test")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "non-JSON test POST redirects (PRG)");
+        let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        assert!(loc.contains("open=custom-gw") && loc.contains("#provider-custom-gw"), "PRG opens + anchors tested card: {loc}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_create_post_persists_declared_models() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let form = format!("_csrf={csrf}&type=custom&name=LocalCohere&baseUrl={}&apiKey=dummy&declared_models={}", url_encode("http://127.0.0.1:9/v1"), url_encode("cohere-a, cohere-b"));
+        let resp = client.post(format!("{base}/gui/providers")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "create redirects: {}", resp.status());
+        resp.text().await.unwrap();
+        let cfg = state.config_value();
+        let conns = cfg.pointer("/duskrouter/connections").and_then(Value::as_object).cloned().unwrap_or_default();
+        let (_, created) = conns.iter().find(|(_, c)| c.get("name").and_then(Value::as_str) == Some("LocalCohere")).expect("created connection");
+        assert_eq!(created.get("models").cloned(), Some(json!(["cohere-a", "cohere-b"])), "create path persists every declared model: {created}");
+        let tpl = include_str!("../templates/providers.html");
+        assert!(tpl.contains("<textarea name=\"declared_models\""), "multi-model textarea on Providers settings");
+        let wiz = include_str!("../templates/wizard.html");
+        assert!(wiz.contains("<textarea name=\"declared_models\""), "multi-model textarea in wizard step 2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_wizard_step3_removed_done_links_to_providers() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {"local": {"type": "custom", "name": "Local Cohere", "baseUrl": "http://127.0.0.1:9/v1"}}}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed custom config");
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = format!("session={sid}");
+        // Direct step 3 for a custom provider redirects away (page removed).
+        let resp = client.get(format!("{base}/gui/wizard?step=3&kind=custom&id=local")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "custom step 3 redirects away: {}", resp.status());
+        let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        assert!(loc.starts_with("/gui/providers"), "custom step 3 lands on Providers: {loc}");
+        // Step 2 (custom) shows no step-3 tab link and Done goes to Providers.
+        let resp = client.get(format!("{base}/gui/wizard?step=2&kind=custom&id=local&msg=Done%20-%20saved")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "custom step 2 renders");
+        let html = resp.text().await.unwrap();
+        assert!(!html.contains("3 - Models &amp; key"), "custom step 2 hides step-3 tab: {}", &html[..html.len().min(1200)]);
+        assert!(!html.contains("step=3&amp;kind=custom") && !html.contains("step=3&kind=custom"), "no custom step-3 links");
+        assert!(html.contains("href=\"/gui/providers\""), "custom Done action opens Providers");
+        // Non-custom keeps step 3 working.
+        let resp = client.get(format!("{base}/gui/wizard?step=2&kind=opencode-go&msg=Done%20-%20saved")).header("cookie", &cookie).send().await.unwrap();
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("step=3&amp;kind=opencode-go"), "non-custom keeps step-3 link: {}", &html[..html.len().min(1500)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wizard_sharing_ranking_options_roundtrip_and_dw_table() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {
+            "custom-gw": {"type": "custom", "name": "Custom GW", "baseUrl": "http://127.0.0.1:9/v1"}
+        }}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed custom config");
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        // Step 2 offers the 3 sharing/ranking options for a non-ACP form.
+        let html = client.get(format!("{base}/gui/wizard?step=2&kind=custom&id=custom-gw")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("Sharing &amp; ranking"), "wizard step 2 carries Sharing & ranking fieldset");
+        assert!(html.contains("name=\"dw_advertise\"") && html.contains("name=\"dw_auto_group\"") && html.contains("name=\"dw_last_resort\""), "three sharing/ranking checkboxes present");
+        assert!(html.contains("name=\"dw_advertise\" value=\"1\" checked"), "advertise defaults checked when advertisedProviders absent");
+        // Saving wizard step 2 with all three options writes the shared config keys.
+        let form = format!("_csrf={csrf}&kind=custom&id=custom-gw&name=Custom%20GW&baseUrl={}&save=1&dw_opts_present=1&dw_advertise=1&dw_auto_group=1&dw_last_resort=1", url_encode("http://127.0.0.1:9/v1"));
+        let resp = client.post(format!("{base}/gui/wizard/setup")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "wizard setup redirects: {}", resp.status());
+        resp.text().await.unwrap();
+        let cfg = state.config_value();
+        assert_eq!(cfg.pointer("/duskrouter/advertisedProviders").and_then(Value::as_array), Some(&vec![json!("custom-gw")]), "wizard advertised tick saved: {cfg}");
+        assert_eq!(cfg.pointer("/duskrouter/dynamicWeighting/autoGroupProviders").and_then(Value::as_array), Some(&vec![json!("custom-gw")]), "wizard auto-group tick saved: {cfg}");
+        assert_eq!(cfg.pointer("/duskrouter/dynamicWeighting/lastResortProviders").and_then(Value::as_array), Some(&vec![json!("custom-gw")]), "wizard last-resort tick saved: {cfg}");
+        // Unticking all three in the wizard clears the explicit keys.
+        let form = format!("_csrf={csrf}&kind=custom&id=custom-gw&name=Custom%20GW&baseUrl={}&save=1&dw_opts_present=1", url_encode("http://127.0.0.1:9/v1"));
+        let resp = client.post(format!("{base}/gui/wizard/setup")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "second wizard save redirects");
+        resp.text().await.unwrap();
+        let cfg = state.config_value();
+        assert!(!cfg.pointer("/duskrouter/advertisedProviders").and_then(Value::as_array).map(|a| a.contains(&json!("custom-gw"))).unwrap_or(false), "untick advertise removes provider: {cfg}");
+        assert!(!cfg.pointer("/duskrouter/dynamicWeighting/autoGroupProviders").and_then(Value::as_array).map(|a| a.contains(&json!("custom-gw"))).unwrap_or(false), "untick auto-group removes provider: {cfg}");
+        assert!(!cfg.pointer("/duskrouter/dynamicWeighting/lastResortProviders").and_then(Value::as_array).map(|a| a.contains(&json!("custom-gw"))).unwrap_or(false), "untick last-resort removes provider: {cfg}");
+        // Dynamic Weighting renders the per-provider table with 3 columns + explanations.
+        let dw = client.get(format!("{base}/gui/dynamic-weighting")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(dw.contains("class=\"dw-table\""), "DW providers rendered as a table");
+        assert!(dw.contains("<tr data-provider=\"custom-gw\">"), "one table row per provider");
+        for needle in ["Advertise", "Auto group", "Always rank last", "Show models from this provider", "Share load and fail over", "Only use this provider after"] {
+            assert!(dw.contains(needle), "DW table header explanation present: {needle}");
+        }
+        assert!(dw.contains("name=\"autoGroupProvider\"") && dw.contains("name=\"advertiseProvider\"") && dw.contains("name=\"autoGroupLastResort\""), "table keeps existing checkbox field names");
+        // #5 units/labels on Dynamic Weighting.
+        assert!(dw.contains("Switch away below (allowance left %)"), "switch-away label names the % unit");
+        assert!(dw.contains("<option value=\"0\">0%</option>"), "switch option text unchanged");
     }
 
     #[test]
@@ -23250,10 +25601,13 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
     #[test]
     fn wizard_template_has_acp_connect_buttons() {
         let tpl = include_str!("../templates/wizard.html");
-        assert!(tpl.contains("data-acp-connect=\"claude\""), "wizard one-click Connect for Claude");
+        assert!(tpl.contains("data-claude-sidecar"), "wizard Claude browser OAuth sidecar");
+        assert!(tpl.contains("data-sidecar-start"), "wizard Claude connect button starts browser OAuth");
+        assert!(tpl.contains("data-sidecar-finish"), "wizard Claude sign-in completion control");
+        assert!(!tpl.contains("data-acp-connect=\"claude\""), "Claude no longer uses local ACP connect");
         assert!(tpl.contains("data-acp-connect=\"antigravity\""), "wizard one-click Connect for Antigravity");
-        assert!(!tpl.contains("claude-signin"), "sidecar sign-in routes gone");
-        assert!(!tpl.contains("gemini-signin"), "sidecar sign-in routes gone");
+        assert!(!tpl.contains("claude-signin"), "old sidecar sign-in routes gone");
+        assert!(!tpl.contains("gemini-signin"), "old sidecar sign-in routes gone");
     }
 
     #[test]
@@ -23719,10 +26073,12 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let resp = client.get(format!("{base}/gui/wizard?step=2&kind=claude-bridge")).header("cookie", format!("session={sid}")).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 200, "wizard step 2 must render");
         let body = resp.text().await.unwrap();
-        assert!(body.contains("data-acp-connect=\"claude\""), "ACP tile must offer Connect in place");
-        assert!(body.contains("Connect local Claude Code") || body.contains("Connect again"), "ACP tile names the local connect action");
+        assert!(body.contains("data-claude-sidecar"), "Claude tile must offer browser OAuth sidecar in place");
+        assert!(body.contains("Connect Claude in browser"), "Claude tile names the browser connect action");
+        assert!(!body.contains("data-acp-connect=\"claude\""), "Claude tile no longer uses local ACP connect");
         let wiz = include_str!("../templates/wizard.html");
         assert!(wiz.contains("{% if p.is_acp_claude %}"), "wizard tile must branch on is_acp_claude");
+        assert!(wiz.contains("data-acp-connect=\"antigravity\""), "non-Claude ACP tile keeps one-click Connect");
         // Non-ACP kind keeps its setup form (saved key, plain wording).
         let resp = client.get(format!("{base}/gui/wizard?step=2&kind=custom")).header("cookie", format!("session={sid}")).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 200);
@@ -23894,6 +26250,124 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(wizard_eff_base_url("custom", " http://example.invalid/v1 "), "http://example.invalid/v1");
         assert_eq!(wizard_eff_base_url("opencode-go", "__pick__"), "https://opencode.ai/inference/go");
         assert_eq!(wizard_eff_base_url("opencode-go", ""), "https://opencode.ai/inference/go");
+    }
+
+    #[test]
+    fn wizard_local_swift_torchcast_tiles_defaults_and_needs_key_exemptions() {
+        let tiles = known_provider_tiles();
+        let swift = tiles.iter().find(|t| t.kind == "swift").expect("swift tile");
+        assert_eq!(swift.name, "Swift (local)");
+        assert_eq!(swift.hint, "Local");
+        assert!(!swift.needs_key, "Swift needs no API key");
+        assert_eq!(swift.base_url, SWIFT_URL);
+        let tc = tiles.iter().find(|t| t.kind == "torchcast").expect("torchcast tile");
+        assert_eq!(tc.name, "Torchcast (local judge)");
+        assert_eq!(tc.hint, "Local");
+        assert!(!tc.needs_key, "Torchcast needs no API key");
+        assert_eq!(tc.base_url, TORCHCAST_JEV_URL);
+        assert_eq!(default_url_for_kind("swift"), SWIFT_URL);
+        assert_eq!(default_url_for_kind("torchcast"), TORCHCAST_JEV_URL);
+        assert_eq!(local_default_declared_models("swift"), SWIFT_MODEL);
+        assert_eq!(local_default_declared_models("torchcast"), "");
+        assert!(KIND_URL_DEFAULTS.iter().any(|(k, u)| k == &"swift" && *u == SWIFT_URL));
+        assert!(KIND_URL_DEFAULTS.iter().any(|(k, u)| k == &"torchcast" && *u == TORCHCAST_JEV_URL));
+        let known_opts = known_address_options();
+        let known: Vec<&str> = known_opts.iter().map(|o| o.value.as_str()).collect();
+        assert!(known.contains(&SWIFT_URL) && known.contains(&TORCHCAST_JEV_URL), "known addresses: {known:?}");
+        let defaults: Value = serde_json::from_str(&url_defaults_json()).expect("url defaults json");
+        assert_eq!(defaults.get("swift").and_then(Value::as_str), Some(SWIFT_URL));
+        assert_eq!(defaults.get("torchcast").and_then(Value::as_str), Some(TORCHCAST_JEV_URL));
+        assert_eq!(wizard_eff_base_url("swift", "__pick__"), SWIFT_URL);
+        assert_eq!(wizard_eff_base_url("torchcast", ""), TORCHCAST_JEV_URL);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wizard_swift_step2_prefill_save_and_step3_option() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": SWIFT_MODEL, "object": "model"}]})))
+            .mount(&upstream).await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-swift", "object": "chat.completion", "created": 1, "model": SWIFT_MODEL,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })))
+            .mount(&upstream).await;
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        // Step 2 shows the prefilled model id and address with no API key.
+        let resp = client.get(format!("{base}/gui/wizard?step=2&kind=swift")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Set up Swift (local)"), "step 2 names Swift");
+        assert!(body.contains("name=\"declared_models\""), "Models served field shown");
+        let ta_pos = body.find("name=\"declared_models\"").expect("declared_models textarea");
+        let ta_end = body[ta_pos..].find("</textarea>").map(|e| ta_pos + e).unwrap_or(ta_pos + 400);
+        assert!(body[ta_pos..ta_end].contains(SWIFT_MODEL), "declared model prefilled in textarea: {SWIFT_MODEL}");
+        assert!(body.contains(&format!("value=\"{SWIFT_URL}\"")), "local address prefilled");
+        // Save without an API key: the keyless exemption must allow it.
+        let form = format!("_csrf={csrf}&kind=swift&name=Swift%20%28local%29&baseUrl={}&declared_models={}&save=1",
+            url_encode(SWIFT_URL), url_encode(SWIFT_MODEL));
+        let resp = client.post(format!("{base}/gui/wizard/setup")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "Swift save must redirect: {}", resp.status());
+        let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        assert!(loc.contains("step=2") && loc.contains("Done"), "Done notice: {loc}");
+        resp.text().await.unwrap();
+        let cfg = state.config_value();
+        let conns = cfg.pointer("/duskrouter/connections").and_then(Value::as_object).cloned().unwrap_or_default();
+        let (id, conn) = conns.iter().find(|(_, c)| c.get("baseUrl").and_then(Value::as_str) == Some(SWIFT_URL))
+            .expect("Swift connection saved");
+        assert_eq!(conn.get("models").cloned(), Some(json!([SWIFT_MODEL])), "declared models written: {conn}");
+        // Catalog + step-3 option for the Swift model.
+        let raw: Vec<Value> = state.auth_service().unwrap().store().catalog_rows_all().unwrap()
+            .iter().map(catalog_row_view).collect();
+        let opts = wizard_step3_model_options(&raw, &[json!({"id": id})], id);
+        let opt_vals: Vec<&str> = opts.iter().map(|o| o.value.as_str()).collect();
+        assert!(opt_vals.iter().any(|v| v.ends_with(&format!("/{SWIFT_MODEL}"))), "step-3 option for {SWIFT_MODEL}: {opt_vals:?}");
+        let resp = client.get(format!("{base}/gui/wizard?step=3&kind=swift&id={id}")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains(&format!("data-model=\"{SWIFT_MODEL}\"")), "step 3 renders Swift model option");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wizard_torchcast_step2_sets_jev_without_chat_connection() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let resp = client.get(format!("{base}/gui/wizard?step=2&kind=torchcast")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Configure Torchcast judge"), "Torchcast keyless form rendered");
+        assert!(!body.contains("name=\"apiKey\""), "Torchcast hides the generic key form");
+        let form = format!("_csrf={csrf}&kind=torchcast&name=Torchcast%20%28local%20judge%29&save=1");
+        let resp = client.post(format!("{base}/gui/wizard/setup")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "Torchcast setup must redirect: {}", resp.status());
+        let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        assert!(loc.contains("step=2&kind=torchcast") && loc.contains("Done"), "Done notice: {loc}");
+        resp.text().await.unwrap();
+        let cfg = state.config_value();
+        assert_eq!(cfg.pointer("/duskrouter/jevUrl").and_then(Value::as_str), Some(TORCHCAST_JEV_URL));
+        assert_eq!(cfg.pointer("/duskrouter/jevModel").and_then(Value::as_str), Some(TORCHCAST_JEV_MODEL));
+        assert!(cfg.pointer("/duskrouter/connections").and_then(Value::as_object).unwrap_or(&serde_json::Map::new()).is_empty(),
+            "Torchcast must not create a chat connection: {}", cfg["duskrouter"]);
+        // Done notice + normal Done/Add another links on step 2.
+        let path = loc.trim_start_matches("/gui/");
+        let resp = client.get(format!("{base}/gui/{path}")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Torchcast judge configured"), "done notice rendered");
+        assert!(body.contains("Add another") && body.contains("title=\"Done - choose models and your chat key\""), "normal Done/Add another links");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24375,7 +26849,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(tpl.contains("name=\"declared_models\""), "declared_models field");
         assert!(tpl.contains("<span>Models served</span>"), "Models served field inside custom branch");
         assert!(tpl.contains("name=\"declared_models\""), "Models served input name");
-        assert!(tpl.contains("value=\"{{ p.declared_models }}\""), "Models served seeded from card");
+        assert!(tpl.contains(">{{ p.declared_models }}</textarea>"), "Models served textarea seeded from card");
         assert!(tpl.contains("name=\"baseUrl\" type=\"hidden\" value=\"{{ p.base_url }}\""), "known-kind saved address passthrough");
         // Plan wording points at the select directly below the note.
         let gui_src = include_str!("gui.rs");
@@ -24386,6 +26860,50 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let css = include_str!("../assets/enhance.css");
         assert!(css.contains(".provider-field"), "field stack CSS");
         assert!(css.contains(".provider-field input"), "field controls full width");
+    }
+
+    #[test]
+    fn activity_prob_note_surfaces_judge_chain_steps() {
+        let now = crate::keys::now_ms();
+        let base = |attempts: Value| json!({
+            "ts_ms": now, "tier": "MEDIUM", "model": "muse-ember-1.1",
+            "conn": "go-main", "router": "auto", "status": "ok",
+            "rule": "choice", "prompt_tokens": 10, "completion_tokens": 5,
+            "est_cost": 0.1, "baseline_cost": 1.0,
+            "attempts_json": attempts.to_string()
+        });
+        // (a) skipped step shows beside the serving judge; `~` stripped and
+        // the serving judge's answered chain entry is not duplicated.
+        let with_probs = decision_to_activity_view(&base(json!({
+            "jevProbs": {"probs": [0.12, 0.70, 0.14, 0.04], "choice": "MEDIUM"},
+            "jevJudge": {"provider": "openrouter", "model": "pplx-decider-latest", "label": "~pplx", "fallback": false},
+            "judgeChain": ["torchcast skipped (resting)", "~pplx answered"]
+        })));
+        assert!(with_probs.prob_note.contains("torchcast skipped (resting)"), "skipped local judge named: {}", with_probs.prob_note);
+        assert!(with_probs.prob_note.contains("pplx"), "serving judge still shown: {}", with_probs.prob_note);
+        assert!(!with_probs.prob_note.contains("pplx answered"), "answered entry not duplicated: {}", with_probs.prob_note);
+        assert!(!with_probs.prob_note.contains('~'), "config pin prefix stripped: {}", with_probs.prob_note);
+        // (b) all-skipped / no jevProbs: chain still produces a note and
+        // surfaces the answering judge when no choice was rendered.
+        let no_probs = decision_to_activity_view(&base(json!({
+            "judgeChain": ["torchcast skipped (resting)", "other timed out", "~pplx answered"]
+        })));
+        assert!(no_probs.prob_note.contains("torchcast skipped (resting)"), "skipped step surfaced without jevProbs: {}", no_probs.prob_note);
+        assert!(no_probs.prob_note.contains("other timed out"), "timed out step surfaced: {}", no_probs.prob_note);
+        assert!(no_probs.prob_note.contains("pplx answered"), "answering judge surfaced when choice is None: {}", no_probs.prob_note);
+        assert!(!no_probs.prob_note.contains('~'), "config pin prefix stripped: {}", no_probs.prob_note);
+        // Cap chain items at 4 with a rolled-up remainder.
+        let many = decision_to_activity_view(&base(json!({
+            "judgeChain": ["a skipped", "b timed out", "c failed (x)", "d skipped", "e failed (y)", "f skipped"]
+        })));
+        assert!(many.prob_note.contains("+2 more"), "chain capped at 4: {}", many.prob_note);
+        assert!(!many.prob_note.contains("e failed"), "overflow steps omitted: {}", many.prob_note);
+        // (c) no judgeChain: note byte-identical to pre-change format.
+        let plain = decision_to_activity_view(&base(json!({
+            "jevProbs": {"probs": [0.12, 0.70, 0.14, 0.04], "choice": "MEDIUM"},
+            "jevJudge": {"label": "Server", "fallback": false}
+        })));
+        assert_eq!(plain.prob_note, "Judge MEDIUM 12/70/14/4 · Server", "no change without judgeChain");
     }
 
     #[test]
@@ -24538,6 +27056,90 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(v.router, "Direct");
         assert_eq!(v2.router, "Direct");
         assert!(tpl.contains("show_more"), "newest-30 Show more link present");
+
+        // --- Issue #32(b): judge note strips a leading `~` and never repeats
+        // the same model twice (label == model on a fallback).
+        let fb_row = json!({
+            "ts_ms": now, "tier": "MEDIUM", "model": "qwen4-35b-a3b-ud-iq3-xxs", "conn": "swift-(local)",
+            "router": "lead-agent-router", "status": "ok", "cause": "MEDIUM", "jev_ms": 562,
+            "attempts_json": json!({
+                "jevProbs": {"probs": [0.63, 0.22, 0.10, 0.05], "choice": "SIMPLE", "source": "Server"},
+                "jevJudge": {"provider": "openrouter", "model": "~perplexity/pplx-decider-latest",
+                             "label": "~perplexity/pplx-decider-latest", "fallback": true}
+            }).to_string()
+        });
+        let fv = decision_to_activity_view(&fb_row);
+        assert!(fv.prob_note.contains("perplexity/pplx-decider-latest (fallback)"), "dedup fallback label: {}", fv.prob_note);
+        assert!(!fv.prob_note.contains('~'), "leading ~ stripped for display: {}", fv.prob_note);
+        assert_eq!(fv.prob_note.matches("pplx-decider-latest").count(), 1, "judge model shown once: {}", fv.prob_note);
+        // Distinct label vs model keeps the `fallback <model>` form; `~` stripped.
+        let fb_row2 = json!({
+            "ts_ms": now, "tier": "SIMPLE", "model": "m", "conn": "c", "router": "auto", "status": "ok",
+            "attempts_json": json!({
+                "jevProbs": {"probs": [0.8, 0.1, 0.05, 0.05], "choice": "SIMPLE"},
+                "jevJudge": {"model": "~OpenRouter/Judge", "label": "Fallback", "fallback": true}
+            }).to_string()
+        });
+        let fv2 = decision_to_activity_view(&fb_row2);
+        assert!(fv2.prob_note.contains("fallback OpenRouter/Judge"), "clean fallback model: {}", fv2.prob_note);
+
+        // --- Issue #2: shadow rows show the actual served model alongside
+        // the pick; legacy rows without a baseline say `not recorded`.
+        let diff_shadow = json!({
+            "ts_ms": now, "tier": "COMPLEX", "model": "qwen4-35b-a3b-ud-iq3-xxs", "conn": "swift-(local)",
+            "router": "lead-agent-router", "status": "ok", "cause": "route", "is_shadow": true,
+            "attempts_json": json!({
+                "shadowBaseline": {"provider": "openrouter", "ref": "openrouter/deepseek-v4.1-flash", "servedModel": "deepseek-v4.1-flash"},
+                "attempts": []
+            }).to_string()
+        });
+        let dv = decision_to_activity_view(&diff_shadow);
+        assert!(dv.is_shadow && !dv.is_direct, "true shadow row");
+        assert_eq!(dv.model, "qwen4-35b-a3b-ud-iq3-xxs", "model column stays the shadow pick");
+        assert_eq!(dv.served_model, "deepseek-v4.1-flash", "served model read from shadowBaseline");
+        assert!(!dv.served_provider_label.is_empty(), "served provider label populated");
+        // ref-only baseline (no servedModel key) falls back to the ref's model tail.
+        let ref_only = json!({
+            "ts_ms": now, "tier": "MEDIUM", "model": "pick-m", "conn": "c", "router": "auto",
+            "status": "ok", "is_shadow": true,
+            "attempts_json": json!({"shadowBaseline": {"provider": "p", "ref": "p/served-m"}, "attempts": []}).to_string()
+        });
+        let rv = decision_to_activity_view(&ref_only);
+        assert_eq!(rv.served_model, "served-m");
+        // Legacy shadow row (no shadowBaseline, not ok/tokens -> not a
+        // direct pick): explicit not recorded, never guessed from requested.
+        let legacy_shadow = json!({
+            "ts_ms": now, "tier": "MEDIUM", "model": "", "conn": "", "router": "auto",
+            "model_requested": "Auto", "status": "error", "cause": "failover", "is_shadow": true,
+            "attempts_json": "[]"
+        });
+        let lv = decision_to_activity_view(&legacy_shadow);
+        assert!(lv.is_shadow, "legacy shadow row stays shadow");
+        assert_eq!(lv.served_model, "not recorded");
+        assert!(!lv.served_model.contains("Auto"), "requested model never claimed as served");
+        // Non-shadow/direct rows carry no served hint; a ref-only shadow
+        // baseline (no servedModel) resolves to the ref's model tail.
+        assert!(v.served_model.is_empty(), "non-shadow rows carry no served_model");
+        assert_eq!(v3.served_model, "claude-opus-5-6", "ref-only baseline tail");
+        // Activity template renders the served line for shadow rows only.
+        assert!(tpl.contains("row.served_model"), "activity template shows the served model");
+        assert!(tpl.contains("row.is_shadow") && tpl.contains("served:"), "activity shadow served label present");
+
+        // --- Issue #25: Home Live/Shadow badge sits on the same row as the
+        // router name (one flex head div), not on its own paragraph.
+        let home_tpl = include_str!("../templates/home.html");
+        assert!(home_tpl.contains("router-row-head"), "home router head wrapper present");
+        assert!(
+            home_tpl.contains("<div class=\"router-row-head\"><h3>{{ r.name }}</h3><span class=\"mode-chip\">{{ r.mode_label }}</span></div>"),
+            "badge on the same row as the router name"
+        );
+        assert!(
+            !home_tpl.contains("<p class=\"muted\"><span class=\"mode-chip\">{{ r.mode_label }}</span></p>"),
+            "detached badge line removed"
+        );
+        let css = include_str!("../assets/enhance.css");
+        assert!(css.contains(".router-row-head {") && css.contains(".router-row-head .mode-chip"), "home router row head CSS present");
+        assert!(css.contains("flex-wrap: wrap"), "row head wraps at narrow widths");
     }
 
     #[test]
@@ -25730,19 +28332,30 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(rows.len(), 2, "both models listed: {rows:?}", rows = rows.iter().map(|r| &r.model).collect::<Vec<_>>());
         rows[0].tokens_label = "800".to_string();
         rows[1].tokens_label = "42".to_string();
-        let qrows = vec![crate::quality::QualityTaskRow {
-            model: Some("m-a".to_string()),
-            n_scored: 0,
-            not_enough_data: true,
-            cost_per_task: Some(0.05),
-            ..Default::default()
-        }];
+        let qrows = vec![
+            crate::quality::QualityTaskRow {
+                model: Some("m-a".to_string()),
+                n_scored: 30,
+                not_enough_data: false,
+                quality_per_task: Some(0.9),
+                cost_per_task: Some(0.05),
+                ..Default::default()
+            },
+            crate::quality::QualityTaskRow {
+                model: Some("m-b".to_string()),
+                n_scored: 0,
+                not_enough_data: true,
+                cost_per_task: Some(0.05),
+                ..Default::default()
+            },
+        ];
         apply_quality_note(&mut rows, &qrows);
         assert_eq!(rows[0].tokens_label, "800", "tokens cell stays numeric-only");
         assert!(!rows[0].tokens_label.contains("quality") && !rows[0].tokens_label.contains("cost/task"), "no quality text in tokens: {}", rows[0].tokens_label);
-        assert!(rows[0].quality_note.contains("quality") && rows[0].quality_note.contains("cost/task") && rows[0].quality_note.contains("$0.05"), "note carries quality+cost: {}", rows[0].quality_note);
-        assert_eq!(rows[1].tokens_label, "42", "unmatched row tokens unchanged");
-        assert_eq!(rows[1].quality_note, "", "unmatched row has no quality note");
+        assert!(rows[0].quality_note.contains("quality") && rows[0].quality_note.contains("cost/task") && rows[0].quality_note.contains("$0.05"), "settled note carries quality+cost: {}", rows[0].quality_note);
+        assert!(rows[0].quality_note.contains("0.90"), "settled score shown: {}", rows[0].quality_note);
+        assert_eq!(rows[1].tokens_label, "42", "tokens cell stays numeric-only");
+        assert_eq!(rows[1].quality_note, "", "low-sample row shows no quality note (#6)");
         let models_html = include_str!("../templates/models.html");
         assert!(models_html.contains("model-quality-note"), "Details column renders quality note");
         let prov_html = include_str!("../templates/providers.html");
@@ -26088,12 +28701,17 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200, "authed GET /gui/api-keys");
         let html = resp.text().await.unwrap();
-        assert!(!html.contains("id=\"create-key-form\""), "create form moved to its own page");
-        assert!(html.contains("href=\"/gui/api-keys/new\""), "Create key link to new page present");
+        // #11: create form merged into the list page inside a collapsed
+        // <details> with a 2-column grid (open here: no keys exist yet).
+        assert!(html.contains("id=\"create-key-form\""), "create form embedded on list page");
+        assert!(html.contains("<details class=\"row-card key-create-details\" id=\"create-key-details\" open>"), "create form in details, open when no keys");
+        assert!(html.contains("<summary><a href=\"/gui/api-keys/new\">Create a key</a></summary>"), "create summary links to the open-form alias");
+        assert!(html.contains("class=\"key-create-grid\""), "compact 2-col form grid present");
         assert!(html.contains("keys-table") || html.contains("No virtual keys yet"), "keys table or empty state present");
         assert!(html.contains("href=\"/gui/api-keys\""), "API nav link present");
         assert!(!html.contains("id=\"mcp-card\""), "MCP card not on list page");
-        // New-key page carries the create form.
+        assert!(!html.contains("<h2>Virtual keys</h2>"), "duplicate Virtual keys heading dropped");
+        // /gui/api-keys/new stays a 200 alias: same list with the form open.
         let resp2 = client
             .get(format!("{base}/gui/api-keys/new"))
             .header("cookie", &cookie)
@@ -26103,6 +28721,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(resp2.status().as_u16(), 200, "authed GET /gui/api-keys/new");
         let html2 = resp2.text().await.unwrap();
         assert!(html2.contains("id=\"create-key-form\""), "create-key form on new page");
+        assert!(html2.contains("<details class=\"row-card key-create-details\" id=\"create-key-details\" open>"), "new alias opens the create form");
         assert!(html2.contains("name=\"profile\""), "profile select on new page");
         assert!(html2.contains("shown once"), "shown-once wording on new page");
     }
@@ -26171,6 +28790,177 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(!html2.contains(&format!("sk-dkr-{created}")), "plaintext never re-rendered");
     }
 
+    #[test]
+    fn api_keys_density_css_is_condensed() {
+        let app_css = include_str!("../assets/app.css");
+        assert!(app_css.contains(".key-create-grid { display: grid; grid-template-columns: 1fr 1fr;"), "2-col create form grid");
+        assert!(app_css.contains(".keys-table th, .keys-table td { padding: 3px 8px; }"), "keys rows condensed vertically");
+        assert!(app_css.contains("@media (max-width: 360px)"), "grid collapses on narrow phones");
+        assert!(app_css.contains(".key-create-grid > * { min-width: 0; }"), "grid children cannot overflow 390px");
+    }
+
+    #[tokio::test]
+    async fn owner_prefilled_and_done_returns_to_keys_list() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let made = client
+            .post(format!("{base}/gui/users"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&username=sam&password=sam-password-123&profile=Viewer"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(made.status().as_u16(), 303, "seed user sam created");
+        let form = client
+            .get(format!("{base}/gui/api-keys/new"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(form.status().as_u16(), 200);
+        let html = form.text().await.unwrap();
+        // #20: owner is a user-account pick-list prefilled with the signed-in user.
+        assert!(html.contains("name=\"owner_select\""), "owner is a dropdown");
+        assert!(html.contains("<option value=\"admin\" data-profile=\"\" selected>admin (admin)</option>"), "signed-in admin prefilled as owner");
+        assert!(html.contains("<option value=\"sam\" data-profile=\"Viewer\">sam</option>"), "created user listed with its profile");
+        assert!(!html.contains(">(none)<"), "no '(none)' default owner when accounts exist");
+        assert!(!html.contains("name=\"owner_new\""), "free-text new owner box gone");
+        // #20: Done after create is a plain link back to the keys list page.
+        let form_token = html
+            .split("name=\"form_token\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(str::to_string)
+            .expect("create form carries a form_token");
+        let resp = client
+            .post(format!("{base}/gui/keys"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&form_token={form_token}&name=done-key&profile=Chat&owner_select=admin&return_to=%2Fgui%2Fapi-keys%2Fnew"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "create from /new");
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("<a class=\"btn-secondary\" id=\"new-key-done\" href=\"/gui/api-keys\""), "Done is a plain link to the keys list");
+        assert!(html.contains("class=\"keys-table\""), "created flow lands on the keys list page");
+        assert!(html.contains(">done-key<"), "new key row listed");
+    }
+
+    #[tokio::test]
+    async fn users_create_list_login_delete_flow() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let page = client.get(format!("{base}/gui/users")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(page.status().as_u16(), 200, "admin GET /gui/users");
+        let html = page.text().await.unwrap();
+        assert!(html.contains("<title>Users"), "users page title");
+        assert!(html.contains("id=\"create-user-form\""), "create user form present");
+        let create = client
+            .post(format!("{base}/gui/users"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&username=sam&password=sam-password-123&profile=Viewer"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status().as_u16(), 303, "POST /gui/users creates user, got {}", create.status());
+        let page = client.get(format!("{base}/gui/users")).header("cookie", &cookie).send().await.unwrap();
+        let html = page.text().await.unwrap();
+        assert!(html.contains("sam"), "created user listed");
+        assert!(html.contains("Viewer"), "profile shown");
+        assert!(!html.contains("$argon2"), "password hash never rendered");
+        for (body, why) in [
+            (format!("_csrf={csrf}&username=SAM&password=sam-password-123&profile=Viewer"), "duplicate"),
+            (format!("_csrf={csrf}&username=alice&password=short&profile=Chat"), "short password"),
+            (format!("_csrf={csrf}&username=alice&password=alice-password-123&profile=Nope"), "unknown profile"),
+        ] {
+            let r = client.post(format!("{base}/gui/users")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body(body).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 400, "{why} rejected with 400, got {}", r.status());
+        }
+        let no_csrf = client.post(format!("{base}/gui/users")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("username=csrf-gap&password=csrf-gap-password&profile=Chat").send().await.unwrap();
+        assert_eq!(no_csrf.status().as_u16(), 403, "POST without CSRF is 403");
+        let bad = client.post(format!("{base}/gui/login")).header("content-type", "application/x-www-form-urlencoded").body("username=sam&password=wrong password here").send().await.unwrap();
+        assert_eq!(bad.status().as_u16(), 401, "wrong user password rejected");
+        let login = client.post(format!("{base}/gui/login")).header("content-type", "application/x-www-form-urlencoded").body("username=sam&password=sam-password-123").send().await.unwrap();
+        assert_eq!(login.status().as_u16(), 303, "created user can sign in, got {}", login.status());
+        assert!(loc(&login).starts_with("/gui/api-keys"), "non-admin lands on the keys page, got {}", loc(&login));
+        let usid = cookie_value_of(login.headers(), "session");
+        let ucsrf = cookie_value_of(login.headers(), "csrf");
+        assert!(!usid.is_empty());
+        let ucookie = session_header(&usid, &ucsrf);
+        let forbidden = client.get(format!("{base}/gui/users")).header("cookie", &ucookie).send().await.unwrap();
+        assert_eq!(forbidden.status().as_u16(), 403, "non-admin cannot open /gui/users");
+        let forbidden_post = client.post(format!("{base}/gui/users")).header("cookie", &ucookie).header("content-type", "application/x-www-form-urlencoded").body(format!("_csrf={ucsrf}&username=eve&password=eve-password-123&profile=Chat")).send().await.unwrap();
+        assert_eq!(forbidden_post.status().as_u16(), 403, "non-admin cannot create users");
+        let keys_page = client.get(format!("{base}/gui/api-keys")).header("cookie", &ucookie).send().await.unwrap();
+        assert_eq!(keys_page.status().as_u16(), 200, "non-admin can view the api keys page");
+        let keys_html = keys_page.text().await.unwrap();
+        assert!(!keys_html.contains("id=\"create-key-form\""), "non-admin sees no create form");
+        let home = client.get(format!("{base}/gui/home")).header("cookie", &ucookie).send().await.unwrap();
+        assert_eq!(home.status().as_u16(), 403, "non-admin blocked from admin pages");
+        let reset = client.post(format!("{base}/gui/users/password")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body(format!("_csrf={csrf}&username=sam&password=new-sam-password-123")).send().await.unwrap();
+        assert_eq!(reset.status().as_u16(), 303, "password reset redirects");
+        let old_pw = client.post(format!("{base}/gui/login")).header("content-type", "application/x-www-form-urlencoded").body("username=sam&password=sam-password-123").send().await.unwrap();
+        assert_eq!(old_pw.status().as_u16(), 401, "old password dead after reset");
+        let new_pw = client.post(format!("{base}/gui/login")).header("content-type", "application/x-www-form-urlencoded").body("username=sam&password=new-sam-password-123").send().await.unwrap();
+        assert_eq!(new_pw.status().as_u16(), 303, "new password works after reset");
+        let del1 = client.post(format!("{base}/gui/users/delete")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body(format!("_csrf={csrf}&username=sam")).send().await.unwrap();
+        assert_eq!(del1.status().as_u16(), 200, "delete asks to confirm");
+        let del1_html = del1.text().await.unwrap();
+        assert!(del1_html.contains("Confirm delete"), "confirm button shown");
+        let del2 = client.post(format!("{base}/gui/users/delete")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body(format!("_csrf={csrf}&username=sam&confirm=1")).send().await.unwrap();
+        assert_eq!(del2.status().as_u16(), 303, "confirmed delete redirects");
+        let gone = client.post(format!("{base}/gui/login")).header("content-type", "application/x-www-form-urlencoded").body("username=sam&password=new-sam-password-123").send().await.unwrap();
+        assert_eq!(gone.status().as_u16(), 401, "deleted user cannot sign in");
+    }
+
+    #[tokio::test]
+    async fn keys_create_rejects_unknown_owner_and_links_user() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state.clone()).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let made = client.post(format!("{base}/gui/users")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body(format!("_csrf={csrf}&username=sam&password=sam-password-123&profile=Viewer")).send().await.unwrap();
+        assert_eq!(made.status().as_u16(), 303, "seed user sam");
+        let tok0 = create_form_token(&client, &base, &cookie).await;
+        let bad = client
+            .post(format!("{base}/gui/keys"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&form_token={tok0}&name=ghost-key&profile=Chat&owner_select=ghost&return_to=%2Fgui%2Fapi-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status().as_u16(), 400, "unknown owner rejected, got {}", bad.status());
+        let bad_html = bad.text().await.unwrap();
+        assert!(bad_html.contains("not a user account"), "owner error shown");
+        let keys_now = state.auth_service().unwrap().keys().list_keys().unwrap();
+        assert!(!keys_now.iter().any(|k| k.name == "ghost-key"), "unknown-owner key not created");
+        let tok = create_form_token(&client, &base, &cookie).await;
+        let ok = client
+            .post(format!("{base}/gui/keys"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&form_token={tok}&name=linked-key&profile=Viewer&owner_select=sam&return_to=%2Fgui%2Fapi-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status().as_u16(), 200, "known owner accepted, got {}", ok.status());
+        let ok_html = ok.text().await.unwrap();
+        assert!(ok_html.contains("class=\"key-col-owner\">sam<"), "owner column shows linked user");
+        let stored = state.auth_service().unwrap().keys().list_keys().unwrap().into_iter().find(|k| k.name == "linked-key").expect("linked-key stored");
+        assert_eq!(stored.owner.as_deref(), Some("sam"), "key linked to user account");
+    }
+
     #[tokio::test]
     async fn keys_form_picklists_and_new_owner_saves_preset_values() {
         let (_dir, state) = authed_state();
@@ -26178,18 +28968,16 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let client = test_client();
         let (sid, csrf) = login_form(&client, &base).await;
         let cookie = session_header(&sid, &csrf);
-        // Seed one key so the owner pick-list has an existing owner to offer.
-        let tok0 = create_form_token(&client, &base, &cookie).await;
-        let seed = client
-            .post(format!("{base}/gui/keys"))
+        // #20: owner pick-list is the user accounts (admin + Users page).
+        let made = client
+            .post(format!("{base}/gui/users"))
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("_csrf={csrf}&form_token={tok0}&name=seed-key&profile=Chat&owner=Matt&return_to=%2Fgui%2Fapi-keys%2Fnew"))
+            .body(format!("_csrf={csrf}&username=sam&password=sam-password-123&profile=Viewer"))
             .send()
             .await
             .unwrap();
-        assert_eq!(seed.status().as_u16(), 200, "seed key created");
-        seed.text().await.unwrap();
+        assert_eq!(made.status().as_u16(), 303, "seed user sam created");
 
         let form = client
             .get(format!("{base}/gui/api-keys/new"))
@@ -26214,21 +29002,21 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         for v in ["7", "30", "90", "180", "365"] {
             assert!(html.contains(&format!("value=\"{v}\"")), "expiry preset {v} present");
         }
-        // Owner: pick-list of existing owners + (none) + reveal for a brand-new owner.
+        // Owner: user-account pick-list prefilled with the signed-in admin.
         assert!(html.contains("name=\"owner_select\""), "owner is a dropdown");
-        assert!(html.contains(">(none)<"), "(none) owner option present");
-        assert!(html.contains(">Matt<"), "existing owner Matt offered");
-        assert!(html.contains("New owner"), "new-owner choice present");
-        assert!(html.contains("name=\"owner_new\""), "new-owner text box present");
+        assert!(html.contains("<option value=\"admin\" data-profile=\"\" selected>admin (admin)</option>"), "signed-in admin prefilled as owner");
+        assert!(html.contains("<option value=\"sam\" data-profile=\"Viewer\">sam</option>"), "user sam offered with profile");
+        assert!(!html.contains(">(none)<"), "no (none) owner option when accounts exist");
+        assert!(!html.contains("name=\"owner_new\""), "free-text new-owner box gone");
 
-        // Create a key choosing the preset values + a brand-new owner typed once.
+        // Create a key choosing the preset values + a linked user account.
         let tok = create_form_token(&client, &base, &cookie).await;
         let resp = client
             .post(format!("{base}/gui/keys"))
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!(
-                "_csrf={csrf}&form_token={tok}&name=preset-key&profile=Chat&owner_select=__new__&owner_new=Sam&budget_amount=25&budget_period=monthly&budget_basis=actual&expires_days=90&return_to=%2Fgui%2Fapi-keys%2Fnew"
+                "_csrf={csrf}&form_token={tok}&name=preset-key&profile=Viewer&owner_select=sam&budget_amount=25&budget_period=monthly&budget_basis=actual&expires_days=90&return_to=%2Fgui%2Fapi-keys%2Fnew"
             ))
             .send()
             .await
@@ -26244,7 +29032,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             .into_iter()
             .find(|k| k.name == "preset-key")
             .expect("preset-key stored");
-        assert_eq!(stored.owner.as_deref(), Some("Sam"), "brand-new owner saved: {:?}", stored.owner);
+        assert_eq!(stored.owner.as_deref(), Some("sam"), "key linked to user sam: {:?}", stored.owner);
         assert_eq!(stored.budget_amount, Some(25.0), "spend cap preset saved");
         assert_eq!(stored.budget_period, "monthly");
         assert_eq!(stored.budget_basis, "actual");
@@ -26281,7 +29069,8 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(html.contains("sk-dkr-"), "plaintext prefix shape present");
         // The re-rendered form must carry the api-keys origin forward.
         assert!(html.contains("href=\"/gui/api-keys/new\""), "list links to create page");
-        assert!(!html.contains("id=\"create-key-form\""), "create form not embedded on list");
+        assert!(html.contains("id=\"create-key-details\""), "create form merged into list inside a details row");
+        assert!(!html.contains("id=\"create-key-details\" open"), "create details stays collapsed when keys exist");
     }
 
     #[tokio::test]
@@ -26379,7 +29168,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             assert!(html.contains("<title>Settings"), "invalid return_to falls back to Settings");
             assert!(html.contains("new-key-box"), "shown-once box present on fallback");
             assert!(!html.contains("evil.example"), "no open-redirect echo");
-            assert!(html.contains("href=\"/gui/api-keys/new\""), "settings links to create page");
+            assert!(html.contains("href=\"/gui/api-keys\""), "settings links to API keys page");
         assert!(!html.contains("id=\"create-key-form\""), "create form not embedded on settings");
         }
     }
@@ -27268,6 +30057,9 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let body = resp.text().await.unwrap();
         assert!(!body.to_ascii_lowercase().contains("<!doctype"), "partial must not be a full page");
         assert!(body.contains("id=\"savings-live-section\""), "partial starts at savings live section");
+        assert!(body.trim_start().starts_with("<section"), "#16 partial starts with the <section> tag, got {:?}", body.chars().take(60).collect::<String>());
+        assert!(!body.starts_with("id=\"savings-live-section\""), "#16 no stray id text before the section tag");
+        assert!(body.starts_with("<section class=\"card savings-page\" id=\"savings-live-section\">"), "#16 the live section opens cleanly with its id inside the tag");
         assert!(body.contains("id=\"savings-live-end\""), "partial includes savings-live-end");
         assert!(body.len() < 41_800, "partial must be far smaller than 41.8KB full page, got {}", body.len());
     }
@@ -27458,8 +30250,251 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(!body.trim().is_empty(), "empty weights must not be 0-byte blank");
         assert!(body.contains("No grouped model weighting yet."), "friendly empty state: {body:?}");
     }
-}
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_admin_api_keys_scoped_and_mutations_forbidden() {
+        let (_dir, state) = authed_state();
+        let svc = state.auth_service().unwrap();
+        svc.create_user("sam", "sam-password-123", "Chat").unwrap();
+        svc.keys().create_key("admin-only-key", "Chat", Some("admin"), None, "daily", "api").unwrap();
+        svc.keys().create_key("sam-own-key", "Chat", Some("sam"), None, "daily", "api").unwrap();
+        svc.keys().create_key("unowned-key", "Chat", None, None, "daily", "api").unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let login = client
+            .post(format!("{base}/gui/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("username=sam&password=sam-password-123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status().as_u16(), 303, "non-admin login redirects");
+        let ucsrf = cookie_value_of(login.headers(), "csrf");
+        let ucookie = session_header(&cookie_value_of(login.headers(), "session"), &ucsrf);
+        let page = client.get(format!("{base}/gui/api-keys")).header("cookie", &ucookie).send().await.unwrap();
+        assert_eq!(page.status().as_u16(), 200, "non-admin can read own keys page");
+        let html = page.text().await.unwrap();
+        assert!(html.contains("sam-own-key"), "own key visible");
+        assert!(!html.contains("admin-only-key"), "admin key never leaked");
+        assert!(!html.contains("unowned-key"), "unowned key never leaked");
+        assert!(!html.contains("create-key-details"), "create form hidden from non-admin");
+        for (path, body) in [
+            ("/gui/keys", format!("_csrf={ucsrf}&name=hacked-key&profile=Chat")),
+            ("/gui/keys/models", format!("_csrf={ucsrf}&key_id=x&allowed_models=a")),
+            ("/gui/keys/revoke", format!("_csrf={ucsrf}&key_id=x&confirm=1")),
+        ] {
+            let r = client.post(format!("{base}{path}"))
+                .header("cookie", &ucookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403, "non-admin POST {path} forbidden");
+        }
+        let names: Vec<String> = svc.keys().list_keys().unwrap().into_iter().map(|k| k.name).collect();
+        assert!(!names.contains(&"hacked-key".to_string()), "key set unchanged");
+        assert!(names.contains(&"sam-own-key".to_string()) && names.contains(&"admin-only-key".to_string()));
+    }
+
+    #[tokio::test]
+    async fn r1_non_admin_nav_hides_admin_links() {
+        let (_dir, state) = authed_state();
+        let svc = state.auth_service().unwrap();
+        svc.create_user("sam", "sam-password-123", "Chat").unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (asid, acsrf) = login_form(&client, &base).await;
+        let acookie = session_header(&asid, &acsrf);
+        let admin_html = client.get(format!("{base}/gui/api-keys")).header("cookie", &acookie).send().await.unwrap().text().await.unwrap();
+        assert!(admin_html.contains("href=\"/gui/users\""), "admin keeps Users link");
+        assert!(admin_html.contains("href=\"/gui/providers\""), "admin keeps Providers link");
+        let login = client.post(format!("{base}/gui/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("username=sam&password=sam-password-123")
+            .send().await.unwrap();
+        assert_eq!(login.status().as_u16(), 303);
+        let ucookie = session_header(&cookie_value_of(login.headers(), "session"), &cookie_value_of(login.headers(), "csrf"));
+        let html = client.get(format!("{base}/gui/api-keys")).header("cookie", &ucookie).send().await.unwrap().text().await.unwrap();
+        assert!(!html.contains("href=\"/gui/home\""), "non-admin brand must not link to /gui/home");
+        assert!(!html.contains("href=\"/gui/users\""), "non-admin sees no Users link");
+        assert!(!html.contains("href=\"/gui/providers\""), "non-admin sees no Providers link");
+        assert!(!html.contains("href=\"/gui/settings\""), "non-admin sees no Settings link");
+        assert!(!html.contains("href=\"/gui/wizard\""), "non-admin sees no Wizard link");
+        assert!(html.contains("href=\"/gui/api-keys\""), "non-admin still has API keys link");
+    }
+
+    #[tokio::test]
+    async fn r1_gui_users_profile_form_and_post() {
+        let (_dir, state) = authed_state();
+        let svc = state.auth_service().unwrap();
+        svc.create_user("sam", "sam-password-123", "Chat").unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let html = client.get(format!("{base}/gui/users")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("action=\"/gui/users/profile\""), "per-row profile form rendered");
+        assert!(html.contains("name=\"profile\""), "profile select rendered");
+        assert!(html.contains("value=\"Chat\" selected"), "current profile selected");
+        let no_csrf = client.post(format!("{base}/gui/users/profile"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("username=sam&profile=Viewer")
+            .send().await.unwrap();
+        assert_eq!(no_csrf.status().as_u16(), 403, "missing CSRF rejected");
+        let bad = client.post(format!("{base}/gui/users/profile"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&username=sam&profile=Nope"))
+            .send().await.unwrap();
+        assert_eq!(bad.status().as_u16(), 400, "unknown profile rejected");
+        let ok = client.post(format!("{base}/gui/users/profile"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&username=SAM&profile=Viewer"))
+            .send().await.unwrap();
+        assert_eq!(ok.status().as_u16(), 303, "profile update redirects");
+        assert!(loc(&ok).starts_with("/gui/users"), "redirects to users page");
+        assert_eq!(svc.list_users().unwrap()[0].profile, "Viewer");
+        // Non-admin cannot change profile.
+        let login = client.post(format!("{base}/gui/login"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("username=sam&password=sam-password-123")
+            .send().await.unwrap();
+        let ucookie = session_header(&cookie_value_of(login.headers(), "session"), &cookie_value_of(login.headers(), "csrf"));
+        let ucsrf = cookie_value_of(login.headers(), "csrf");
+        let forbidden = client.post(format!("{base}/gui/users/profile"))
+            .header("cookie", &ucookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={ucsrf}&username=sam&profile=Chat"))
+            .send().await.unwrap();
+        assert_eq!(forbidden.status().as_u16(), 403, "non-admin profile update forbidden");
+        assert_eq!(svc.list_users().unwrap()[0].profile, "Viewer", "profile unchanged");
+    }
+
+    #[test]
+    fn r1_gui_zen_filter_and_backend_entitlement() {
+        let config = json!({"duskrouter": {"connections": {
+            "zen-a": {"type": "opencode-zen"},
+            "or-a": {"type": "openrouter"}
+        }}});
+        let row = |provider: &str, model: &str, price: Option<f64>, cid: Option<&str>| crate::decision_models::DecisionRow {
+            model_id: model.to_string(),
+            display_name: model.to_string(),
+            provider: provider.to_string(),
+            connected: true,
+            prompt_price_per_mtok: price,
+            completion_price_per_mtok: price,
+            context_length: None,
+            benchmark: None,
+            is_active: false,
+            connection_id: cid.map(str::to_string),
+            zdr_private: true,
+        };
+        assert!(zen_row_entitled_gui(&config, &row("openrouter", "x/y", Some(1.0), None), &|_| false));
+        assert!(zen_row_entitled_gui(&config, &row("opencode-zen", "anthropic/claude-free", Some(1.0), None), &|_| false));
+        assert!(zen_row_entitled_gui(&config, &row("opencode-zen", "anthropic/claude", Some(0.0), None), &|_| false));
+        assert!(!zen_row_entitled_gui(&config, &row("opencode-zen", "anthropic/claude", Some(1.0), None), &|_| false));
+        assert!(zen_row_entitled_gui(&config, &row("opencode-zen", "anthropic/claude", Some(1.0), None), &|cid| cid == "zen-a"));
+        assert!(!zen_row_entitled_gui(&config, &row("opencode-zen", "anthropic/claude", Some(1.0), Some("zen-a")), &|cid| cid == "other"));
+        assert!(zen_row_entitled_gui(&config, &row("opencode-zen", "anthropic/claude", Some(1.0), Some("zen-a")), &|cid| cid == "zen-a"));
+        // Real backend: keyed Zen connection with no fresh zen_balance row is not entitled.
+        let (_dir, state) = authed_state();
+        let backend = AppStateBackend { state };
+        assert!(!backend.zen_balance_entitled("zen-a"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_credit_cap_saves_roundtrip_and_rejects_bad() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {"my-conn": {"type": "custom", "name": "My Conn", "baseUrl": "http://127.0.0.1:9"}}}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed provider config");
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let post = |val: &str| {
+            let (client, base, cookie, csrf, val) = (client.clone(), base.clone(), cookie.clone(), csrf.clone(), val.to_string());
+            async move {
+                client.post(format!("{base}/gui/providers/update"))
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(format!("_csrf={csrf}&id=my-conn&name=My+Conn&baseUrl=http://127.0.0.1:9&type=custom&creditCap={}", url_encode(&val)))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let read = || -> Value { serde_json::from_str(&std::fs::read_to_string(_dir.path().join("config.json")).unwrap()).unwrap() };
+        assert_eq!(post("12.5").await.status().as_u16(), 303, "valid creditCap saves");
+        assert_eq!(read()["duskrouter"]["connections"]["my-conn"]["creditCap"].as_f64(), Some(12.5), "creditCap persisted as JSON number");
+        let page = client.get(format!("{base}/gui/providers")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(page.contains("name=\"creditCap\"") && page.contains("value=\"12.5\""), "creditCap prefilled in provider form");
+        for bad in ["-1", "abc", "NaN", "inf"] {
+            assert_eq!(post(bad).await.status().as_u16(), 400, "bad creditCap {bad} rejected");
+            assert_eq!(read()["duskrouter"]["connections"]["my-conn"]["creditCap"].as_f64(), Some(12.5), "bad creditCap never written");
+        }
+        assert_eq!(post("0").await.status().as_u16(), 303, "zero removes creditCap");
+        assert!(read()["duskrouter"]["connections"]["my-conn"].get("creditCap").is_none(), "zero removes key");
+        assert_eq!(post("10").await.status().as_u16(), 303);
+        assert_eq!(post("").await.status().as_u16(), 303, "blank removes creditCap");
+        assert!(read()["duskrouter"]["connections"]["my-conn"].get("creditCap").is_none(), "blank removes key");
+        let no_csrf = client.post(format!("{base}/gui/providers/update"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("id=my-conn&creditCap=99")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status().as_u16(), 403, "CSRF enforced on creditCap save");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_csv_export_includes_shadow_served_model() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        store.record_decision(crate::store::DecisionRow {
+            ts_ms: 1798300000000,
+            request_id: "csv-shadow-test-1".to_string(),
+            router_key: "lead-agent-router".to_string(),
+            model: Some("shadow-pick-m".to_string()),
+            tier: Some("MEDIUM".to_string()),
+            status: "ok".to_string(),
+            is_shadow: true,
+            attempts_json: json!({"shadowBaseline": {"provider": "openrouter", "ref": "openrouter/served-m", "servedModel": "served-m"}, "attempts": []}).to_string(),
+            ..Default::default()
+        }).unwrap();
+        store.record_decision(crate::store::DecisionRow {
+            ts_ms: 1798300001000,
+            request_id: "csv-plain-test-2".to_string(),
+            router_key: "auto".to_string(),
+            model: Some("plain-m".to_string()),
+            tier: Some("SIMPLE".to_string()),
+            status: "ok".to_string(),
+            attempts_json: "[]".to_string(),
+            ..Default::default()
+        }).unwrap();
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let resp = client.get(format!("{base}/gui/activity/export.csv"))
+            .header("cookie", format!("session={sid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "CSV export renders");
+        let csv = resp.text().await.unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert!(lines[0].contains("served_model"), "CSV header has served_model column");
+        let idx = lines[0].split(',').position(|c| c == "served_model").expect("served_model column index");
+        let shadow_line = lines.iter().find(|l| l.contains("shadow-pick-m")).expect("shadow row");
+        assert_eq!(shadow_line.split(',').nth(idx), Some("\"served-m\""), "shadow CSV row exports actual served model");
+        let plain_line = lines.iter().find(|l| l.contains("plain-m")).expect("non-shadow row");
+        assert_eq!(plain_line.split(',').nth(idx), Some("\"\""), "non-shadow CSV row unchanged");
+    }
+}
 
 pub const THEME_CSS: &str = include_str!("../assets/theme.css");
 pub const HTMX_JS: &str = include_str!("../assets/htmx.min.js");

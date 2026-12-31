@@ -456,17 +456,11 @@ pub struct ProxyError {
     pub should_retry_false: bool,
 }
 
-/// Client-facing detail for a non-fallback upstream 400: name the
-/// upstream HTTP status (when known) and carry the upstream body text,
-/// instead of hiding a real provider rejection behind generic wording.
-fn upstream_bad_request_message(e: &UpstreamError) -> String {
-    let body = e.message.trim();
-    match e.status {
-        Some(status) if !body.is_empty() => format!("upstream HTTP {status}: {body}"),
-        Some(status) => format!("upstream HTTP {status}"),
-        None if !body.is_empty() => body.to_string(),
-        None => "upstream rejected the request".to_string(),
-    }
+/// Client-facing message for a non-fallback upstream 400: generic on
+/// purpose -- the raw upstream body never reaches the client (it stays
+/// in the internal failure record/logs that carry `e`).
+fn upstream_bad_request_message(_e: &UpstreamError) -> String {
+    "upstream rejected the request".to_string()
 }
 
 pub fn exhaustion_response(
@@ -1835,7 +1829,7 @@ async fn handle_chat_dialect(
                 &runtime, &ctx, &body, &config, &synth, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
                 &[], std::slice::from_ref(&err), 0, None,
-                &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2061,7 +2055,7 @@ async fn handle_chat_dialect(
                     &runtime, &ctx, &body, &config, &resolved, &requested_model,
                     false, "", None, grant.key_id.clone(), None,
                     &[], std::slice::from_ref(&err), 0, None,
-                    &crate::adapter::RequestAnalysis::default(), None, false, None,
+                    &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
                 );
                 return error_response(
                     StatusCode::BAD_REQUEST,
@@ -2088,7 +2082,7 @@ async fn handle_chat_dialect(
                 &runtime, &ctx, &body, &config, &resolved, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
                 &[], std::slice::from_ref(&err), 0, None,
-                &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2110,7 +2104,7 @@ async fn handle_chat_dialect(
             record_request_failure_row(
                 &runtime, &ctx, &body, &config, &resolved, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2225,7 +2219,7 @@ async fn handle_chat_dialect(
         record_request_failure_row(
             &runtime, &ctx, &body, &config, &resolved, &requested_model,
             false, "", None, grant.key_id.clone(), None,
-            &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+            &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
         );
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -2246,7 +2240,7 @@ async fn handle_chat_dialect(
             record_request_failure_row(
                 &runtime, &ctx, &body, &config, &resolved, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2269,7 +2263,7 @@ async fn handle_chat_dialect(
             record_request_failure_row(
                 &runtime, &ctx, &body, &config, &resolved, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2290,7 +2284,7 @@ async fn handle_chat_dialect(
             record_request_failure_row(
                 &runtime, &ctx, &body, &config, &resolved, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -2305,7 +2299,7 @@ async fn handle_chat_dialect(
         record_request_failure_row(
             &runtime, &ctx, &body, &config, &resolved, &requested_model,
             false, "", None, grant.key_id.clone(), None,
-            &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+            &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
         );
         return to_response(&ProxyError {
             status: 503,
@@ -2391,6 +2385,7 @@ async fn handle_chat_dialect(
     let mut pre_bump_verdict: Option<crate::jev::TierVerdict> = None;
     let mut jev_ms: Option<i64> = None;
     let mut jev_judge_serving: Option<crate::jev::JudgeServing> = None;
+    let mut jev_judge_chain: Vec<String> = Vec::new();
     let mut verdict = crate::jev::TierVerdict {
         tier: None,
         choice: None,
@@ -2427,6 +2422,14 @@ async fn handle_chat_dialect(
                 None
             };
             jev_judge_serving = serving.clone();
+            // #32c: attach the walk chain only on a fresh live Server
+            // verdict; cache/coalesced/heuristic/all-fail have no serving
+            // and must never carry a prior call's chain.
+            jev_judge_chain = if serving.is_some() {
+                jev.last_chain()
+            } else {
+                Vec::new()
+            };
             crate::api::record_live_jev_call_serving(
                 &state,
                 crate::pipeline::judge_succeeded(&verdict),
@@ -2538,7 +2541,9 @@ async fn handle_chat_dialect(
             for a in &actions {
                 // R5: capture brain pick like live branch so shadow
                 // est_cost prices the hypothetical, not forwarded model.
-                if a.type_ == "switch" {
+                // Cold distinct sessions record their first pick as
+                // `record` (same as live at 2605), so accept both.
+                if a.type_ == "switch" || a.type_ == "record" {
                     if let Some(r) = &a.ref_ {
                         if first_pick.is_none() {
                             first_pick = Some(r.clone());
@@ -2965,7 +2970,7 @@ async fn handle_chat_dialect(
             record_request_failure_row(
                 &runtime, &ctx, &body, &config, &resolved, &requested_model,
                 false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None,
+                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
             );
             return error_response(
                 StatusCode::BAD_REQUEST,
@@ -3192,6 +3197,17 @@ async fn handle_chat_dialect(
         if translated {
             attempt_body = crate::anthropic::openai_to_anthropic(&attempt_body, target);
         }
+        // hy4.1-flash: its streaming tool deltas omit id/name; force
+        // a non-stream upstream call and re-emit SSE after the 200.
+        let hy41_workaround = tool_stream_workaround_applies(
+            requested_stream, client_dialect, translated, target, &attempt_body,
+        );
+        if hy41_workaround {
+            if let Some(obj) = attempt_body.as_object_mut() {
+                obj.insert("stream".to_string(), Value::Bool(false));
+                obj.remove("stream_options");
+            }
+        }
         // Record the ladder the serve was picked from: judged/brain
         // tier when it holds this ref, else first-match (failover
         // outside that ladder keeps only today's lookup as fallback).
@@ -3233,7 +3249,7 @@ async fn handle_chat_dialect(
         let cause_for_report = cause.clone();
         let upstream_send_started_ms = crate::upstream::now_ms();
         let sent = upstream
-            .send_boxed_dialect(&ctx, target, attempt_body, requested_stream, client_dialect)
+            .send_boxed_dialect(&ctx, target, attempt_body, requested_stream && !hy41_workaround, client_dialect)
             .await;
         let up = match sent {
             Ok(u) => u,
@@ -3317,7 +3333,7 @@ async fn handle_chat_dialect(
                             is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
                             &send_failures, &errors, sends,
                             captured_turn_index, &ana, pre_step_last_ref.clone(),
-                            struggle_hit, struggle_bumped_tier.clone(),
+                            struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
                         );
                         return to_response(&ProxyError {
                             status: 400,
@@ -3336,6 +3352,9 @@ async fn handle_chat_dialect(
         // Translated Anthropic responses re-enter the commit tap as
         // OpenAI chunks (usage-only strip above applies verbatim).
         let mut up = up;
+        if hy41_workaround {
+            up = convert_openai_non_stream_to_sse(up).await;
+        }
         let commit_dialect = if translated {
             if requested_stream {
                 up.body = Box::pin(crate::anthropic::anthropic_chunks_to_openai(up.body));
@@ -3446,6 +3465,7 @@ async fn handle_chat_dialect(
                                 trial_baseline_cost,
                                 jev_capture: jev_capture.clone(),
                                 jev_judge: jev_judge_serving.clone(),
+                                judge_chain: jev_judge_chain.clone(),
                             },
                         )
                         .await;
@@ -3490,6 +3510,7 @@ async fn handle_chat_dialect(
                         trial_baseline_cost,
                         jev_capture: jev_capture.clone(),
                         jev_judge: jev_judge_serving.clone(),
+                        judge_chain: jev_judge_chain.clone(),
                     };
                     let core_row_bg = core_row.clone();
                     let tier_bg = tier_for_report.clone();
@@ -3614,7 +3635,7 @@ async fn handle_chat_dialect(
                         is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
                         &send_failures, std::slice::from_ref(&e), sends,
                         captured_turn_index, &ana, pre_step_last_ref.clone(),
-                        struggle_hit, struggle_bumped_tier.clone(),
+                        struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
                     );
                     return to_response(&ProxyError {
                         status: 400,
@@ -3660,7 +3681,7 @@ async fn handle_chat_dialect(
             is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
             &cap_failures, &errors, sends,
             captured_turn_index, &ana, pre_step_last_ref.clone(),
-            struggle_hit, struggle_bumped_tier.clone(),
+            struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
         );
     }
     to_response(&exhaustion_response(&errors, overflow_only, false))
@@ -4403,6 +4424,7 @@ fn record_request_failure_row(
     pre_step_last_ref: Option<autorouter_core_impl::ModelRef>,
     struggle_hit: bool,
     struggle_bumped_tier: Option<String>,
+    judge_chain: &[String],
 ) {
     let Some(store) = runtime.store.as_ref() else { return };
     let Some(last) = errors.last() else { return };
@@ -4415,16 +4437,7 @@ fn record_request_failure_row(
                 .unwrap_or_else(|| msgs.len().saturating_sub(1))
         })
         .unwrap_or(0);
-    let attempts = json!({
-        "attempts": send_failures.iter().map(|f| json!({
-            "candidate": format!("{}/{}", f.candidate.provider, f.candidate.model),
-            "error": format!("{:?}", f.class),
-            "status": f.status,
-            "bucket": f.bucket,
-        })).collect::<Vec<_>>(),
-        "sends": sends,
-        "preCommitFailure": true,
-    });
+    let attempts = failure_attempts_json(send_failures, sends, judge_chain);
     let input = crate::pipeline::SettlementInput {
         now_ms: crate::upstream::now_ms(),
         request_id: crate::pipeline::request_id_for(body, ctx.session_id.as_deref(), last_idx),
@@ -4565,6 +4578,8 @@ pub struct SettleThread {
     pub jev_capture: Option<crate::calibration::Capture>,
     /// Judge serving descriptor (I5) threaded to settlement.
     pub jev_judge: Option<crate::jev::JudgeServing>,
+    /// Ordered judge walk chain (#32c), attached to `attempts` on settle.
+    pub judge_chain: Vec<String>,
 }
 
 impl SettleThread {
@@ -4757,6 +4772,36 @@ fn enqueue_quality(
         }),
         &cfg,
     );
+}
+
+/// Build a pre-commit failure `attempts_json` value, attaching the
+/// captured live judge chain (#32c) only when the walk produced one.
+fn failure_attempts_json(
+    send_failures: &[crate::pipeline::SendFailureCapture],
+    sends: usize,
+    judge_chain: &[String],
+) -> Value {
+    let attempts = json!({
+        "attempts": send_failures.iter().map(|f| json!({
+            "candidate": format!("{}/{}", f.candidate.provider, f.candidate.model),
+            "error": format!("{:?}", f.class),
+            "status": f.status,
+            "bucket": f.bucket,
+        })).collect::<Vec<_>>(),
+        "sends": sends,
+        "preCommitFailure": true,
+    });
+    with_judge_chain(attempts, judge_chain)
+}
+
+/// Attach the live judge walk chain (#32c) to an object `attempts` value.
+fn with_judge_chain(mut attempts: Value, chain: &[String]) -> Value {
+    if !chain.is_empty() {
+        if let Some(obj) = attempts.as_object_mut() {
+            obj.insert("judgeChain".to_string(), serde_json::json!(chain));
+        }
+    }
+    attempts
 }
 
 /// Settles one request in the session lock after the client response
@@ -5080,6 +5125,7 @@ async fn settle_session(
             })
             .unwrap_or(0);
         let _ = request_received_ms;
+        let attempts = with_judge_chain(attempts, &thread.judge_chain);
         let input = crate::pipeline::SettlementInput {
             now_ms: now,
             request_id: crate::pipeline::request_id_for(body, ctx.session_id.as_deref(), last_idx),
@@ -5310,6 +5356,190 @@ async fn convert_anthropic_non_stream(
     up
 }
 
+/// hy4.1-flash workaround guard: opendesign streaming tool-call
+/// deltas omit `id`/`name` (rejected by @opencode/ai's OpenAI Chat
+/// parser), so stream+tools requests to that one model go upstream
+/// non-stream and are re-emitted as SSE (see
+/// `convert_openai_non_stream_to_sse`).
+fn tool_stream_workaround_applies(
+    requested_stream: bool,
+    client_dialect: crate::upstream::Dialect,
+    translated: bool,
+    target: &crate::upstream::Candidate,
+    attempt_body: &Value,
+) -> bool {
+    if !(requested_stream
+        && client_dialect == crate::upstream::Dialect::OpenAiChat
+        && !translated
+        && attempt_body["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()))
+    {
+        return false;
+    }
+    let provider = target.r.provider.as_str();
+    let model = target.r.model.as_str();
+    // Legacy: opendesign hy4.1-flash streaming tool deltas omit id/name.
+    if provider == "opendesign" && model == "hy4.1-flash" {
+        return true;
+    }
+    // #34 safety net for known-bad streamers: the local openai-compat swift
+    // connection and OpenCode / OpenCode Go deepseek-v4.1-flash.
+    if provider == "swift-(local)" {
+        let conn_type = target
+            .meta
+            .get("connectionType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return conn_type.is_empty() || conn_type == "openai-compat";
+    }
+    (provider == "opencode" || provider == "opencode-go") && model == "deepseek-v4.1-flash"
+}
+
+/// Re-emit a non-stream OpenAI chat completion as OpenAI SSE chunks
+/// (hy4.1-flash workaround): every tool index's FIRST chunk carries a
+/// non-empty `id`, `type: "function"`, and `function.name`; the full
+/// arguments follow in a second chunk for the same index.
+fn non_stream_completion_to_openai_sse(v: &Value) -> String {
+    let mut out = String::new();
+    let id = v.get("id").cloned().unwrap_or(Value::Null);
+    let created = v.get("created").cloned().unwrap_or(Value::Null);
+    let model = v.get("model").cloned().unwrap_or(Value::Null);
+    let choice = v
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let message = choice.get("message").cloned().unwrap_or(Value::Null);
+    let line = |delta: Value, finish: Value| -> String {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": id.clone(),
+                "object": "chat.completion.chunk",
+                "created": created.clone(),
+                "model": model.clone(),
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            })
+        )
+    };
+    // Content / reasoning chunk (only when something non-empty).
+    let mut delta = json!({"role": "assistant"});
+    for key in ["content", "reasoning_content", "reasoning"] {
+        if let Some(s) = message.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                delta[key] = json!(s);
+            }
+        }
+    }
+    if delta.as_object().is_some_and(|o| o.len() > 1) {
+        out.push_str(&line(delta, Value::Null));
+    }
+    // Tool calls: first chunk id+name, second chunk full arguments.
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (pos, call) in calls.iter().enumerate() {
+            let index = call
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(pos as u64);
+            let call_id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{index}"));
+            let function = call.get("function");
+            let name = function
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arguments = function
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            out.push_str(&line(
+                json!({"tool_calls": [{
+                    "index": index,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": ""},
+                }]}),
+                Value::Null,
+            ));
+            if !arguments.is_empty() {
+                out.push_str(&line(
+                    json!({"tool_calls": [{
+                        "index": index,
+                        "function": {"arguments": arguments},
+                    }]}),
+                    Value::Null,
+                ));
+            }
+        }
+    }
+    // Final chunk, usage-only chunk, terminator.
+    out.push_str(&line(
+        json!({}),
+        choice.get("finish_reason").cloned().unwrap_or(Value::Null),
+    ));
+    if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({
+                "id": id.clone(),
+                "object": "chat.completion.chunk",
+                "created": created.clone(),
+                "model": model.clone(),
+                "choices": [],
+                "usage": usage.clone(),
+            })
+        ));
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+/// hy4.1-flash workaround response side: collect the non-stream JSON
+/// body and re-emit it as OpenAI SSE chunks (same pattern as
+/// `convert_anthropic_non_stream`). Unparseable bodies pass through
+/// untouched (the tap then fails over on its own qualify check).
+async fn convert_openai_non_stream_to_sse(
+    mut up: crate::upstream::UpstreamStream,
+) -> crate::upstream::UpstreamStream {
+    let mut body = std::mem::replace(
+        &mut up.body,
+        Box::pin(futures_util::stream::empty()),
+    );
+    let mut buf = bytes::BytesMut::new();
+    let mut failed = false;
+    while let Some(item) = body.next().await {
+        match item {
+            Ok(c) => {
+                if buf.len() + c.len() > crate::upstream::MAX_UPSTREAM_BODY_BYTES {
+                    failed = true;
+                    break;
+                }
+                buf.extend_from_slice(&c);
+            }
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    let bytes = if failed {
+        bytes::Bytes::copy_from_slice(&buf)
+    } else {
+        match serde_json::from_slice::<Value>(&buf) {
+            Ok(v) => bytes::Bytes::from(non_stream_completion_to_openai_sse(&v)),
+            Err(_) => bytes::Bytes::copy_from_slice(&buf),
+        }
+    };
+    up.body = Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
+    up
+}
+
 /// Direct-pick walk (spec §1.4 step 5): no JEV, no adapter step —
 /// fit/cooldown/translation/commit gates only, in catalog order.
 #[allow(clippy::too_many_arguments)]
@@ -5408,7 +5638,7 @@ async fn serve_direct_walk(
                     &runtime, &ctx, &body, &config, &resolved, requested_model,
                     false, "", None, grant.key_id.clone(), None,
                     &[], std::slice::from_ref(&err), 0, None,
-                    &crate::adapter::RequestAnalysis::default(), None, false, None,
+                    &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
                 );
                 return error_response(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "plan_limit_reached", "plan limit reached for this provider; it is not set to fail over to another provider");
             }
@@ -5505,9 +5735,20 @@ async fn serve_direct_walk(
         if translated {
             attempt_body = crate::anthropic::openai_to_anthropic(&attempt_body, target);
         }
+        // hy4.1-flash: its streaming tool deltas omit id/name; force
+        // a non-stream upstream call and re-emit SSE after the 200.
+        let hy41_workaround = tool_stream_workaround_applies(
+            requested_stream, client_dialect, translated, target, &attempt_body,
+        );
+        if hy41_workaround {
+            if let Some(obj) = attempt_body.as_object_mut() {
+                obj.insert("stream".to_string(), Value::Bool(false));
+                obj.remove("stream_options");
+            }
+        }
         let cause = if sends == 1 { "direct".to_string() } else { "failover".to_string() };
         let sent = upstream
-            .send_boxed_dialect(ctx, target, attempt_body, requested_stream, client_dialect)
+            .send_boxed_dialect(ctx, target, attempt_body, requested_stream && !hy41_workaround, client_dialect)
             .await;
         let up = match sent {
             Ok(u) => u,
@@ -5571,7 +5812,7 @@ async fn serve_direct_walk(
                         record_request_failure_row(
                             runtime, ctx, body, config, resolved, requested_model,
                             is_shadow, "", None, grant.key_id.clone(), None,
-                            &send_failures, &errors, sends, None, &ana, None, false, None,
+                            &send_failures, &errors, sends, None, &ana, None, false, None, &[],
                         );
                         return to_response(&ProxyError {
                             status: 400,
@@ -5588,6 +5829,9 @@ async fn serve_direct_walk(
             }
         }
         let mut up = up;
+        if hy41_workaround {
+            up = convert_openai_non_stream_to_sse(up).await;
+        }
         let commit_dialect = if translated {
             if requested_stream {
                 up.body = Box::pin(crate::anthropic::anthropic_chunks_to_openai(up.body));
@@ -5691,6 +5935,7 @@ async fn serve_direct_walk(
                                 trial_baseline_cost: None,
                                 jev_capture: None,
                                 jev_judge: None,
+                                judge_chain: Vec::new(),
                             },
                         )
                         .await;
@@ -5749,6 +5994,7 @@ async fn serve_direct_walk(
                         trial_baseline_cost: None,
                         jev_capture: None,
                         jev_judge: None,
+                        judge_chain: Vec::new(),
                     };
                     tokio::spawn(async move {
                         let report = capture_bg.wait_report().await;
@@ -5801,7 +6047,7 @@ async fn serve_direct_walk(
                     record_request_failure_row(
                         runtime, ctx, body, config, resolved, requested_model,
                         is_shadow, "", None, grant.key_id.clone(), None,
-                        &send_failures, &errors, sends, None, &ana, None, false, None,
+                        &send_failures, &errors, sends, None, &ana, None, false, None, &[],
                     );
                     return to_response(&ProxyError {
                         status: 400,
@@ -5840,7 +6086,7 @@ async fn serve_direct_walk(
         record_request_failure_row(
             runtime, ctx, body, config, resolved, requested_model,
             is_shadow, "", None, grant.key_id.clone(), None,
-            &cap_failures, &errors, sends, None, &ana, None, false, None,
+            &cap_failures, &errors, sends, None, &ana, None, false, None, &[],
         );
         return to_response(&exhaustion_response(&errors, overflow_only, false));
     }
@@ -6103,6 +6349,166 @@ mod tests {
     use std::collections::BTreeMap;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn with_judge_chain_merges_only_nonempty_chain_into_object_attempts() {
+        let empty = with_judge_chain(json!({"sends": 1, "jevMs": 12}), &[]);
+        assert_eq!(empty, json!({"sends": 1, "jevMs": 12}));
+        assert!(empty.get("judgeChain").is_none(), "empty chain never adds key");
+
+        let merged = with_judge_chain(
+            json!({"sends": 1}),
+            &["torchcast skipped (resting)".into(), "~pplx answered".into()],
+        );
+        assert_eq!(merged["sends"], 1, "existing keys preserved");
+        assert_eq!(
+            merged["judgeChain"],
+            json!(["torchcast skipped (resting)", "~pplx answered"])
+        );
+
+        let non_obj = with_judge_chain(json!([1, 2]), &["a answered".into()]);
+        assert_eq!(non_obj, json!([1, 2]), "non-object attempts unchanged");
+    }
+
+    #[test]
+    fn precommit_failure_attempts_attach_live_judge_chain_only_when_present() {
+        let empty = failure_attempts_json(&[], 0, &[]);
+        assert_eq!(empty, json!({"attempts": [], "sends": 0, "preCommitFailure": true}));
+        assert!(empty.get("judgeChain").is_none(), "empty chain leaves attempts unchanged");
+
+        let chain = vec!["torchcast skipped (resting)".to_string(), "~pplx answered".to_string()];
+        let with_chain = failure_attempts_json(&[], 2, &chain);
+        assert_eq!(with_chain["preCommitFailure"], true);
+        assert_eq!(with_chain["sends"], 2);
+        assert_eq!(with_chain["judgeChain"], json!(chain));
+    }
+
+    #[test]
+    fn non_stream_completion_to_openai_sse_emits_tool_id_and_name() {
+        let completion = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "hy4.1-flash",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Let me check.",
+                    "tool_calls": [{
+                        "id": "call_abc",
+                        "type": "function",
+                        "index": 0,
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"NYC\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+        let sse = non_stream_completion_to_openai_sse(&completion);
+        assert!(sse.ends_with("data: [DONE]\n\n"), "terminator: {sse}");
+        let chunks: Vec<Value> = sse
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|p| *p != "[DONE]")
+            .map(|p| serde_json::from_str(p).expect("chunk json"))
+            .collect();
+        // Content chunk carries role + content, completion identity.
+        let content_chunk = chunks
+            .iter()
+            .find(|c| c["choices"][0]["delta"]["content"] == "Let me check.")
+            .expect("content chunk");
+        assert_eq!(content_chunk["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(content_chunk["id"], "chatcmpl-1");
+        assert_eq!(content_chunk["created"], 123);
+        assert_eq!(content_chunk["model"], "hy4.1-flash");
+        // First tool chunk for index 0: non-empty id + name + type.
+        let tool_chunks: Vec<&Value> = chunks
+            .iter()
+            .filter(|c| c["choices"][0]["delta"]["tool_calls"].is_array())
+            .collect();
+        assert_eq!(tool_chunks.len(), 2, "first id/name chunk + arguments chunk");
+        let first_tc = &tool_chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(first_tc["index"], 0);
+        assert_eq!(first_tc["id"].as_str().unwrap_or(""), "call_abc");
+        assert_eq!(first_tc["type"], "function");
+        assert_eq!(first_tc["function"]["name"], "get_weather");
+        assert_eq!(first_tc["function"]["arguments"], "");
+        // Second chunk carries the full arguments string, same index.
+        let args_tc = &tool_chunks[1]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(args_tc["index"], 0);
+        assert_eq!(args_tc["function"]["arguments"], "{\"city\":\"NYC\"}");
+        // Final chunk: empty delta + finish_reason tool_calls.
+        let finish = chunks
+            .iter()
+            .find(|c| c["choices"][0]["finish_reason"] == "tool_calls")
+            .expect("finish chunk");
+        assert_eq!(finish["choices"][0]["delta"], json!({}));
+        // Usage-only chunk, empty choices.
+        let usage = chunks
+            .iter()
+            .find(|c| c["choices"].as_array().is_some_and(|a| a.is_empty()))
+            .expect("usage chunk");
+        assert_eq!(usage["usage"]["total_tokens"], 15);
+    }
+
+    #[test]
+    fn tool_stream_workaround_applies_only_to_opendesign_hy41_flash_with_tools() {
+        use crate::upstream::{Candidate, Dialect};
+        let mut target = Candidate::new(autorouter_core_impl::ModelRef {
+            provider: "opendesign".into(),
+            model: "hy4.1-flash".into(),
+            variant: None,
+            cost_per_1k: None,
+        });
+        let with_tools = json!({"tools": [{"type": "function", "function": {"name": "f"}}]});
+        assert!(tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &target, &with_tools));
+        // Non-stream client request: no workaround.
+        assert!(!tool_stream_workaround_applies(false, Dialect::OpenAiChat, false, &target, &with_tools));
+        // Translated Anthropic-native path: no workaround.
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, true, &target, &with_tools));
+        // Non-OpenAI client dialect: no workaround.
+        assert!(!tool_stream_workaround_applies(true, Dialect::AnthropicMessages, false, &target, &with_tools));
+        // No tools / empty tools: no workaround.
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &target, &json!({"messages": []})));
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &target, &json!({"tools": []})));
+        // Other models / providers: no workaround.
+        target.r.model = "deepseek-v4.1-flash".into();
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &target, &with_tools));
+        target.r.model = "hy4.1-flash".into();
+        target.r.provider = "other".into();
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &target, &with_tools));
+        // #34: known-bad streamers also force the non-stream safety net —
+        // the local openai-compat swift connection and opencode/opencode-go
+        // deepseek-v4.1-flash — only for streaming tool requests.
+        let mut swift = Candidate::new(autorouter_core_impl::ModelRef {
+            provider: "swift-(local)".into(),
+            model: "qwen4-35b-a3b-ud-iq3-xxs".into(),
+            variant: None,
+            cost_per_1k: None,
+        });
+        swift.meta.insert("connectionType".into(), json!("openai-compat"));
+        assert!(tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &swift, &with_tools));
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &swift, &json!({"messages": []})));
+        assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, true, &swift, &with_tools));
+        assert!(!tool_stream_workaround_applies(false, Dialect::OpenAiChat, false, &swift, &with_tools));
+        for prov in ["opencode", "opencode-go"] {
+            let mut ds = Candidate::new(autorouter_core_impl::ModelRef {
+                provider: prov.into(),
+                model: "deepseek-v4.1-flash".into(),
+                variant: None,
+                cost_per_1k: None,
+            });
+            assert!(
+                tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &ds, &with_tools),
+                "provider {prov} deepseek tool stream"
+            );
+            assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &ds, &json!({"messages": []})), "no tools -> no workaround ({prov})");
+            ds.r.model = "deepseek-v4.1-flash-free".into();
+            assert!(!tool_stream_workaround_applies(true, Dialect::OpenAiChat, false, &ds, &with_tools), "other model stays streaming ({prov})");
+        }
+    }
 
     #[test]
     fn row_is_tier_escalation_matches_core_cause_and_tier_up_only() {
@@ -6817,6 +7223,19 @@ mod tests {
         assert_eq!(bad.status, 400);
         assert_eq!(bad.code, "upstream_bad_request");
         assert!(bad.should_retry_false);
+
+        let raw = "[code=upstream_error] Upstream model service failed to complete the request. Please retry later.";
+        let err = UpstreamError {
+            status: Some(400),
+            retry_after_s: None,
+            class: ErrorClass::BadRequest,
+            message: format!("upstream HTTP 400: {raw}"),
+            pre_commit: true,
+        };
+        let scrubbed = upstream_bad_request_message(&err);
+        assert!(!scrubbed.contains(raw));
+        assert!(!scrubbed.contains("upstream_error"));
+        assert!(!scrubbed.contains("400"));
 
         // §25: all failures provider-limited with stated resets ->
         // Retry-After is seconds to the earliest stated reset (may
@@ -11593,7 +12012,8 @@ mod tests {
         handle.abort();
     }
 
-    // Item 2a: /v1/responses upstream 400 surfaces status + message.
+    // Item 2a: /v1/responses upstream 400 returns a generic body; raw
+    // upstream status/detail never reaches the client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn responses_upstream_400_surfaces_status_and_message() {
         let resp_server = MockServer::start().await;
@@ -11621,8 +12041,8 @@ mod tests {
         assert_eq!(resp.status(), 400);
         let b: Value = resp.json().await.unwrap();
         let msg = b["error"]["message"].as_str().unwrap_or("");
-        assert!(msg.contains("400"), "message must name upstream status: {msg}");
-        assert!(msg.contains("bad input xyz"), "message must carry upstream body: {msg}");
+        assert_eq!(msg, "upstream rejected the request");
+        assert!(!msg.contains("bad input xyz"), "must not leak upstream body: {msg}");
         handle.abort();
     }
 

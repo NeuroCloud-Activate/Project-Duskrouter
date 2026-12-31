@@ -466,6 +466,12 @@ details.row-card > summary.row-summary .row-status { margin-left: auto; color: v
 details.row-card:not([open]) > summary.row-summary .row-title .provider-name { white-space: nowrap; overflow-wrap: normal; overflow: visible; text-overflow: clip; max-width: none; }
 details.row-card:not([open]) > summary.row-summary .row-title { flex: 1 1 auto; min-width: 0; }
 details.row-card:not([open]) > summary.row-summary .row-status { flex: 0 1 auto; white-space: normal; overflow-wrap: anywhere; text-align: left; margin-left: 0; }
+/* #9: provider status + usage sits directly under the provider title. */
+details.row-card > summary.provider-summary { flex-direction: column; align-items: flex-start; gap: 2px; }
+details.row-card:not([open]) > summary.provider-summary .row-title { flex: 0 0 auto; }
+details.row-card > summary.provider-summary .row-status,
+details.row-card:not([open]) > summary.provider-summary .row-status { margin-left: 0; flex: 0 0 auto; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.provider-field textarea { width: 100%; box-sizing: border-box; }
 /* Open-row Settings: every label above its control, same width/spacing. */
 .provider-field { display: block; margin: 0 0 var(--space-3); }
 .provider-field > span { display: block; margin-bottom: var(--space-1); font-weight: var(--weight-medium); }
@@ -712,6 +718,20 @@ select option:checked { background: var(--surface-3); color: var(--text-primary)
 .router-mode-line label:has(input:checked) { background: var(--section-tab-bg); color: var(--section-tab-text); border-color: var(--section-tab-bg); font-weight: var(--weight-bold); }
 @media (max-width: 759px) { .router-mode-line > strong { flex: 1 0 100%; } }
 .app-shell.frame-390 .router-mode-line > strong { flex: 1 0 100%; }
+/* #13: the callable model name matches the light "Selected router" text. */
+.router-mode-line + p.muted code { color: var(--text-primary); font-weight: var(--weight-bold); }
+.router-call-model { color: var(--text-primary); font-weight: var(--weight-bold); }
+/* #14: compact selectable router list (replaces tab-sized buttons). */
+.router-picker-row { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+.router-picker-row select { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+#router-picker { box-sizing: border-box; height: var(--touch-min); max-width: 100%; }
+.effort-select { max-width: 100%; }
+/* #22: compact stacked usage-order preview, no horizontal overflow. */
+.usage-preview-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
+.usage-preview-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.usage-preview-rank { font-weight: var(--weight-bold); }
+.usage-preview-cost { font-size: var(--font-sm); }
+.usage-preview-skip { flex: 1 0 100%; color: var(--text-warn, var(--text-muted)); font-size: var(--font-sm); }
 
 /* sv-2026-12-28 + fc: phone rows show only the first four non-detail
    columns (app.js sheds the rest into the tapped row for EVERY grid);
@@ -754,6 +774,27 @@ columns fit the width, hidden detail columns ride the tapped row. */
 .grid-detail-row td { white-space: normal; overflow-wrap: break-word; }
 .app-shell.frame-390 .grid-detail-row td { white-space: normal; overflow-wrap: break-word; }
 
+/* #6/#33: row disclosure button beside the model name (replaces the old
+   clipped keys-menu dots) and the #30 member list in the expanded row. */
+.row-menu-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 4px; margin-left: 4px; background: transparent; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text-secondary); line-height: 1; cursor: pointer; }
+.row-menu-btn[aria-expanded="true"] { background: var(--surface-3); color: var(--text-primary); }
+.model-members { list-style: none; margin: 0 0 var(--space-2); padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+/* #7: active-filter chips above the grid table. */
+.grid-active-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin: 0 0 var(--space-2); }
+.grid-filter-chip { display: inline-flex; align-items: center; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); padding: 2px var(--space-2); font-size: var(--text-xs); background: var(--surface-3); }
+.grid-filter-count { color: var(--text-muted); font-size: var(--text-xs); }
+.grid-clear-filters { flex: 0 0 auto; min-height: 36px; }
+/* #6: Models is collapsible even though its wrapper keeps the pinned
+   data-grid-scroll marker: override the phone scroll-grid rules. */
+.grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: hidden; }
+@media (max-width: 759px) {
+  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid { table-layout: fixed !important; width: 100% !important; min-width: 0 !important; max-width: none !important; }
+  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid th, .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid td { overflow: hidden; white-space: normal; }
+}
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: hidden; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid { table-layout: fixed !important; width: 100% !important; min-width: 0 !important; max-width: none !important; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid th, .app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid td { overflow: hidden; white-space: normal; }
+
 /* Interactive per-model details carried into the expanded grid row. */
 .grid-detail-block { margin-top: var(--space-2); overflow-x: auto; max-width: 100%; }
 .grid-detail-label { font-weight: var(--weight-medium); }
@@ -784,6 +825,12 @@ details.row-card > summary:not(.row-summary):not(.wiz-models-summary)::-webkit-d
    list below it, wrapping as whole tokens at any phone width. */
 details.row-card > summary:has(.tier-model-list) { flex-direction: column; align-items: flex-start; row-gap: var(--space-2); padding: var(--space-3); }
 .tier-model-list { display: block; flex: 1 1 100%; min-width: 0; max-width: 100%; box-sizing: border-box; white-space: normal; overflow-wrap: break-word; overflow: visible; text-overflow: clip; line-height: 1.5; font-size: var(--text-sm); }
+
+/* Home router rows: Live/Shadow badge sits on the same line as the router
+   name (wraps below on narrow phones without horizontal overflow). */
+.router-row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: var(--space-2); }
+.router-row-head h3 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.router-row-head .mode-chip { flex: 0 0 auto; }
 
 /* Model combobox (2026-12-28): typeable search input + toggle over the
    native select (kept in the form as the submitted field, hidden

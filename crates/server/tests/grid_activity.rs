@@ -210,8 +210,8 @@ fn review_fix_templates_wired() {
     // Expand control sits OUTSIDE the model field (field wraps full-width
     // under it so long model names stay visible), not a lone actions row.
     assert!(
-        ROUTERS.contains("class=\"model-select\"") && ROUTERS.contains("cell-custom-btn"),
-        "model drop-down with an explicit custom-model button"
+        ROUTERS.contains("class=\"model-select\"") && !ROUTERS.contains("cell-custom-btn"),
+        "model drop-down kept; explicit custom-model button removed (#23)"
     );
     assert!(
         !ROUTERS.contains("cell-actions"),

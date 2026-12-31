@@ -393,7 +393,7 @@ fn row_for(
         // bare model-id match would mark the same id on every provider.
         is_active: model_id == active_model && provider == active_provider,
         connection_id,
-        zdr_private: matches!(provider, "local-judge" | "opencode-zen"),
+        zdr_private: matches!(provider, "local-judge" | "opencode-zen" | "openrouter"),
     }
 }
 
@@ -746,6 +746,16 @@ pub async fn build_decision_models(
             Ok(payload) => {
                 fetched.insert(provider.clone(), clock().to_string());
                 let mut parsed = parse_listing(provider, &payload, *connected, &active.model, active_label);
+                // Keyless Zen listing is the public catalogue, never proof of
+                // PAYG entitlement: only free variants stay visible without a key.
+                let keyed = source.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+                if provider == "opencode-zen" && !keyed {
+                    parsed.retain(|r| crate::catalog::zen_model_is_free(
+                        &r.model_id,
+                        r.prompt_price_per_mtok,
+                        r.completion_price_per_mtok,
+                    ));
+                }
                 if let Some(cid) = source.connection_id.clone() {
                     for r in &mut parsed {
                         r.connection_id = Some(cid.clone());
@@ -808,6 +818,13 @@ pub async fn build_decision_models(
         ));
     }
 
+    if !input.settings.force_zdr {
+        for r in &mut rows {
+            if matches!(r.provider.as_str(), "openrouter" | "opencode-zen") {
+                r.zdr_private = false;
+            }
+        }
+    }
     rows.sort_by(|a, b| {
         b.is_active
             .cmp(&a.is_active)
@@ -947,11 +964,145 @@ mod tests {
     #[test]
     fn decision_row_zdr_private_by_provider() {
         let or_payload = serde_json::json!({"data": [{"id": "j1", "architecture": {"output_modalities": ["decisions"]}}]});
-        assert!(!parse_listing("openrouter", &or_payload, true, "", "local-judge")[0].zdr_private,
-            "openrouter decisions are not marked private (no forced-ZDR signal here)");
+        assert!(parse_listing("openrouter", &or_payload, true, "", "local-judge")[0].zdr_private,
+            "openrouter decisions inherit the forced-ZDR default (catalog zdr_private_for_entry)");
         let zen_payload = serde_json::json!({"data": [{"id": "jev-1.14", "type": "decision", "api": {"systemone": {"base_url": "https://x"}}}]});
         assert!(parse_listing("opencode-zen", &zen_payload, true, "", "local-judge")[0].zdr_private,
             "opencode-zen decision rows are ZDR/private");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn openrouter_decision_rows_follow_force_zdr_setting() {
+        let mk = |payload: Value| {
+            axum::Router::new().route(
+                "/models",
+                axum::routing::get(move || {
+                    let p = payload.clone();
+                    async move { axum::Json(p) }
+                }),
+            )
+        };
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l1, mk(serde_json::json!({"data": [{"id": "org/judge", "architecture": {"output_modalities": ["decisions"]}}]}))).await;
+        });
+        let source = ProviderListingSource {
+            provider: "openrouter".to_string(),
+            listing_url: format!("http://{a1}/models"),
+            api_key: None,
+            connection_id: None,
+        };
+        let mut s = settings();
+        s.jev_provider = "openrouter".into();
+        s.jev_url = crate::jev::DEFAULT_OPENROUTER_JEV_URL.to_string();
+        s.force_zdr = true;
+        let input = DecisionModelsInput { settings: s.clone(), connected_providers: BTreeMap::new(), clock: None, listing_budget: None };
+        let data = build_decision_models(&input, std::slice::from_ref(&source)).await;
+        let row = data.rows.iter().find(|r| r.model_id == "org/judge").expect("openrouter judge row");
+        assert!(row.zdr_private, "forced ZDR default marks openrouter decision row private");
+        s.force_zdr = false;
+        let input2 = DecisionModelsInput { settings: s, connected_providers: BTreeMap::new(), clock: None, listing_budget: None };
+        let data2 = build_decision_models(&input2, std::slice::from_ref(&source)).await;
+        let row2 = data2.rows.iter().find(|r| r.model_id == "org/judge").expect("openrouter judge row");
+        assert!(!row2.zdr_private, "explicit forceZdr=false clears openrouter private flag");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zen_decision_rows_follow_force_zdr_setting() {
+        let payload = serde_json::json!({"data": [
+            {"id": "jev-1.14", "type": "decision", "api": {"systemone": {"base_url": "https://x"}}}
+        ]});
+        let router = axum::Router::new().route(
+            "/models",
+            axum::routing::get(move || { let p = payload.clone(); async move { axum::Json(p) } }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(l1, router).await; });
+        let source = ProviderListingSource {
+            provider: "opencode-zen".to_string(),
+            listing_url: format!("http://{a1}/models"),
+            api_key: Some("sk-zen-test-key".to_string()),
+            connection_id: Some("zenconn".to_string()),
+        };
+        let mut s = settings();
+        s.force_zdr = true;
+        let input = DecisionModelsInput { settings: s.clone(), connected_providers: BTreeMap::new(), clock: None, listing_budget: None };
+        let data = build_decision_models(&input, &[source.clone()]).await;
+        let row = data.rows.iter().find(|r| r.model_id == "jev-1.14").expect("zen judge row");
+        assert!(row.zdr_private, "forced ZDR marks zen decision row private");
+        s.force_zdr = false;
+        let input2 = DecisionModelsInput { settings: s, connected_providers: BTreeMap::new(), clock: None, listing_budget: None };
+        let data2 = build_decision_models(&input2, &[source]).await;
+        let row2 = data2.rows.iter().find(|r| r.model_id == "jev-1.14").expect("zen judge row");
+        assert!(!row2.zdr_private, "forceZdr=false clears zen private flag");
+    }
+
+    #[test]
+    fn keyless_zen_listing_keeps_only_free_decision_rows() {
+        // Build with a keyless opencode-zen source: paid decision rows dropped, free kept.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let payload = serde_json::json!({"data": [
+            {"id": "jev-1.14", "type": "decision", "api": {"systemone": {"base_url": "https://x"}},
+             "cost": {"text": {"input": {"price": 0.042}, "output": {"price": 0}}}},
+            {"id": "jev-1.13-free", "type": "decision", "api": {"systemone": {"base_url": "https://x"}},
+             "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}},
+            {"id": "jev-zero-price", "type": "decision", "api": {"systemone": {"base_url": "https://x"}},
+             "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}},
+            {"id": "jev-paid-nonzero", "type": "decision", "api": {"systemone": {"base_url": "https://x"}},
+             "cost": {"text": {"input": {"price": 0.1}, "output": {"price": 0.05}}}}
+        ]});
+        let router = axum::Router::new().route(
+            "/models",
+            axum::routing::get(move || { let p = payload.clone(); async move { axum::Json(p) } }),
+        );
+        rt.block_on(async move {
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a1 = l1.local_addr().unwrap();
+            tokio::spawn(async move { let _ = axum::serve(l1, router).await; });
+            let source = ProviderListingSource {
+                provider: "opencode-zen".to_string(),
+                listing_url: format!("http://{a1}/models"),
+                api_key: None,
+                connection_id: None,
+            };
+            let input = DecisionModelsInput { settings: settings(), connected_providers: BTreeMap::new(), clock: None, listing_budget: None };
+            let data = build_decision_models(&input, &[source]).await;
+            let ids: Vec<&str> = data.rows.iter().map(|r| r.model_id.as_str()).collect();
+            assert!(ids.contains(&"jev-1.13-free"), "free zen decision kept: {ids:?}");
+            assert!(ids.contains(&"jev-zero-price"), "0/0-priced zen row kept without 'free' in id: {ids:?}");
+            assert!(!ids.contains(&"jev-1.14"), "keyless listing cannot prove paid zen entitlement: {ids:?}");
+            assert!(!ids.contains(&"jev-paid-nonzero"), "paid row without 'free' in id stays excluded: {ids:?}");
+        });
+    }
+
+    #[test]
+    fn keyed_zen_listing_is_entitled() {
+        // parse_listing itself is pure; build_decision_models with an api_key trusts the keyed listing.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let payload = serde_json::json!({"data": [
+            {"id": "jev-1.14", "type": "decision", "api": {"systemone": {"base_url": "https://x"}},
+             "cost": {"text": {"input": {"price": 0.042}, "output": {"price": 0}}}}
+        ]});
+        let router = axum::Router::new().route(
+            "/models",
+            axum::routing::get(move || { let p = payload.clone(); async move { axum::Json(p) } }),
+        );
+        rt.block_on(async move {
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a1 = l1.local_addr().unwrap();
+            tokio::spawn(async move { let _ = axum::serve(l1, router).await; });
+            let source = ProviderListingSource {
+                provider: "opencode-zen".to_string(),
+                listing_url: format!("http://{a1}/models"),
+                api_key: Some("sk-zen-test-key".to_string()),
+                connection_id: Some("zenconn".to_string()),
+            };
+            let input = DecisionModelsInput { settings: settings(), connected_providers: BTreeMap::new(), clock: None, listing_budget: None };
+            let data = build_decision_models(&input, &[source]).await;
+            assert!(data.rows.iter().any(|r| r.model_id == "jev-1.14"), "keyed listing keeps paid zen row: {:?}", data.rows);
+        });
     }
 
     #[test]
