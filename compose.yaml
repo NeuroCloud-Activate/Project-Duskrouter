@@ -105,12 +105,19 @@ services:
       HOME: /home/claude
       CLAUDE_EXE: claude
       DISABLE_UPDATES: 1
+      TMPDIR: /tmp
+      CLAUDE_SIDECAR_WORK_DIR: /tmp
       DARKROUTER_URL: http://duskrouter:4141
       DARKROUTER_USAGE_CONN_ID: claude-bridge
     volumes:
       - claude-creds:/home/claude/.claude
       - ./data-host/claude-bridge.secret:/run/secrets/claude-bridge.secret:ro
     read_only: true
+    # Claude CLI spawns its session temp dir and helper binaries under
+    # /tmp/claude-<uid>; read-only rootfs or noexec /tmp fails CLI probes
+    # (healthz logged_in=false / claude_version=unknown, login fails).
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,exec,size=256m
     security_opt:
       - "no-new-privileges:true"
     cap_drop:

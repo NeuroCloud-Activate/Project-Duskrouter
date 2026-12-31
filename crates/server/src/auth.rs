@@ -1332,7 +1332,12 @@ impl AuthService {
                 "refusing to store usage refresh token for '{provider_id}': *__usage_refresh keys are never stored (the sidecar CLI owns refresh)"
             ));
         }
-        self.with_secrets(|s| {
+        // Commit to memory only after the save succeeds so a failed persist
+        // never leaves an unsaved key active in memory (lock held across save).
+        let mut guard = self.secrets.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = (*guard).clone();
+        {
+            let s = next.as_object_mut().expect("secrets is an object");
             let entry = s
                 .entry("providerKeys".to_string())
                 .or_insert_with(|| json!({}));
@@ -1345,8 +1350,10 @@ impl AuthService {
                     obj.remove(provider_id);
                 }
             }
-        });
-        self.persist()
+        }
+        save_secrets(&self.data_dir, &next)?;
+        *guard = next;
+        Ok(())
     }
 
     /// Deploy blocker 1: purge legacy headless secrets and any stored
@@ -2703,5 +2710,28 @@ mod tests {
         let relog = svc.verify_login_identity("sam", "sam-password-123").await.unwrap();
         assert_eq!(relog.profile, "Viewer");
         assert_eq!(svc.list_users().unwrap()[0].profile, "Viewer");
+    }
+
+    #[test]
+    fn set_provider_key_persist_failure_keeps_memory_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let svc = AuthService::open(dir.path().to_path_buf(), store).unwrap();
+        svc.set_provider_key("other-conn", Some("sk-existing")).unwrap();
+        assert_eq!(svc.provider_key("other-conn").as_deref(), Some("sk-existing"));
+        // Corrupt the storage key so the next encrypt/save fails at load_storage_key.
+        std::fs::write(dir.path().join("storage.key"), "not-a-valid-key").unwrap();
+        let res = svc.set_provider_key("claude-sidecar", Some("sk-unsaved"));
+        assert!(res.is_err(), "save with corrupted key must fail");
+        assert_eq!(
+            svc.provider_key("claude-sidecar"),
+            None,
+            "unsaved key must not remain in memory"
+        );
+        assert_eq!(
+            svc.provider_key("other-conn").as_deref(),
+            Some("sk-existing"),
+            "existing keys unchanged in memory"
+        );
     }
 }

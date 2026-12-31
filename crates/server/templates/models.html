@@ -45,7 +45,7 @@
 <tbody>
 {% for m in model_rows %}
 <tr>
-<td data-sort="{{ m.model }}" title="{{ m.model }}"><code>{{ m.model_short }}</code>{% if m.free_first %} <span class="tag-free">Free first</span>{% endif %} <button type="button" class="row-menu-btn" aria-label="Show model details" aria-expanded="false">⋮</button></td>
+<td data-sort="{{ m.model }}" title="{{ m.model }}"><code>{{ m.model_short }}</code>{% if m.cooling %} <details class="cool-mark"><summary class="cool-mark-btn" title="{{ m.cooldown_detail }}" aria-label="Cooling down: {{ m.cooldown_detail }}"><svg class="cool-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1M12 5l-2 2M12 5l2 2M12 19l-2-2M12 19l2-2M5 12l2-2M5 12l2 2M19 12l-2-2M19 12l-2 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></summary><span class="cool-detail">{{ m.cooldown_detail }}</span></details>{% endif %}{% if m.free_first %} <span class="tag-free">Free first</span>{% endif %} <button type="button" class="row-menu-btn" aria-label="Show model details" aria-expanded="false"><svg class="row-menu-dots" viewBox="0 0 8 24" width="8" height="24" aria-hidden="true" focusable="false"><circle cx="4" cy="4" r="2.4"/><circle cx="4" cy="12" r="2.4"/><circle cx="4" cy="20" r="2.4"/></svg></button></td>
 <td>{% if m.has_aa %}{{ m.aa_label }}{% else %}—{% endif %}</td>
 <td>{% if m.has_tb %}{{ m.tb_label }}{% else %}—{% endif %}</td>
 <td data-sort="{{ m.ctx_label }}">{% if m.ctx_label != "" %}{{ m.ctx_label }}{% else %}—{% endif %}</td>

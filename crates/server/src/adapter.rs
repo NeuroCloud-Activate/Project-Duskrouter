@@ -365,6 +365,9 @@ struct ShareInner {
     price_epoch: u64,
     price_cache: Option<(String, Arc<Config>)>,
     cooldown_floors: BTreeMap<String, u64>,
+    /// Issue 12: active local-model lanes keyed by `provider/model`
+    /// (a permit is held until the committed body/stream ends).
+    active_lanes: BTreeMap<String, usize>,
     /// Slice 5 (§5.9/§8): turn-scoped trial counter — keyed by
     /// `(router, sha256(turn-identity))`, incremented only on the
     /// first request-step of a turn (`trial_turn_seen`), so a
@@ -549,8 +552,38 @@ impl ShareTracker {
         }
     }
 
+    /// Current floor for one ref key (max published), for tests/GUI.
+    pub fn cooldown_floor_until(&self, r: &ModelRef) -> Option<u64> {
+        lock(&self.inner).cooldown_floors.get(&ref_key_of(r)).copied()
+    }
+
     pub fn clear_cooldown_floors(&self) {
         lock(&self.inner).cooldown_floors.clear();
+    }
+
+    /// Issue 12: acquire one local-model lane permit if `active < cap`
+    /// (non-blocking). The permit releases on Drop, so callers hold it
+    /// until the committed body/stream ends.
+    pub fn try_acquire_lane(self: &Arc<Self>, key: &str, cap: usize) -> Option<LanePermit> {
+        if cap == 0 {
+            return None;
+        }
+        let mut g = lock(&self.inner);
+        let count = g.active_lanes.entry(key.to_string()).or_insert(0);
+        if *count >= cap {
+            return None;
+        }
+        *count += 1;
+        Some(LanePermit { owner: Arc::clone(self), key: key.to_string() })
+    }
+
+    /// Active lane count for one key (tests).
+    pub fn active_lane_count(&self, key: &str) -> usize {
+        lock(&self.inner)
+            .active_lanes
+            .get(key)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Served count for one `(router, tier, group, provider)` (0 if none).
@@ -572,6 +605,26 @@ impl ShareTracker {
             .get(&key)
             .map(|m| m.values().sum())
             .unwrap_or(0.0)
+    }
+}
+
+/// Holds one local-model lane until dropped.
+pub struct LanePermit {
+    owner: Arc<ShareTracker>,
+    key: String,
+}
+
+impl Drop for LanePermit {
+    fn drop(&mut self) {
+        let mut g = lock(&self.owner.inner);
+        if let Some(c) = g.active_lanes.get_mut(&self.key) {
+            if *c > 0 {
+                *c -= 1;
+            }
+            if *c == 0 {
+                g.active_lanes.remove(&self.key);
+            }
+        }
     }
 }
 

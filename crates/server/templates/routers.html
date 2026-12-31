@@ -145,8 +145,9 @@
     <label>Max step-ups (tiers) <select name="escalation_cap" aria-label="Highest step allowed">{% for o in escalation_cap_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
     <label>Rest after switch (seconds) <select name="cooldown_ms" aria-label="Rest after switch in seconds">{% for o in cooldown_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
     <label>Largest request size allowed (tokens) <select name="context_limit" aria-label="Largest request size allowed">{% for o in context_limit_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select></label>
+    <label>This router's context window (tokens) <input name="router_context_window" type="number" inputmode="numeric" min="0" max="10000000" step="1024" value="{{ router_context_window }}" placeholder="blank = default" aria-label="This router's largest request size in tokens"></label>
     </div>
-    <p class="muted">A cooled model is skipped for this many seconds after a failure. Requests larger than the context limit are refused.</p>
+    <p class="muted">A cooled model is skipped for this many seconds after a failure. Requests larger than the context limit are refused. Per-router context window: blank uses the default, 0 means no router limit, 1024 to 10000000 advertises the smaller of this and the models' own windows.</p>
     <details class="disclosure">
     <summary>Advanced rules</summary>
     <label>Savings baseline model (optional override)

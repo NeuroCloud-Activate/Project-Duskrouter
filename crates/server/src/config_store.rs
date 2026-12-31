@@ -377,6 +377,11 @@ pub struct DuskRouterSettings {
     /// Never a secret; never used for routing.
     pub jev_name: String,
     pub jev_url: String,
+    /// `duskrouter.localJudgeUrl`: the local TorchCast shim endpoint used
+    /// for the local-judge listing and fallback target even when
+    /// `jevProvider` is `openrouter` (whose `jevUrl` is OpenRouter's
+    /// public base). Defaults to `DEFAULT_JEV_URL`.
+    pub local_judge_url: String,
     pub jev_model: String,
     pub jev_timeout_ms: u64,
     pub jev_max_in_flight: u64,
@@ -402,6 +407,11 @@ pub struct DuskRouterSettings {
     pub context_limit: u64,
     pub output_limit: u64,
     pub max_failover_attempts: u32,
+    /// `duskrouter.localLaneCap` (default 0 = no cap; issue 12):
+    /// per-model active-lane cap for local/private upstream models.
+    /// Per-model overrides in `duskrouter.models["conn/model"].laneCap`
+    /// or `duskrouter.connections.<id>.models.<model>.laneCap` win.
+    pub local_lane_cap: u64,
     pub first_chunk_timeout_ms: u64,
     pub image_token_estimate: u64,
     pub retention_rows: u64,
@@ -502,6 +512,7 @@ impl Default for DuskRouterSettings {
             jev_provider: "shim".to_string(),
             jev_name: String::new(),
             jev_url: "http://127.0.0.1:8013/v1/systemone".to_string(),
+            local_judge_url: crate::jev::DEFAULT_JEV_URL.to_string(),
             jev_model: "torchcast-decision-4b-v1.3".to_string(),
             jev_timeout_ms: 2000,
             jev_max_in_flight: 4,
@@ -514,6 +525,8 @@ impl Default for DuskRouterSettings {
             context_limit: 256_000,
             output_limit: 32_768,
             max_failover_attempts: 4,
+            // 0 = opt-in: local lane capping is off until configured.
+            local_lane_cap: 0,
             first_chunk_timeout_ms: 60_000,
             image_token_estimate: 2000,
             retention_rows: 100_000,
@@ -737,7 +750,9 @@ pub fn build_runtime(text: &str) -> Result<RuntimeConfig, String> {
     // Per-router JEV raw-shape gate (mirrors trial): core drops wrong
     // shapes silently, so the write path rejects them here.
     validate_jev_shape(text)?;
-    validate_context_window_shape(text)?;
+    let clamped = validate_context_window_shape(text)?;
+    let text = clamped.as_deref().unwrap_or(text);
+    validate_numeric_shape(text)?;
     // Claude migration on load: saved `claude-headless/*` refs become
     // `claude-bridge/*` and the dead headless connection is dropped
     // (idempotent; no-op when no bridge connection exists). The
@@ -935,39 +950,117 @@ fn validate_jev_shape(text: &str) -> Result<(), String> {
 /// Per-router advertised-context raw-shape validation
 /// (`auto.contextWindow` / `auto.routers.*.contextWindow`, also accepting
 /// the `context_window` spelling): absent/`null` unconfigured (allowed).
-/// Present must be a finite number, `0` or `>= 1024`, `<= 10_000_000`.
-/// Errors name the exact offending path.
-fn validate_context_window_shape(text: &str) -> Result<(), String> {
+/// A finite non-negative number is required; legacy out-of-range values
+/// (1..1023 or >10_000_000) are clamped with a warning instead of blocking
+/// config load. Returns clamped text when any value changed.
+fn validate_context_window_shape(text: &str) -> Result<Option<String>, String> {
+    let Ok(mut doc) = serde_json::from_str::<Value>(text) else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    fn check(label: &str, obj: &mut Value, changed: &mut bool) -> Result<(), String> {
+        let Some(map) = obj.as_object_mut() else {
+            return Ok(());
+        };
+        for key in ["contextWindow", "context_window"] {
+            let Some(v) = map.get(key) else { continue; };
+            if v.is_null() {
+                continue;
+            }
+            let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) else {
+                return Err(format!(
+                    "{label}.{key}: must be a non-negative number, got {v}"
+                ));
+            };
+            let clamped = if f == 0.0 {
+                None
+            } else if f < 1024.0 {
+                Some(1024u64)
+            } else if f > 10_000_000.0 {
+                Some(10_000_000u64)
+            } else {
+                None
+            };
+            if let Some(c) = clamped {
+                tracing::warn!("{label}.{key}: legacy contextWindow {v} clamped to {c}");
+                map.insert(key.to_string(), json!(c));
+                *changed = true;
+            }
+        }
+        Ok(())
+    }
+    if let Some(auto) = doc.pointer_mut("/auto") {
+        check("auto", auto, &mut changed)?;
+    }
+    if let Some(routers) = doc.pointer_mut("/auto/routers").and_then(|v| v.as_object_mut()) {
+        for (key, router) in routers {
+            check(&format!("auto.routers.{key}"), router, &mut changed)?;
+        }
+    }
+    Ok(if changed { serde_json::to_string(&doc).ok() } else { None })
+}
+
+/// Raw-shape gate for numeric fields core silently drops or replaces during
+/// normalization (`localLaneCap`, `laneCap`, per-router `cooldownMs` and
+/// `maxFailoverAttempts`). Must run on the raw text before `parse_merged_config`.
+fn validate_numeric_shape(text: &str) -> Result<(), String> {
     let Ok(doc) = serde_json::from_str::<Value>(text) else {
         return Ok(());
     };
-    fn check(label: &str, obj: &Value) -> Result<(), String> {
-        for key in ["contextWindow", "context_window"] {
-            if let Some(v) = obj.get(key) {
-                if v.is_null() {
-                    continue;
+    fn check(label: &str, v: &Value) -> Result<(), String> {
+        if !v.is_null() && v.as_u64().is_none() {
+            return Err(format!("{label}: must be a non-negative integer, got {v}"));
+        }
+        Ok(())
+    }
+    if let Some(dr) = doc.get("duskrouter").and_then(Value::as_object) {
+        for (key, label) in [
+            ("localLaneCap", "duskrouter.localLaneCap"),
+            ("maxFailoverAttempts", "duskrouter.maxFailoverAttempts"),
+        ] {
+            if let Some(v) = dr.get(key) {
+                check(label, v)?;
+            }
+        }
+        if let Some(models) = dr.get("models").and_then(Value::as_object) {
+            for (k, entry) in models {
+                if let Some(v) = entry.get("laneCap") {
+                    check(&format!("duskrouter.models.{k}.laneCap"), v)?;
                 }
-                let ok = v.as_f64().is_some_and(|f| {
-                    f.is_finite()
-                        && f >= 0.0
-                        && f <= 10_000_000.0
-                        && (f == 0.0 || f >= 1024.0)
-                });
-                if !ok {
-                    return Err(format!(
-                        "{label}.{key}: must be a number, 0 or >=1024 and <=10000000, got {v}"
-                    ));
+            }
+        }
+        if let Some(conns) = dr.get("connections").and_then(Value::as_object) {
+            for (id, conn) in conns {
+                if let Some(models) = conn.get("models").and_then(Value::as_object) {
+                    for (m, entry) in models {
+                        if let Some(v) = entry.get("laneCap") {
+                            check(&format!("duskrouter.connections.{id}.models.{m}.laneCap"), v)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn check_router(label: &str, obj: &Value) -> Result<(), String> {
+        let Some(o) = obj.as_object() else { return Ok(()); };
+        for (field, aliases) in [
+            ("cooldownMs", &["cooldownMs", "cooldown_ms"][..]),
+            ("maxFailoverAttempts", &["maxFailoverAttempts", "max_failover_attempts"][..]),
+        ] {
+            for alias in aliases {
+                if let Some(v) = o.get(*alias) {
+                    check(&format!("{label}.{field}"), v)?;
                 }
             }
         }
         Ok(())
     }
-    if let Some(auto) = doc.pointer("/auto") {
-        check("auto", auto)?;
+    if let Some(auto) = doc.get("auto") {
+        check_router("auto", auto)?;
     }
-    if let Some(routers) = doc.pointer("/auto/routers").and_then(|v| v.as_object()) {
+    if let Some(routers) = doc.pointer("/auto/routers").and_then(Value::as_object) {
         for (key, router) in routers {
-            check(&format!("auto.routers.{key}"), router)?;
+            check_router(&format!("auto.routers.{key}"), router)?;
         }
     }
     Ok(())
@@ -999,6 +1092,9 @@ fn parse_duskrouter_settings(merged: &Value) -> DuskRouterSettings {
     let has_model = dr.get("jevModel").and_then(|v| v.as_str()).is_some();
     if let Some(v) = get_str("jevUrl") {
         s.jev_url = v;
+    }
+    if let Some(v) = get_str("localJudgeUrl") {
+        s.local_judge_url = v;
     }
     if let Some(v) = get_str("jevModel") {
         s.jev_model = v;
@@ -1057,6 +1153,9 @@ fn parse_duskrouter_settings(merged: &Value) -> DuskRouterSettings {
     }
     if let Some(v) = get_u64("maxFailoverAttempts") {
         s.max_failover_attempts = v as u32;
+    }
+    if let Some(v) = get_u64("localLaneCap") {
+        s.local_lane_cap = v;
     }
     if let Some(v) = get_u64("firstChunkTimeoutMs") {
         s.first_chunk_timeout_ms = v;
@@ -1215,7 +1314,10 @@ pub fn load_dir(dir: &Path) -> Result<RuntimeConfig, String> {
 /// published pricing tier, not a folding suffix, so
 /// `deepseek-v4.1-flash-eco-1214` folds to
 /// `deepseek-v4.1-flash-eco`, never to flash. `grok-4` and `grok-4.1`
-/// keep distinct keys — only the exact suffixes above fold. Pure
+/// keep distinct keys — only the exact suffixes above fold. One narrow
+/// explicit alias: `hy4.1-flash` folds to `hy4-flash` (same model on
+/// OpenCode Go), applied after suffix stripping so its `-free` variant
+/// folds too; `hy4`, `hy4.1` and `:tee` variants stay distinct. Pure
 /// function over the id string.
 pub fn normalized_model_key(model: &str) -> String {
     let mut s = model.trim().to_ascii_lowercase();
@@ -1250,6 +1352,10 @@ pub fn normalized_model_key(model: &str) -> String {
             s = head.to_string();
         }
     }
+    // OpenCode Go serves hy4.1-flash as hy4-flash; explicit alias only.
+    if s == "hy4.1-flash" {
+        return "hy4-flash".to_string();
+    }
     s
 }
 
@@ -1263,7 +1369,8 @@ pub fn normalized_model_key(model: &str) -> String {
 /// are never rewritten by seeding (union-only merge below).
 /// ([`normalized_model_key`]: `anthropic/claude-sonnet-5-6`,
 /// `claude-sonnet-5-6` and its `-YYYYMMDD`-dated or `-free` variants
-/// are one group; distinct versions never merge). Deterministic:
+/// are one group, as is the explicit `hy4.1-flash` -> `hy4-flash`
+/// alias; distinct versions never merge otherwise). Deterministic:
 /// model key ascending, connections ascending within a group (the
 /// input map and model lists are sorted before grouping, so the
 /// result does not depend on caller ordering). Only parseable refs
@@ -1425,6 +1532,13 @@ pub fn migrate_router_tiers_to_grouped_keys(
         }
     }
     (out, changed)
+}
+
+/// Per-connection enabled flag (`duskrouter.connections.<id>.enabled`,
+/// default true when absent). A disabled connection stays in config
+/// (secrets untouched) but serves nothing: no catalog, no candidates.
+pub fn connection_enabled(conn: &Value) -> bool {
+    conn.get("enabled").and_then(Value::as_bool).unwrap_or(true)
 }
 
 pub fn seed_share_groups_from_connections(
@@ -2848,7 +2962,6 @@ fn validate_duskrouter_inner(
             }
         }
     }
-
     fn walk(v: &Value) -> Result<(), String> {
         match v {
             Value::String(s) => {
@@ -2943,6 +3056,23 @@ fn validate_duskrouter_inner(
                 crate::ssrf::validate_jev_url(jev, cfg.duskrouter.allow_remote_jev)
             };
             judge_ok.map_err(|e| format!("duskrouter.jevUrl: {e}"))?;
+        }
+    }
+    // Local-judge endpoint (used for the local listing and the
+    // local-judge fallback even when jevProvider is openrouter).
+    if let Some(raw) = merged
+        .get("duskrouter")
+        .and_then(|v| v.get("localJudgeUrl"))
+        .filter(|v| !v.is_null())
+    {
+        let Some(val) = raw.as_str() else {
+            return Err(format!(
+                "duskrouter.localJudgeUrl: must be a string, got {raw}"
+            ));
+        };
+        if !val.trim().is_empty() {
+            crate::ssrf::validate_jev_url(val, cfg.duskrouter.allow_remote_jev)
+                .map_err(|e| format!("duskrouter.localJudgeUrl: {e}"))?;
         }
     }
 
@@ -3189,6 +3319,11 @@ if let Some(po) = merged.get("duskrouter").and_then(|v| v.get("priceOverrides"))
     if let Some(conns) = merged.get("duskrouter").and_then(|v| v.get("connections")).and_then(|v| v.as_object()) {
         for (id, conn) in conns {
             let obj = conn.as_object().ok_or_else(|| format!("duskrouter.connections.{id}: must be an object"))?;
+            if let Some(en) = obj.get("enabled") {
+                if !en.is_boolean() {
+                    return Err(format!("duskrouter.connections.{id}.enabled: must be boolean"));
+                }
+            }
             if let Some(p) = obj.get("plan") {
                 if !p.is_null() && !p.is_string() {
                     return Err(format!("duskrouter.connections.{id}.plan: must be string|null"));
@@ -3751,6 +3886,50 @@ mod tests {
         assert_eq!(normalized_model_key("grok-4"), "grok-4");
         assert_eq!(normalized_model_key("grok-4.1"), "grok-4.1");
         assert_ne!(normalized_model_key("grok-4"), normalized_model_key("grok-4.1"));
+    }
+
+    #[test]
+    fn normalized_model_key_hy41_flash_alias_only() {
+        // OpenCode Go serves hy4.1-flash as hy4-flash; explicit narrow
+        // alias only, no general version folding.
+        assert_eq!(normalized_model_key("hy4.1-flash"), "hy4-flash");
+        assert_eq!(normalized_model_key("opendesign/hy4.1-flash"), "hy4-flash");
+        assert_eq!(normalized_model_key("tencent/hy4.1-flash"), "hy4-flash");
+        assert_eq!(normalized_model_key("hy4.1-flash-free"), "hy4-flash");
+        assert_eq!(normalized_model_key("hy4-flash"), "hy4-flash");
+        assert_eq!(normalized_model_key("hy4"), "hy4");
+        assert_ne!(normalized_model_key("hy4"), normalized_model_key("hy4-flash"));
+        assert_eq!(normalized_model_key("hy4.1"), "hy4.1");
+        assert_eq!(normalized_model_key("tencent/hy4.1-flash:tee"), "hy4.1-flash:tee");
+        assert_ne!(normalized_model_key("tencent/hy4.1-flash:tee"), normalized_model_key("hy4-flash"));
+    }
+
+    #[test]
+    fn grouped_catalog_rows_hy41_flash_merges_into_hy4_flash() {
+        let doc = json!({
+            "duskrouter": {
+                "connections": {
+                    "opencode-go": {"type": "opencode-go"},
+                    "opendesign": {"type": "opendesign", "plan": "od-go"},
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": ["opencode-go", "opendesign"]},
+            }
+        });
+        let by_conn: BTreeMap<String, Vec<String>> = [
+            ("opencode-go".to_string(), vec!["hy4-flash".to_string()]),
+            ("opendesign".to_string(), vec!["hy4.1-flash".to_string(), "hy4".to_string()]),
+        ].into_iter().collect();
+        let rows = crate::grouping::grouped_catalog_rows(&doc, &by_conn);
+        let keys: Vec<&str> = rows.iter().filter_map(|r| r.get("ref").and_then(Value::as_str)).collect();
+        assert!(!keys.contains(&"hy4.1-flash"), "alias key must disappear: {rows:?}");
+        assert_eq!(keys, vec!["hy4", "hy4-flash"]);
+        let flash = rows.iter().find(|r| r["ref"] == "hy4-flash").expect("hy4-flash row");
+        let members: Vec<&str> = flash["groupMembers"].as_array().expect("groupMembers")
+            .iter().filter_map(Value::as_str).collect();
+        assert_eq!(members, vec!["opencode-go/hy4-flash", "opendesign/hy4.1-flash"]);
+        let plain = rows.iter().find(|r| r["ref"] == "hy4").expect("hy4 row");
+        assert_eq!(plain["groupMembers"], json!(["opendesign/hy4"]));
     }
 
     #[test]
@@ -5016,13 +5195,58 @@ mod tests {
             .expect_err("negative router contextWindow rejected");
         assert!(err.contains("auto.routers.x.contextWindow"), "error names path: {err}");
 
-        let err = build_runtime(r#"{"auto":{"contextWindow":512}}"#)
-            .expect_err("sub-1024 nonzero contextWindow rejected");
-        assert!(err.contains("auto.contextWindow"), "error names path: {err}");
+        // Legacy numeric out-of-range values clamp rather than block load.
+        let cfg = build_runtime(r#"{"auto":{"contextWindow":512}}"#).expect("sub-1024 clamped");
+        assert_eq!(cfg.merged.pointer("/auto/contextWindow"), Some(&json!(1024)));
+        let cfg = build_runtime(r#"{"auto":{"routers":{"x":{"contextWindow":20000000}}}}"#)
+            .expect("oversized router contextWindow clamped");
+        assert_eq!(cfg.merged.pointer("/auto/routers/x/contextWindow"), Some(&json!(10_000_000)));
 
         let err = build_runtime(r#"{"auto":{"contextWindow":"big"}}"#)
             .expect_err("string auto contextWindow rejected");
         assert!(err.contains("auto.contextWindow"), "error names path: {err}");
+    }
+
+    #[test]
+    fn lane_cap_cooldown_and_failover_shape_validate() {
+        let good = r#"{"duskrouter":{"localLaneCap":2,"maxFailoverAttempts":4,
+            "models":{"conn/m":{"laneCap":3}},
+            "connections":{"c":{"models":{"m":{"laneCap":1}}}}},
+            "auto":{"cooldownMs":240000,"maxFailoverAttempts":3,
+            "routers":{"r":{"cooldownMs":120000,"maxFailoverAttempts":2}}}}"#;
+        let cfg = build_runtime(good).expect("numeric fields accepted");
+        assert!(validate_duskrouter(&cfg).is_ok(), "{:?}", validate_duskrouter(&cfg));
+
+        for (doc, needle) in [
+            (r#"{"duskrouter":{"localLaneCap":"2"}}"#, "duskrouter.localLaneCap"),
+            (r#"{"duskrouter":{"localLaneCap":-1}}"#, "duskrouter.localLaneCap"),
+            (r#"{"duskrouter":{"models":{"conn/m":{"laneCap":"2"}}}}"#, "duskrouter.models.conn/m.laneCap"),
+            (r#"{"duskrouter":{"connections":{"c":{"models":{"m":{"laneCap":-2}}}}}}"#, "duskrouter.connections.c.models.m.laneCap"),
+            (r#"{"auto":{"cooldownMs":"240000"}}"#, "auto.cooldownMs"),
+            (r#"{"auto":{"routers":{"r":{"cooldownMs":-5}}}}"#, "auto.routers.r.cooldownMs"),
+            (r#"{"auto":{"routers":{"r":{"maxFailoverAttempts":"3"}}}}"#, "auto.routers.r.maxFailoverAttempts"),
+            (r#"{"auto":{"routers":{"r":{"maxFailoverAttempts":-1}}}}"#, "auto.routers.r.maxFailoverAttempts"),
+            (r#"{"duskrouter":{"maxFailoverAttempts":"4"}}"#, "duskrouter.maxFailoverAttempts"),
+        ] {
+            let err = build_runtime(doc).expect_err("bad numeric shape rejected");
+            assert!(err.contains(needle), "error names path {needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn connection_enabled_flag_validates_and_defaults_true() {
+        assert!(connection_enabled(&json!({})));
+        assert!(connection_enabled(&json!({"enabled": true})));
+        assert!(!connection_enabled(&json!({"enabled": false})));
+        // A disabled connection still parses/validates (secrets kept).
+        let ok = r#"{"duskrouter":{"connections":{"go":{"type":"opencode-go","enabled":false,"baseUrl":"https://opencode.ai/inference/go"}}}}"#;
+        let cfg = build_runtime(ok).expect("disabled connection accepted");
+        let err = validate_duskrouter(&cfg).expect("disabled connection validates");
+        let _ = err;
+        let bad = r#"{"duskrouter":{"connections":{"go":{"type":"opencode-go","enabled":"no"}}}}"#;
+        let cfg = build_runtime(bad).expect("bad shape reaches validate");
+        let err = validate_duskrouter(&cfg).expect_err("non-boolean enabled rejected");
+        assert!(err.contains("duskrouter.connections.go.enabled"), "names field: {err}");
     }
 
     #[test]
@@ -5281,6 +5505,38 @@ mod tests {
             .save_text(&json!({"duskrouter": {"jevProvider": "bogus"}}).to_string())
             .is_err());
         assert_eq!(store.snapshot().duskrouter.jev_provider, "shim");
+    }
+
+    #[test]
+    fn local_judge_url_parses_and_validates() {
+        // Absent: defaults to the neutral loopback judge endpoint.
+        let def = build_runtime("{}").unwrap();
+        assert_eq!(def.duskrouter.local_judge_url, crate::jev::DEFAULT_JEV_URL);
+        // Parsed from config JSON; a LAN address passes validation.
+        let doc = json!({"duskrouter": {
+            "jevProvider": "openrouter",
+            "localJudgeUrl": "http://192.168.1.30:8013/v1/systemone",
+        }});
+        let cfg = build_runtime(&doc.to_string()).unwrap();
+        assert_eq!(
+            cfg.duskrouter.local_judge_url,
+            "http://192.168.1.30:8013/v1/systemone"
+        );
+        assert!(validate_duskrouter(&cfg).is_ok(), "LAN localJudgeUrl passes");
+        // Public host rejected without allowRemoteJev, naming the field.
+        let public = json!({"duskrouter": {
+            "jevProvider": "openrouter",
+            "localJudgeUrl": "http://8.8.8.8:8013/v1/systemone",
+            "allowRemoteJev": false,
+        }});
+        let err = validate_duskrouter(&build_runtime(&public.to_string()).unwrap())
+            .expect_err("public localJudgeUrl rejected without allowRemoteJev");
+        assert!(err.contains("duskrouter.localJudgeUrl"), "names field: {err}");
+        // Non-string (non-null) rejected by name.
+        let bad = json!({"duskrouter": {"localJudgeUrl": 5}});
+        let err = validate_duskrouter(&build_runtime(&bad.to_string()).unwrap())
+            .expect_err("non-string localJudgeUrl rejected");
+        assert!(err.contains("duskrouter.localJudgeUrl"), "names field: {err}");
     }
 
     #[test]

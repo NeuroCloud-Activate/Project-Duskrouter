@@ -29,6 +29,12 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 4;
 /// stated resets replace it to the second (decisions §25); 240 s is
 /// never applied when a stated reset exists for a limit failure.
 pub const DEFAULT_COOLDOWN_MS: u64 = 240_000;
+/// Sole/last-alive candidate failing (issue 20): cool briefly so the next
+/// request skips the dead path instead of paying a full failing round-trip.
+pub const SOLE_ALIVE_COOLDOWN_MS: u64 = 5_000;
+/// Local-model lane cap rejection (issue 12): short cooldown so the next
+/// request skips a saturated lane quickly (NOT the 240 s failover default).
+pub const LANE_CAP_COOLDOWN_MS: u64 = 5_000;
 /// Retired/unknown model (ModelUnavailable + retired wording): tracked
 /// per exact ref only (never the connection/account), cooled ~1 h so
 /// a dead ladder head is not retried every request while a wrong cool
@@ -272,6 +278,20 @@ pub fn is_retired_model_failure(err: &UpstreamError) -> bool {
 /// retrying it forever (item 4).
 pub const NEVER_COOL_STREAK_LIMIT: u32 = 3;
 
+/// Public read-only cooldown view for the GUI/allowance doc
+/// (`FailoverWalk::snapshot`): one entry per active cooldown/bench.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CooldownEntry {
+    /// "model" or "provider".
+    pub scope: String,
+    /// Model ref (`conn/model#variant`) for model scope, provider id for
+    /// provider scope.
+    #[serde(rename = "ref")]
+    pub ref_: String,
+    pub until_ms: u64,
+    pub reason: String,
+}
+
 /// Ordered-walk state: send budget plus the engine cooldown map
 /// (`ref_key` -> until epoch ms), merged into `State.cooldowns`
 /// (max) before each brain `run_step`.
@@ -279,6 +299,9 @@ pub const NEVER_COOL_STREAK_LIMIT: u32 = 3;
 pub struct FailoverWalk {
     pub max_attempts: u32,
     cooldowns: BTreeMap<String, u64>,
+    /// Every ref ever observed/cooled, keyed by `ref_key_of` (issue 20:
+    /// lets provider-level benches publish floors for sibling refs).
+    known_refs: BTreeMap<String, ModelRef>,
     /// Consecutive never-cool failure streak per ref key (item 4);
     /// a success resets its target's streak.
     never_cool_streak: BTreeMap<String, u32>,
@@ -307,6 +330,7 @@ impl FailoverWalk {
         Self {
             max_attempts: max_attempts.clamp(1, 7),
             cooldowns: BTreeMap::new(),
+            known_refs: BTreeMap::new(),
             never_cool_streak: BTreeMap::new(),
             go_providers: std::collections::HashSet::new(),
             account_benched_until: BTreeMap::new(),
@@ -339,6 +363,61 @@ impl FailoverWalk {
             .collect();
     }
 
+    /// Remember a candidate ref so provider-level benches can floor its
+    /// siblings in `sync_to_share` (issue 20).
+    pub fn observe_candidate(&mut self, r: &ModelRef) {
+        self.known_refs
+            .entry(ref_key_of(r))
+            .or_insert_with(|| r.clone());
+    }
+
+    /// Public read-only snapshot of active cooldowns/benches at `now_ms`
+    /// (GUI/allowance-doc cooling labels).
+    pub fn snapshot(&self, now_ms: u64) -> Vec<CooldownEntry> {
+        let mut out = Vec::new();
+        for (key, until) in &self.cooldowns {
+            if *until <= now_ms {
+                continue;
+            }
+            let ref_ = self
+                .known_refs
+                .get(key)
+                .map(|r| autorouter_core_impl::cache::canon_ref(r))
+                .unwrap_or_else(|| key.clone());
+            out.push(CooldownEntry {
+                scope: "model".to_string(),
+                ref_,
+                until_ms: *until,
+                reason: "cooldown".to_string(),
+            });
+        }
+        for (provider, until) in &self.provider_guardrail_benched_until {
+            if *until > now_ms {
+                out.push(CooldownEntry {
+                    scope: "provider".to_string(),
+                    ref_: provider.clone(),
+                    until_ms: *until,
+                    reason: "guardrail".to_string(),
+                });
+            }
+        }
+        for (provider, until) in &self.account_benched_until {
+            if *until > now_ms {
+                out.push(CooldownEntry {
+                    scope: "provider".to_string(),
+                    ref_: provider.clone(),
+                    until_ms: *until,
+                    reason: "account".to_string(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            (a.scope.as_str(), a.ref_.as_str())
+                .cmp(&(b.scope.as_str(), b.ref_.as_str()))
+        });
+        out
+    }
+
     pub fn cooldown_until(&self, r: &ModelRef) -> Option<u64> {
         self.cooldowns.get(&ref_key_of(r)).copied()
     }
@@ -361,11 +440,37 @@ impl FailoverWalk {
         {
             return true;
         }
-        self.go_providers.contains(&r.provider)
-            && self
-                .account_benched_until
-                .get(&r.provider)
-                .map_or(false, |until| *until > now_ms)
+        if self
+            .account_benched_until
+            .get(&r.provider)
+            .is_some_and(|until| *until > now_ms)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// When `r` is currently cooled/benched at `now_ms`, the latest
+    /// active `until` among its per-model cooldown, provider guardrail
+    /// bench and account bench (issue 5: honest cooled exhaustion
+    /// Retry-After).
+    pub fn cooled_until_of(&self, r: &ModelRef, now_ms: u64) -> Option<u64> {
+        let mut until = None;
+        let mut bump = |u: u64| {
+            if u > now_ms {
+                until = Some(until.map_or(u, |prev: u64| prev.max(u)));
+            }
+        };
+        if let Some(u) = self.cooldown_until(r) {
+            bump(u);
+        }
+        if let Some(u) = self.provider_guardrail_benched_until.get(&r.provider) {
+            bump(*u);
+        }
+        if let Some(u) = self.account_benched_until.get(&r.provider) {
+            bump(*u);
+        }
+        until
     }
 
     pub fn prune(&mut self, now_ms: u64) {
@@ -425,10 +530,20 @@ impl FailoverWalk {
     /// Raise-only insert: a later/shorter signal never lowers an
     /// existing cooldown.
     pub fn record_cooldown(&mut self, r: &ModelRef, until_ms: u64) {
-        let slot = self.cooldowns.entry(ref_key_of(r)).or_insert(0);
+        let key = ref_key_of(r);
+        self.known_refs.entry(key.clone()).or_insert_with(|| r.clone());
+        let slot = self.cooldowns.entry(key).or_insert(0);
         if until_ms > *slot {
             *slot = until_ms;
         }
+    }
+
+    /// Issue 12: lane-cap rejection short cooldown (never the 240 s
+    /// error-class default).
+    pub fn record_lane_cooldown(&mut self, r: &ModelRef, now_ms: u64) -> u64 {
+        let until = now_ms.saturating_add(LANE_CAP_COOLDOWN_MS);
+        self.record_cooldown(r, until);
+        until
     }
 
     pub fn clear_cooldown(&mut self, r: &ModelRef) {
@@ -455,45 +570,21 @@ impl FailoverWalk {
                 .iter()
                 .map(|(k, v)| (k.clone(), *v)),
         );
-        // Item 2: publish account benches too -- every ref of a benched
-        // Go account is already floored per-ref, so the brain sees the
-        // whole account cooled until the stated reset.
-        for (provider, until) in &self.account_benched_until {
-            for key in self.cooldowns.keys() {
-                let (p, _m) = key.split_once('/').unwrap_or((key.as_str(), ""));
-                if p == provider {
-                    share.set_cooldown_floor(
-                        &ModelRef {
-                            provider: provider.clone(),
-                            model: _m.to_string(),
-                            variant: None,
-                            cost_per_1k: None,
-                        },
-                        *until,
-                    );
+        // Issue 20: provider benches floor every KNOWN ref of that
+        // provider (known_refs carries observed candidates; the old
+        // implementation parsed a provider id out of the JSON ref key
+        // and never matched, so siblings got no floor).
+        let mut publish = |benched: &BTreeMap<String, u64>| {
+            for (provider, until) in benched {
+                for r in self.known_refs.values() {
+                    if r.provider == *provider {
+                        share.set_cooldown_floor(r, *until);
+                    }
                 }
             }
-        }
-        // Guardrail benches (2026-12-26): same publish as the account
-        // bench — every known ref of a guardrail-benched provider
-        // gets floored until the bench expires, so the brain sees
-        // the whole provider cooled, not just the refusing model.
-        for (provider, until) in &self.provider_guardrail_benched_until {
-            for key in self.cooldowns.keys() {
-                let (p, _m) = key.split_once('/').unwrap_or((key.as_str(), ""));
-                if p == provider {
-                    share.set_cooldown_floor(
-                        &ModelRef {
-                            provider: provider.clone(),
-                            model: _m.to_string(),
-                            variant: None,
-                            cost_per_1k: None,
-                        },
-                        *until,
-                    );
-                }
-            }
-        }
+        };
+        publish(&self.account_benched_until);
+        publish(&self.provider_guardrail_benched_until);
     }
 
     /// Provider-stated reset seconds for a limit failure (§25):
@@ -520,6 +611,17 @@ impl FailoverWalk {
     /// request-shaped failures never cool (target-scoped); every other
     /// rule is target-blind.
     pub fn cooldown_ms_for_target(err: &UpstreamError, target: Option<&ModelRef>) -> Option<u64> {
+        Self::cooldown_ms_for_target_default(err, target, DEFAULT_COOLDOWN_MS)
+    }
+
+    /// `cooldown_ms_for_target` with the per-router fallback cooldown
+    /// (issue 20: `auto.routers.<key>.cooldownMs` replaces the 240 s
+    /// error-class default; stated resets still win).
+    pub fn cooldown_ms_for_target_default(
+        err: &UpstreamError,
+        target: Option<&ModelRef>,
+        fallback_ms: u64,
+    ) -> Option<u64> {
         // Item 4: content rejections never cool, any class.
         if is_modality_rejection(err) {
             return None;
@@ -554,8 +656,12 @@ impl FailoverWalk {
             return Some(RETIRED_MODEL_COOLDOWN_MS);
         }
         match Self::stated_reset_s(err) {
-            Some(secs) => Some(secs.saturating_mul(1000).max(1)),
-            None => Some(DEFAULT_COOLDOWN_MS),
+            Some(secs) => Some(
+                secs.saturating_mul(1000)
+                    .max(1)
+                    .min(crate::limits::MAX_STATED_RESET_SECS.saturating_mul(1000)),
+            ),
+            None => Some(fallback_ms),
         }
     }
 
@@ -590,6 +696,18 @@ impl FailoverWalk {
         target: &ModelRef,
         alive_fitting: usize,
         now_ms: u64,
+    ) -> Option<u64> {
+        self.apply_failure_with_cooldown(err, target, alive_fitting, now_ms, DEFAULT_COOLDOWN_MS)
+    }
+
+    /// `apply_failure` with the per-router fallback cooldown (issue 20).
+    pub fn apply_failure_with_cooldown(
+        &mut self,
+        err: &UpstreamError,
+        target: &ModelRef,
+        alive_fitting: usize,
+        now_ms: u64,
+        fallback_ms: u64,
     ) -> Option<u64> {
         // Item 4: a content rejection never cools anything (the
         // model is healthy for text; it just cannot take this
@@ -641,14 +759,21 @@ impl FailoverWalk {
         // client error. A burst/per-minute 429 or overload is only a
         // per-model throttle and falls through to the per-model
         // cooldown below (stated retry else the default).
-        if self.go_providers.contains(&target.provider)
-            && matches!(err.class, ErrorClass::Quota | ErrorClass::RateLimited)
-            && (crate::upstream::is_limit_exhaustion(&err.message)
-                || Self::stated_reset_s(err).is_some_and(|s| s > LONG_RESET_ACCOUNT_BENCH_S))
+        let free_model_limit = crate::upstream::is_free_model_limit(&err.message);
+        let limit_class = matches!(err.class, ErrorClass::Quota | ErrorClass::RateLimited);
+        if limit_class
+            && ((self.go_providers.contains(&target.provider)
+                && (crate::upstream::is_limit_exhaustion(&err.message)
+                    || Self::stated_reset_s(err).is_some_and(|s| s > LONG_RESET_ACCOUNT_BENCH_S)))
+                // Issue 13: OpenRouter free-model daily limits are account-wide.
+                || free_model_limit)
         {
             let dur = match Self::stated_reset_s(err) {
-                Some(secs) => secs.saturating_mul(1000).max(1),
-                None => DEFAULT_COOLDOWN_MS,
+                Some(secs) => secs
+                    .saturating_mul(1000)
+                    .max(1)
+                    .min(crate::limits::MAX_STATED_RESET_SECS.saturating_mul(1000)),
+                None => fallback_ms.max(LONG_RESET_ACCOUNT_BENCH_S * 1000),
             };
             let until = now_ms.saturating_add(dur);
             let slot = self
@@ -661,15 +786,19 @@ impl FailoverWalk {
             self.record_cooldown(target, until);
             return Some(until);
         }
-        let dur = Self::cooldown_ms_for_target(err, Some(target))?;
-        // Retired models always cool (even the last alive): the model
-        // is gone, so holding it back never helps this request.
-        if !is_retired_model_failure(err)
+        let dur = Self::cooldown_ms_for_target_default(err, Some(target), fallback_ms)?;
+        // Issue 20: a guessing cooldown still cools even the sole/last
+        // alive candidate, but only briefly so the next request skips a
+        // dead path fast instead of repeating a full failing round-trip.
+        // Retired models keep their long cool; stated resets stand.
+        let dur = if !is_retired_model_failure(err)
             && Self::stated_reset_s(err).is_none()
             && alive_fitting == 0
         {
-            return None;
-        }
+            dur.min(SOLE_ALIVE_COOLDOWN_MS)
+        } else {
+            dur
+        };
         let until = now_ms.saturating_add(dur);
         self.record_cooldown(target, until);
         Some(until)
@@ -678,10 +807,10 @@ impl FailoverWalk {
     /// Live failure through the brain: snapshot the target's brain
     /// cooldown entry, run adapter `model_error`
     /// (`cooldown_and_recover` + capped Retry-After floor), then
-    /// apply the §7.7 last-alive guard -- a guessed cooldown that
-    /// kills the tier's last alive fitting candidate restores the
-    /// snapshot (and the engine insert is skipped by the caller via
-    /// `apply_failure`). Stated resets always stand (§25).
+    /// apply the issue-20 last-alive guard -- a guessed cooldown on
+    /// the tier's last alive fitting candidate cools briefly
+    /// (`SOLE_ALIVE_COOLDOWN_MS`) instead of leaving it uncooled;
+    /// retired models and stated resets keep their longer floor (§25).
     pub fn live_model_error(
         adapter: &CoreAdapter,
         state: &mut State,
@@ -699,9 +828,8 @@ impl FailoverWalk {
         }
         // Guardrail refusals: the engine bench (apply_failure) owns
         // the provider-level cooldown; the brain's per-model
-        // model_error must not also cool just the refusing model
-        // (and the last-alive snapshot guard below would restore it
-        // anyway). Skip the brain step entirely.
+        // model_error must not also cool just the refusing model.
+        // Skip the brain step entirely.
         if is_provider_guardrail_rejection(err) {
             return Vec::new();
         }
@@ -709,10 +837,11 @@ impl FailoverWalk {
             return Vec::new();
         }
         let snapshot = state.cooldowns.get(&key).copied();
-        let retry_ms = Self::stated_reset_s(err).map(|s| s.saturating_mul(1000));
+        let retry_ms = Self::stated_reset_s(err)
+            .map(|s| s.saturating_mul(1000).min(crate::limits::MAX_STATED_RESET_SECS.saturating_mul(1000)));
         let actions = adapter.on_error(state, cfg, ctx, target, "failed", retry_ms, now_ms);
         // Seed the long retired-model floor in the brain too (max-only
-        // downstream), unless the last-alive guard below restores it.
+        // downstream).
         if is_retired_model_failure(err) {
             let until = now_ms.saturating_add(RETIRED_MODEL_COOLDOWN_MS);
             let slot = state.cooldowns.entry(key.clone()).or_insert(0);
@@ -724,14 +853,11 @@ impl FailoverWalk {
             && Self::stated_reset_s(err).is_none()
             && alive_fitting == 0
         {
-            match snapshot {
-                Some(v) => {
-                    state.cooldowns.insert(key, v);
-                }
-                None => {
-                    state.cooldowns.remove(&key);
-                }
-            }
+            // Issue 20: cool the sole/last alive candidate briefly instead
+            // of restoring it uncooled (next request then skips fast).
+            let prev = snapshot.unwrap_or(0);
+            let until = prev.max(now_ms.saturating_add(SOLE_ALIVE_COOLDOWN_MS));
+            state.cooldowns.insert(key, until);
         }
         actions
     }
@@ -940,18 +1066,26 @@ mod tests {
         assert_eq!(until2, t0 + 240_000);
     }
 
-    // T33: a guessed/error-class cooldown never cools the last alive
-    // fitting candidate.
+    // T33 (updated issue 20): a guessed cooldown cools the sole/last
+    // alive fitting candidate only briefly, so the next request skips it.
     #[test]
     fn never_cool_last_alive_candidate() {
         let t0 = 1_700_000_000_000u64;
         let mut walk = FailoverWalk::new(4);
         let l = cand("pa", "only");
         let e = err(429, ErrorClass::RateLimited, None, "rate limited");
-        assert_eq!(walk.apply_failure(&e, &l.r, 0, t0), None);
-        assert!(!walk.is_cooled(&l.r, t0), "sole alive candidate stays uncooled");
-        // With another alive fitting candidate the same failure cools.
-        assert_eq!(walk.apply_failure(&e, &l.r, 1, t0), Some(t0 + 240_000));
+        assert_eq!(
+            walk.apply_failure(&e, &l.r, 0, t0),
+            Some(t0 + SOLE_ALIVE_COOLDOWN_MS),
+            "sole alive candidate cools briefly"
+        );
+        assert!(walk.is_cooled(&l.r, t0));
+        assert!(!walk.is_cooled(&l.r, t0 + SOLE_ALIVE_COOLDOWN_MS));
+        // With another alive fitting candidate the same failure cools full.
+        assert_eq!(
+            walk.apply_failure(&e, &l.r, 1, t0),
+            Some(t0 + 240_000)
+        );
         assert!(walk.is_cooled(&l.r, t0));
     }
 
@@ -1087,15 +1221,18 @@ mod tests {
         let adapter = CoreAdapter::default();
         let l = cand("pa", "only");
         let t0 = 1_700_000_000_000u64;
-        // Guessed (signal-free) failure on the sole candidate: brain
-        // cools it, then the guard restores the snapshot entry.
+        // Issue 20: a failure on the sole candidate cools it briefly in
+        // the brain so the next request skips a dead path fast.
         let mut st = State::default();
         st.last_ref = Some(l.r.clone());
         let e = err(429, ErrorClass::RateLimited, None, "rate limited");
         FailoverWalk::live_model_error(&adapter, &mut st, &cfg, &ctx, &l.r, &e, 0, t0);
         assert!(
-            st.cooldowns.get(&crate::adapter::ref_key_of(&l.r)).map_or(true, |u| *u <= t0),
-            "last alive candidate uncooled in brain: {:?}",
+            matches!(
+                st.cooldowns.get(&crate::adapter::ref_key_of(&l.r)),
+                Some(u) if *u == t0 + SOLE_ALIVE_COOLDOWN_MS
+            ),
+            "sole candidate cooled briefly in brain: {:?}",
             st.cooldowns
         );
         // Same failure with another alive candidate: brain cools it.
@@ -1554,5 +1691,84 @@ mod tests {
             .apply_failure(&e, &target, 3, after)
             .expect("fresh streak of three re-cools");
         assert_eq!(until2, after + DEFAULT_COOLDOWN_MS);
+    }
+
+    // Issue 20: per-router cooldownMs is honored through the engine;
+    // stated resets still win.
+    #[test]
+    fn router_cooldown_override_used_by_engine() {
+        let t0 = 1_700_000_000_000u64;
+        let mut walk = FailoverWalk::new(4);
+        let a = cand("pa", "ma");
+        let e = err(503, ErrorClass::Server, None, "boom");
+        let until = walk
+            .apply_failure_with_cooldown(&e, &a.r, 1, t0, 30_000)
+            .expect("error class cools");
+        assert_eq!(until, t0 + 30_000, "router cooldownMs replaces 240s");
+        let stated = err(429, ErrorClass::RateLimited, Some(45), "rate limited");
+        let b = cand("pb", "mb");
+        let until = walk
+            .apply_failure_with_cooldown(&stated, &b.r, 1, t0, 30_000)
+            .expect("stated reset");
+        assert_eq!(until, t0 + 45_000, "stated reset beats router cooldown");
+    }
+
+    // Issue 13/20: OpenRouter free-model 429 benches the account (long),
+    // snapshot exposes model/provider entries, and observed siblings get
+    // published floors.
+    #[test]
+    fn free_model_limit_benches_and_snapshot_exposes_cooldowns() {
+        use crate::adapter::ShareTracker;
+        let t0 = 1_700_000_000_000u64;
+        let hit = ModelRef {
+            provider: "openrouter".into(),
+            model: "free/model-a".into(),
+            variant: None,
+            cost_per_1k: None,
+        };
+        let sibling = ModelRef {
+            provider: "openrouter".into(),
+            model: "free/model-b".into(),
+            variant: None,
+            cost_per_1k: None,
+        };
+        let mut walk = FailoverWalk::new(4);
+        walk.observe_candidate(&hit);
+        walk.observe_candidate(&sibling);
+        let e = UpstreamError {
+            status: Some(429),
+            retry_after_s: None,
+            class: ErrorClass::RateLimited,
+            message: "Rate limit exceeded: free-models-per-day".into(),
+            pre_commit: true,
+        };
+        let until = walk.apply_failure(&e, &hit, 1, t0).expect("free limit benches");
+        assert!(until >= t0 + LONG_RESET_ACCOUNT_BENCH_S * 1000);
+        assert!(walk.is_cooled(&sibling, t0), "account bench covers sibling");
+        let snap = walk.snapshot(t0);
+        assert!(
+            snap.iter().any(|c| c.scope == "provider" && c.ref_ == "openrouter" && c.reason == "account"),
+            "provider bench in snapshot: {snap:?}"
+        );
+        assert!(
+            snap.iter().any(|c| c.scope == "model" && c.ref_.contains("model-a")),
+            "model cooldown in snapshot: {snap:?}"
+        );
+        assert!(walk.snapshot(t0 + until + 1).is_empty(), "expired hides from snapshot");
+        let share = ShareTracker::new();
+        walk.sync_to_share(&share);
+        assert!(
+            share.cooldown_floor_until(&sibling).is_some_and(|u| u == until),
+            "observed sibling gets a published floor"
+        );
+    }
+
+    // Issue 13: OpenRouter free markers are limit-exhaustion wording.
+    #[test]
+    fn free_model_markers_are_limit_exhaustion() {
+        assert!(crate::upstream::is_limit_exhaustion("free-models-per-day limit"));
+        assert!(crate::upstream::is_limit_exhaustion("Free model limit reached"));
+        assert!(crate::upstream::is_free_model_limit("Rate limit exceeded: free-models-per-day"));
+        assert!(!crate::upstream::is_free_model_limit("rate limit exceeded"));
     }
 }

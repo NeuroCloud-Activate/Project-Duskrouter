@@ -175,19 +175,30 @@ pub const ZEN_LISTING_URL: &str = "https://opencode.ai/zen/v1/models";
 pub const GO_LISTING_URL: &str = "https://opencode.ai/zen/go/v1/models";
 /// Whether a Go listing entry belongs to the Go plan.
 ///
-/// The Go plan limits page (https://opencode.ai/console/go) lists chat
-/// models only (verified 2026-12-28 ET: its 34 `data-model` IDs are
-/// exactly the 34 `type: "chat"` entries of the Go `/v1/models`
-/// listing), even though that listing also returns `type: "decision"`
-/// and `type: "embedding"` entries that are not part of the plan.
-/// Entries with no `type` (legacy/fixture shape) count as plan models.
+/// The Go plan lists chat models plus real embedding entries
+/// (`type: "embedding"` with an embeddings `recommended_api`/`api`);
+/// `type: "decision"` entries and embedding entries with no embeddings
+/// api stay out. Entries with no `type` (legacy/fixture shape) count as
+/// plan models.
 pub fn go_plan_includes(entry: &Value) -> bool {
     match entry.get("type") {
         None => true,
-        Some(v) => v
-            .as_str()
-            .map(|s| s.trim().eq_ignore_ascii_case("chat"))
-            .unwrap_or(false),
+        Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("chat") => true,
+            // Go's /v1/models also carries real embedding entries; accept
+            // them only when they declare an embeddings api.
+            Some("embedding") => entry
+                .get("recommended_api")
+                .or_else(|| entry.get("recommendedApi"))
+                .or_else(|| entry.get("api"))
+                .map(|a| match a {
+                    Value::String(s) => s.to_ascii_lowercase().contains("embedding"),
+                    Value::Object(map) => map.keys().any(|k| k.to_ascii_lowercase().contains("embedding")),
+                    _ => false,
+                })
+                .unwrap_or(false),
+            _ => false,
+        },
     }
 }
 
@@ -196,10 +207,30 @@ pub const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
 /// Per-listing fetch timeout.
 pub const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
 /// Decision-tab render budget: the page must not wait on unreachable
-/// providers past this. Fetches still running at the deadline are
-/// abandoned (their rows simply omit that provider) so the tab
-/// renders at once and degrades to the active-judge card.
+/// providers past this. The deadline applies per source: a straggler is
+/// abandoned and marked unavailable while every other source's rows are
+/// kept.
 pub const DECISION_TAB_LISTING_BUDGET: Duration = Duration::from_millis(900);
+/// Listing cache TTL: a render within this window reuses the last fetched
+/// listing payload instead of re-racing live provider endpoints.
+pub const DECISION_LISTING_CACHE_TTL: Duration = Duration::from_secs(45);
+
+type ListingCacheEntry = (std::time::Instant, Result<Value, String>);
+static DECISION_LISTING_CACHE: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, ListingCacheEntry>>,
+> = OnceLock::new();
+
+fn decision_listing_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, ListingCacheEntry>> {
+    DECISION_LISTING_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Cache key: provider label + listing URL + a hash of the attached key
+/// (keys are never stored in the key string).
+fn listing_cache_key(source: &ProviderListingSource, provider: &str) -> String {
+    let key_hash = crate::adapter::sha256_hex(source.api_key.as_deref().unwrap_or("").as_bytes());
+    format!("{}|{}|{key_hash}", provider.trim(), source.listing_url.trim())
+}
 
 fn finite(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite())
@@ -419,16 +450,13 @@ pub fn active_judge(settings: &DuskRouterSettings) -> ActiveJudge {
 }
 
 /// The configured judge server's listing URL: sibling `models` of the
-/// configured `jev_url` endpoint (`…/v1/systemone` -> `…/v1/models`). An
-/// empty configured URL (custom with no endpoint) yields no local source.
+/// active endpoint (`…/v1/systemone` -> `…/v1/models`). When the active
+/// provider is OpenRouter, `jev_url` is OpenRouter's public base, so the
+/// local listing derives from `local_judge_url` (`duskrouter.localJudgeUrl`)
+/// instead. An empty configured URL yields no local source.
 pub fn local_judge_listing_url(settings: &DuskRouterSettings) -> Option<String> {
-    // Stored openrouter provider: settings.jev_url is the canonical
-    // OpenRouter URL, so derive the local listing from the default
-    // local judge endpoint instead.
     if settings.jev_provider_kind() == JevProvider::OpenRouter {
-        let mut local = settings.clone();
-        local.jev_url = crate::jev::DEFAULT_JEV_URL.to_string();
-        return local_judge_listing_url_for_url(&local.jev_url);
+        return local_judge_listing_url_for_url(&settings.local_judge_url);
     }
     local_judge_listing_url_for_url(&settings.jev_url)
 }
@@ -437,14 +465,16 @@ pub fn local_judge_listing_url(settings: &DuskRouterSettings) -> Option<String> 
 /// URL the local judge is actually called at. Mirrors the listing
 /// derivation rule so a URL with no derivable local listing source
 /// is never treated as a callable local endpoint: OpenRouter active
-/// provider => `Some(DEFAULT_JEV_URL)`; otherwise `settings.jev_url`
-/// when non-empty and the same URL passes the local-listing
-/// derivation rule, else `None`.
+/// provider => `local_judge_url` when non-empty and passing the
+/// listing rule, else `None`; non-OpenRouter providers use
+/// `settings.jev_url` under the same rule.
 pub fn local_judge_endpoint_url(settings: &DuskRouterSettings) -> Option<String> {
-    if settings.jev_provider_kind() == JevProvider::OpenRouter {
-        return Some(crate::jev::DEFAULT_JEV_URL.to_string());
-    }
-    let url = settings.jev_url.trim().trim_end_matches('/');
+    let raw = if settings.jev_provider_kind() == JevProvider::OpenRouter {
+        &settings.local_judge_url
+    } else {
+        &settings.jev_url
+    };
+    let url = raw.trim().trim_end_matches('/');
     if url.is_empty() {
         return None;
     }
@@ -482,20 +512,27 @@ pub fn default_listing_sources(
     connected_providers: &BTreeMap<String, bool>,
     key_for: &(dyn Fn(&str) -> Option<String> + Send + Sync),
 ) -> Vec<ProviderListingSource> {
-    let mut out: Vec<ProviderListingSource> = vec![
-        ProviderListingSource {
+    let mut out: Vec<ProviderListingSource> = Vec::new();
+    // Only fetch a public listing when a matching connection exists in
+    // connected_providers (connection kind token or id); otherwise an
+    // unconfigured provider would only stall the tab and add noise to
+    // the "Could not read" error list.
+    if connected_providers.contains_key("openrouter") {
+        out.push(ProviderListingSource {
             provider: "openrouter".to_string(),
             listing_url: OPENROUTER_DECODING_LISTING_URL.to_string(),
             api_key: key_for("openrouter"),
             connection_id: None,
-        },
-        ProviderListingSource {
+        });
+    }
+    if connected_providers.contains_key("opencode-zen") {
+        out.push(ProviderListingSource {
             provider: "opencode-zen".to_string(),
             listing_url: ZEN_LISTING_URL.to_string(),
             api_key: key_for("opencode-zen"),
             connection_id: None,
-        },
-    ];
+        });
+    }
     // Local/configured judge server: always offered so the tab can
     // switch providers (stored openrouter derives from the default
     // local endpoint, see local_judge_listing_url).
@@ -507,7 +544,6 @@ pub fn default_listing_sources(
             connection_id: None,
         });
     }
-    let _ = connected_providers;
     out
 }
 
@@ -732,15 +768,55 @@ pub async fn build_decision_models(
         })
         .collect();
     // Render budget (I1): never make the tab wait on unreachable
-    // listings. Fetches still running at the deadline are abandoned;
-    // their providers are omitted (rows degrade to the active-judge
-    // card) instead of holding the page for the full listing timeout.
+    // listings. The deadline applies too PER SOURCE: a slow listing is
+    // marked unavailable while every fast listing's rows are kept
+    // (one straggler must never discard all results). Successful and
+    // failed payloads are cached briefly per source so repeated renders
+    // do not re-race live endpoints.
     let budget = input.listing_budget.unwrap_or(DECISION_TAB_LISTING_BUDGET);
-    let all = futures_util::future::join_all(jobs.iter().map(|(_, _, source)| fetch_listing(source)));
-    let results: Vec<Result<Value, String>> = match tokio::time::timeout(budget, all).await {
-        Ok(done) => done,
-        Err(_) => vec![Err("listing timed out (render budget)".to_string()); jobs.len()],
+    let cache_keys: Vec<String> = jobs
+        .iter()
+        .map(|(provider, _, source)| listing_cache_key(source, provider))
+        .collect();
+    let mut results: Vec<Option<Result<Value, String>>> = {
+        let guard = decision_listing_cache().lock().unwrap_or_else(|p| p.into_inner());
+        jobs
+            .iter()
+            .zip(&cache_keys)
+            .map(|(_, key)| {
+                guard
+                    .get(key)
+                    .filter(|(at, _)| at.elapsed() < DECISION_LISTING_CACHE_TTL)
+                    .map(|(_, r)| r.clone())
+            })
+            .collect()
     };
+    let pending: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| if r.is_none() { Some(i) } else { None })
+        .collect();
+    if !pending.is_empty() {
+        let fetched = futures_util::future::join_all(pending.iter().map(|&i| {
+            let source = &jobs[i].2;
+            async move {
+                match tokio::time::timeout(budget, fetch_listing(source)).await {
+                    Ok(r) => r,
+                    Err(_) => Err("listing timed out (render budget)".to_string()),
+                }
+            }
+        }))
+        .await;
+        let mut guard = decision_listing_cache().lock().unwrap_or_else(|p| p.into_inner());
+        for (&i, result) in pending.iter().zip(fetched) {
+            guard.insert(cache_keys[i].clone(), (std::time::Instant::now(), result.clone()));
+            results[i] = Some(result);
+        }
+    }
+    let results: Vec<Result<Value, String>> = results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("listing unavailable".to_string())))
+        .collect();
     for ((provider, connected, source), result) in jobs.iter().zip(results) {
         match result {
             Ok(payload) => {
@@ -946,6 +1022,12 @@ mod tests {
         assert!(!go_plan_includes(&serde_json::json!({"id": "x", "type": "decision"})));
         assert!(!go_plan_includes(&serde_json::json!({"id": "x", "type": "embedding"})));
         assert!(go_plan_includes(&serde_json::json!({"id": "x", "type": " Chat "})));
+        assert!(go_plan_includes(&serde_json::json!({
+            "id": "text-embedding-3-small", "type": "embedding", "recommended_api": "embeddings"
+        })), "Go embedding entries with an embeddings api belong in the catalog");
+        assert!(!go_plan_includes(&serde_json::json!({
+            "id": "x", "type": "embedding", "recommended_api": "chat-completions"
+        })), "embedding-typed entries without an embeddings api stay out");
     }
 
     #[test]
@@ -1171,6 +1253,32 @@ mod tests {
         assert_eq!(local_judge_endpoint_url(&s), None);
         s.jev_url = "http://example.com/judge".to_string();
         assert_eq!(local_judge_endpoint_url(&s), None);
+    }
+
+    #[test]
+    fn openrouter_judge_uses_local_judge_url_for_local_targets() {
+        let mut s = settings();
+        s.jev_provider = "openrouter".to_string();
+        s.jev_url = crate::jev::DEFAULT_OPENROUTER_JEV_URL.to_string();
+        s.local_judge_url = "http://192.168.1.30:8013/v1/systemone".to_string();
+        assert_eq!(
+            local_judge_endpoint_url(&s).as_deref(),
+            Some("http://192.168.1.30:8013/v1/systemone")
+        );
+        assert_eq!(
+            local_judge_listing_url(&s).as_deref(),
+            Some("http://192.168.1.30:8013/v1/models")
+        );
+        // Trailing slash trimmed from the configured local judge URL.
+        s.local_judge_url = "http://192.168.1.30:8013/v1/systemone/".to_string();
+        assert_eq!(
+            local_judge_endpoint_url(&s).as_deref(),
+            Some("http://192.168.1.30:8013/v1/systemone")
+        );
+        // Unusable local judge URL yields no local target.
+        s.local_judge_url = "http://192.168.1.30:8013/judge".to_string();
+        assert_eq!(local_judge_endpoint_url(&s), None);
+        assert_eq!(local_judge_listing_url(&s), None);
     }
 
     #[test]
@@ -1460,5 +1568,134 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(elapsed < std::time::Duration::from_millis(1300), "concurrent listings must not sum delays, took {elapsed:?}");
         assert_eq!(data.fetched.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_listing_does_not_discard_fast_listing() {
+        // Render budget is per source: a straggler is marked unavailable
+        // while a fast source's rows are kept (previously a single slow
+        // listing discarded ALL results).
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/fast/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "fast-judge"}]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/slow/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(3))
+                    .set_body_json(serde_json::json!({"data": [{"id": "slow-judge"}]})),
+            )
+            .mount(&mock)
+            .await;
+        let sources = vec![
+            ProviderListingSource {
+                provider: "local-judge".to_string(),
+                listing_url: format!("{}/fast/models", mock.uri()),
+                api_key: None,
+                connection_id: None,
+            },
+            ProviderListingSource {
+                provider: "openrouter".to_string(),
+                listing_url: format!("{}/slow/models", mock.uri()),
+                api_key: None,
+                connection_id: None,
+            },
+        ];
+        let input = DecisionModelsInput {
+            settings: settings(),
+            connected_providers: BTreeMap::new(),
+            clock: None,
+            listing_budget: Some(std::time::Duration::from_millis(300)),
+        };
+        let started = std::time::Instant::now();
+        let data = build_decision_models(&input, &sources).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "per-source budget must bound the page, took {elapsed:?}");
+        assert!(
+            data.rows.iter().any(|r| r.model_id == "fast-judge"),
+            "fast source rows must survive a slow source timing out: {:?}",
+            data.rows
+        );
+        assert!(data.fetched.contains_key("local-judge"), "fast source recorded fetched: {:?}", data.fetched);
+        assert!(
+            data.unavailable
+                .get("openrouter")
+                .map(|e| e.contains("timed out"))
+                .unwrap_or(false),
+            "slow source marked unavailable with timeout: {:?}",
+            data.unavailable
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listings_are_cached_between_renders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let router = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let c = counter.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"data": [{"id": "cached-judge"}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let source = ProviderListingSource {
+            provider: "local-judge".to_string(),
+            listing_url: format!("http://{addr}/v1/models"),
+            api_key: None,
+            connection_id: None,
+        };
+        let input = DecisionModelsInput {
+            settings: settings(),
+            connected_providers: BTreeMap::new(),
+            clock: None,
+            listing_budget: None,
+        };
+        let first = build_decision_models(&input, std::slice::from_ref(&source)).await;
+        let second = build_decision_models(&input, std::slice::from_ref(&source)).await;
+        assert!(first.rows.iter().any(|r| r.model_id == "cached-judge"));
+        assert!(second.rows.iter().any(|r| r.model_id == "cached-judge"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "second render within TTL must reuse the cached listing");
+    }
+
+    #[test]
+    fn default_listing_sources_skip_unconfigured_providers() {
+        let s = settings();
+        // No matching connections: only the configured local judge source.
+        let none = default_listing_sources(&s, &BTreeMap::new(), &|_| None);
+        let providers: Vec<&str> = none.iter().map(|x| x.provider.as_str()).collect();
+        assert!(providers.contains(&"local-judge"), "local judge always offered: {providers:?}");
+        assert!(!providers.contains(&"openrouter"), "unconfigured openrouter skipped: {providers:?}");
+        assert!(!providers.contains(&"opencode-zen"), "unconfigured zen skipped: {providers:?}");
+
+        // Matching connection present: source included.
+        let mut map = BTreeMap::new();
+        map.insert("openrouter".to_string(), true);
+        let or_only = default_listing_sources(&s, &map, &|_| None);
+        let providers: Vec<&str> = or_only.iter().map(|x| x.provider.as_str()).collect();
+        assert!(providers.contains(&"openrouter"), "configured openrouter included: {providers:?}");
+        assert!(!providers.contains(&"opencode-zen"), "zen still skipped: {providers:?}");
+
+        let mut both = map.clone();
+        both.insert("opencode-zen".to_string(), true);
+        let all = default_listing_sources(&s, &both, &|_| None);
+        let providers: Vec<&str> = all.iter().map(|x| x.provider.as_str()).collect();
+        assert!(providers.contains(&"openrouter") && providers.contains(&"opencode-zen"), "both included: {providers:?}");
+        assert!(providers.contains(&"local-judge"));
     }
 }

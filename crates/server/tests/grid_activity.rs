@@ -50,6 +50,8 @@ fn detail_headings_present() {
     // I5: prob_note now carries the judge detail (choice/scores/source/
     // fallback/latency) — rendered in its own detail column.
     assert!(grid.contains("row.prob_note"), "prob_note judge detail rendered");
+    assert!(grid.contains("row.judge_summary"), "short judge_summary cell rendered");
+    assert!(grid.contains("data-detail-text"), "full judge detail carried for hover/tap");
     assert!(grid.contains(">Judge<"), "judge detail heading present");
 }
 

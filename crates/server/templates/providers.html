@@ -3,30 +3,10 @@
 <h1 class="page-title">Providers</h1>
 <p><a class="btn-primary" href="/gui/wizard?step=1" title="Set up a provider with the wizard">Add provider</a></p>
 
-<details class="row-card" id="provider-settings" open>
-<summary class="row-summary"><span class="row-title">Provider settings</span><span class="row-status">{% if long_lived_prompt_cache %}long cache on{% else %}long cache off{% endif %}</span></summary>
-<div class="row-body">
-<h2>Sharing and prompt cache</h2>
-<p class="muted"><strong>Load sharing</strong>: {% if dw_sharing_on %}on{% else %}off{% endif %} &mdash; {{ dw_checked_count }} of {{ dw_provider_count }} providers auto-grouped. Sharing applies to every provider checked under Auto-group on the <a href="/gui/dynamic-weighting">Dynamic Weighting</a> page, not just OpenCode Go.</p>
-{% if go_count >= 2 %}<p class="muted">{{ go_count }} Go connections configured - the extra Go split turns on at 2 or more.</p>{% endif %}
-<form method="post" action="/gui/settings/config" class="inline-form" id="provider-cache-form" data-autosave data-config-revision="{{ config_revision_field }}">
-<input type="hidden" name="config_revision" value="{{ config_revision_field }}">
-<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
-<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
-<input type="hidden" name="long_lived_prompt_cache" value="0">
-<label class="check-label" data-setting="long_lived_prompt_cache"><input type="checkbox" name="long_lived_prompt_cache" value="1"{% if long_lived_prompt_cache %} checked{% endif %}>
-  Long-lived prompt cache (>=1h where supported: Anthropic 1h, OpenAI 12h/24h)
-</label>
-<p class="muted">Forces long-lived caching on every request for Anthropic and OpenAI connections when on. Cache writes may cost more (about 2x input).</p>
-<button type="submit" class="btn-secondary" title="Save provider settings">Save settings</button>
-</form>
-</div>
-</details>
-
 {% for p in providers %}
 {% if !p.is_claude_token %}
 <details class="row-card provider-card provider-details" data-conn="{{ p.id }}" id="provider-{{ p.id }}"{% if p.force_open %} data-force-open="1"{% endif %}{% if p.is_open %} open{% endif %}>
-<summary class="row-summary provider-summary"><span class="row-title"><span class="provider-name">{{ p.display_name }}</span>{% if p.badge_label != "" %}<span class="pill">{{ p.badge_label }}</span>{% endif %}</span><span class="row-status">{{ p.ready_label }}{% if p.summary_usage_label != "" %} · {{ p.summary_usage_label }}{% endif %}</span></summary>
+<summary class="row-summary provider-summary"><span class="row-title"><span class="provider-name">{{ p.display_name }}</span>{% if p.badge_label != "" %}<span class="pill">{{ p.badge_label }}</span>{% endif %}{% if !p.enabled %}<span class="pill">Disabled</span>{% endif %}</span><span class="row-status">{% if !p.enabled %}Disabled · {% endif %}{{ p.ready_label }}{% if p.summary_usage_label != "" %} · {{ p.summary_usage_label }}{% endif %}</span></summary>
   <div class="provider-body" id="provider-body-{{ p.id }}">
   {% if p.is_acp_antigravity %}<p class="bridge-status">{{ p.acp_status }}</p>
   {% if p.acp_ready %}
@@ -89,6 +69,8 @@
       <label class="provider-field"><span>Display name</span><input name="name" type="text" value="{{ p.name }}"></label>
       {% if p.base_url_is_custom %}<label class="provider-field"><span>Address</span><input name="baseUrl" type="text" value="{{ p.base_url }}"></label><label class="provider-field"><span>Models served</span><textarea name="declared_models" rows="3" placeholder="model-a, model-b (comma or new line)">{{ p.declared_models }}</textarea></label>{% else %}<input name="baseUrl" type="hidden" value="{{ p.base_url }}">{% endif %}
       <input type="hidden" name="type" value="{{ p.kind }}">
+      <input type="hidden" name="enabled_form_present" value="1">
+      <label class="check-label"><input type="checkbox" name="enabled" value="1"{% if p.enabled %} checked{% endif %}> Enabled (off = this provider serves nothing; saved keys are kept)</label>
       {% if p.plan_options.len() > 0 %}<label class="provider-field"><span>{{ p.plan_label }}</span>
         <select name="plan">
           {% for o in p.plan_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
@@ -123,6 +105,26 @@
 </details>
 {% endif %}
 {% endfor %}
+
+<details class="row-card" id="provider-settings">
+<summary class="row-summary"><span class="row-title">Provider settings</span><span class="row-status">{% if long_lived_prompt_cache %}long cache on{% else %}long cache off{% endif %}</span></summary>
+<div class="row-body">
+<h2>Sharing and prompt cache</h2>
+<p class="muted"><strong>Load sharing</strong>: {% if dw_sharing_on %}on{% else %}off{% endif %} &mdash; {{ dw_checked_count }} of {{ dw_provider_count }} providers auto-grouped. Sharing applies to every provider checked under Auto-group on the <a href="/gui/dynamic-weighting">Dynamic Weighting</a> page, not just OpenCode Go.</p>
+{% if go_count >= 2 %}<p class="muted">{{ go_count }} Go connections configured - the extra Go split turns on at 2 or more.</p>{% endif %}
+<form method="post" action="/gui/settings/config" class="inline-form" id="provider-cache-form" data-autosave data-config-revision="{{ config_revision_field }}">
+<input type="hidden" name="config_revision" value="{{ config_revision_field }}">
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="long_lived_prompt_cache" value="0">
+<label class="check-label" data-setting="long_lived_prompt_cache"><input type="checkbox" name="long_lived_prompt_cache" value="1"{% if long_lived_prompt_cache %} checked{% endif %}>
+  Long-lived prompt cache (>=1h where supported: Anthropic 1h, OpenAI 12h/24h)
+</label>
+<p class="muted">Forces long-lived caching on every request for Anthropic and OpenAI connections when on. Cache writes may cost more (about 2x input).</p>
+<button type="submit" class="btn-secondary" title="Save provider settings">Save settings</button>
+</form>
+</div>
+</details>
 
 {% if claude_note != "" %}
 <section class="card">

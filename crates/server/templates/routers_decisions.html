@@ -157,7 +157,7 @@
 <tbody>
 {% for r in decision_rows %}
 <tr{% if r.is_active %} class="decision-active-row"{% endif %}>
-<td data-sort="{{ r.model_id }}" title="{{ r.model_id }}"><code>{{ r.model_id }}</code>{% if r.is_active %} <span class="tag-free">Active</span>{% endif %}{% if r.display_name != r.model_id %} <span class="muted">{{ r.display_name }}</span>{% endif %}</td>
+<td data-sort="{{ r.model_id }}" title="{{ r.model_id }}"><span class="decision-model-cell"><code>{{ r.model_id }}</code>{% if r.is_active %}<span class="tag-free decision-status-badge">Active</span>{% else %}<span class="decision-status-badge decision-status-off">Not active</span>{% endif %}{% if r.display_name != r.model_id %} <span class="muted">{{ r.display_name }}</span>{% endif %}</span> <button type="button" class="btn-secondary judge-test-btn" data-judge-test data-provider="{{ r.provider_id }}" data-model="{{ r.model_id }}" aria-label="Test judge model {{ r.model_id }}">Test</button> <span class="judge-test-result" data-judge-test-result role="status"></span></td>
 <td>{{ r.provider_label }}</td>
 <td>{{ r.connected_label }}</td>
 <td{% if r.price_label != "—" %} data-sort="{{ r.price_label }}"{% endif %}>{{ r.price_label }}</td>

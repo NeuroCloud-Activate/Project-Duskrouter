@@ -303,7 +303,8 @@ fn parse_ref_parts(ref_str: &str) -> Option<(String, String)> {
 
 fn plan_label_for(config: &Value, conn: &str) -> String {
     let entry = config.pointer("/duskrouter/connections").and_then(|c| c.get(conn));
-    let display = crate::gui::provider_display_name(conn, conn, conn);
+    let cfg_name = entry.and_then(|e| e.get("name")).and_then(Value::as_str).unwrap_or(conn);
+    let display = crate::gui::provider_display_name(conn, cfg_name, conn);
     match entry.and_then(|e| e.get("plan")).and_then(Value::as_str) {
         Some(plan) if !plan.trim().is_empty() => format!("{} ({})", display, plan.trim()),
         _ => display,

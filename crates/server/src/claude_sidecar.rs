@@ -20,7 +20,7 @@ const DEFAULT_BASE_URL: &str = "http://claude-sidecar:4142";
 const DEFAULT_SECRET_FILE: &str = "/run/secrets/claude-bridge.secret";
 const CONN_ID: &str = "claude-sidecar";
 const DEFAULT_MODELS: [&str; 3] = ["sonnet", "opus", "haiku"];
-const MAX_CODE_LEN: usize = 4096;
+const MAX_CODE_LEN: usize = 512;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
 /// HTTP client for the internal claude-sidecar API. Base URL and bridge
@@ -105,6 +105,9 @@ impl SidecarClient {
         if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             return Err(SidecarError::new(StatusCode::BAD_REQUEST, &sidecar_message(&value)));
         }
+        if status == reqwest::StatusCode::CONFLICT {
+            return Err(SidecarError::new(StatusCode::CONFLICT, &sidecar_message(&value)));
+        }
         Err(SidecarError::new(StatusCode::BAD_GATEWAY, "claude sidecar error"))
     }
 
@@ -114,6 +117,10 @@ impl SidecarClient {
 
     async fn login_start(&self) -> Result<Value, SidecarError> {
         self.request(reqwest::Method::POST, "/login/start", Some(json!({})), true).await
+    }
+
+    async fn login_status(&self) -> Result<Value, SidecarError> {
+        self.request(reqwest::Method::GET, "/login/status", None, true).await
     }
 
     async fn login_code(&self, code: &str) -> Result<Value, SidecarError> {
@@ -147,6 +154,12 @@ fn sidecar_message(v: &Value) -> String {
             if !s.is_empty() {
                 return s.chars().take(200).collect();
             }
+        }
+    }
+    if let Some(s) = v.pointer("/error/message").and_then(Value::as_str) {
+        let s = s.trim();
+        if !s.is_empty() {
+            return s.chars().take(200).collect();
         }
     }
     "claude sidecar rejected the request".to_string()
@@ -281,6 +294,11 @@ fn persist_connection(
     models: &[String],
 ) -> Result<(), (StatusCode, String)> {
     let secret = client.secret().map_err(|e| (e.status, e.message))?;
+    let svc = state
+        .auth_service()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "auth service unavailable".to_string()))?;
+    svc.set_provider_key(CONN_ID, Some(&secret))
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not store provider key".to_string()))?;
     let mut doc = crate::gui::load_merged_doc(state);
     let root = doc
         .as_object_mut()
@@ -308,12 +326,8 @@ fn persist_connection(
         }),
     );
     crate::gui::persist_doc(state, &doc).map_err(|e| (e.status(), e.message))?;
-    let svc = state
-        .auth_service()
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "auth service unavailable".to_string()))?;
-    svc.set_provider_key(CONN_ID, Some(&secret))
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not store provider key".to_string()))?;
-    seed_catalog_rows(state, models)?;
+    // Catalog seeding is best-effort: a catalog hiccup must not fail a completed login.
+    let _ = seed_catalog_rows(state, models);
     Ok(())
 }
 
@@ -359,11 +373,17 @@ async fn claude_status(State((state, client)): State<Shared>, headers: HeaderMap
     }
     match client.healthz().await {
         Ok(health) => {
+            // Sidecar /healthz can report logged_in:false even when logged in;
+            // a persisted sidecar connection is also proof of connection.
+            let persisted = crate::gui::load_merged_doc(&state)
+                .pointer("/duskrouter/connections/claude-sidecar/claudeSidecar")
+                .and_then(Value::as_bool)
+                == Some(true);
             let mut out = serde_json::Map::new();
             out.insert("ok".to_string(), json!(true));
             out.insert(
                 "logged_in".to_string(),
-                json!(health.get("logged_in").and_then(Value::as_bool).unwrap_or(false)),
+                json!(health.get("logged_in").and_then(Value::as_bool).unwrap_or(false) || persisted),
             );
             out.insert("models".to_string(), json!(sidecar_models(&health)));
             for key in ["auth_method", "limited", "limited_until_et", "remedy"] {
@@ -389,7 +409,16 @@ async fn claude_login_start(State((state, client)): State<Shared>, headers: Head
             Some(url) => (StatusCode::OK, Json(json!({ "ok": true, "url": url }))).into_response(),
             None => error_response(StatusCode::BAD_GATEWAY, "claude sidecar returned an invalid sign-in URL"),
         },
-        Err(e) => error_response(e.status, &e.message),
+        Err(e) => {
+            if let Ok(st) = client.login_status().await {
+                if st.get("active").and_then(Value::as_bool) == Some(true) {
+                    if let Some(url) = st.get("url").and_then(Value::as_str).and_then(validate_oauth_url) {
+                        return (StatusCode::OK, Json(json!({ "ok": true, "url": url }))).into_response();
+                    }
+                }
+            }
+            error_response(e.status, &e.message)
+        }
     }
 }
 
@@ -405,22 +434,34 @@ async fn claude_login_code(State((state, client)): State<Shared>, headers: Heade
     if code.is_empty() || code.chars().count() > MAX_CODE_LEN {
         return error_response(StatusCode::BAD_REQUEST, "sign-in code required");
     }
-    if let Err(e) = client.login_code(code).await {
-        return error_response(e.status, &e.message);
-    }
-    // Only a live /healthz logged_in==true confirms the sidecar accepted the code.
-    let health = match client.healthz().await {
-        Ok(h) => h,
-        Err(e) => return error_response(e.status, &e.message),
+    let resp = match client.login_code(code).await {
+        Ok(r) => r,
+        Err(e) => {
+            if e.message.trim().to_ascii_lowercase().starts_with("no active login") {
+                return error_response(
+                    e.status,
+                    "Claude sign-in session is no longer active — click Connect Claude in browser again",
+                );
+            }
+            return error_response(e.status, &e.message);
+        }
     };
-    if health.get("logged_in").and_then(Value::as_bool) != Some(true) {
+    // The sidecar verifies `claude auth status` before a 2xx /login/code, so a
+    // success is confirmation unless the response explicitly says otherwise.
+    let explicit_failure = resp.get("logged_in").and_then(Value::as_bool) == Some(false)
+        || resp.get("loggedIn").and_then(Value::as_bool) == Some(false)
+        || resp.get("ok").and_then(Value::as_bool) == Some(false);
+    if explicit_failure {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "logged_in": false, "error": "Claude sign-in not confirmed yet" })),
         )
             .into_response();
     }
-    let models = sidecar_models(&health);
+    let models = match client.healthz().await {
+        Ok(h) => sidecar_models(&h),
+        Err(_) => DEFAULT_MODELS.iter().map(|s| s.to_string()).collect(),
+    };
     if let Err((status, msg)) = persist_connection(&state, &client, &models) {
         return error_response(status, &msg);
     }
@@ -471,6 +512,9 @@ mod tests {
         logged_in: bool,
         start_url: String,
         start_redirect: Option<String>,
+        start_conflict: bool,
+        start_forbidden: bool,
+        active_login_url: Option<String>,
         models: Vec<String>,
         records: Vec<(String, String, Option<String>)>,
     }
@@ -482,6 +526,9 @@ mod tests {
                 logged_in: false,
                 start_url: "https://claude.ai/oauth/authorize?state=x".to_string(),
                 start_redirect: None,
+                start_conflict: false,
+                start_forbidden: false,
+                active_login_url: None,
                 models: vec!["sonnet".to_string(), "opus".to_string(), "haiku".to_string()],
                 records: Vec::new(),
             }
@@ -523,14 +570,35 @@ mod tests {
         if !secret_ok(&st, &headers) {
             return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
         }
-        let (redirect, url) = {
+        let (redirect, url, conflict, forbidden) = {
             let g = st.lock().unwrap();
-            (g.start_redirect.clone(), g.start_url.clone())
+            (g.start_redirect.clone(), g.start_url.clone(), g.start_conflict, g.start_forbidden)
         };
+        if forbidden {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"}))).into_response();
+        }
+        if conflict {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": {"message": "login already in progress", "type": "invalid_request_error"}})),
+            )
+                .into_response();
+        }
         if let Some(loc) = redirect {
             return (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response();
         }
         Json(json!({"url": url})).into_response()
+    }
+
+    async fn mock_login_status(State(st): State<Shared>, headers: HeaderMap) -> Response {
+        record(&st, "GET", "/login/status", &headers);
+        if !secret_ok(&st, &headers) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+        }
+        match st.lock().unwrap().active_login_url.clone() {
+            Some(url) => Json(json!({"active": true, "url": url})).into_response(),
+            None => Json(json!({"active": false})).into_response(),
+        }
     }
 
     async fn mock_login_code(State(st): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -542,10 +610,30 @@ mod tests {
         if code == "good-code" {
             st.lock().unwrap().logged_in = true;
             Json(json!({"ok": true})).into_response()
-        } else if code == "pending-code" {
+        } else if code == "accepted-code" {
             Json(json!({"ok": true})).into_response()
+        } else if code == "unconfirmed-code" {
+            Json(json!({"logged_in": false})).into_response()
+        } else if code == "ok-false-code" {
+            Json(json!({"ok": false})).into_response()
+        } else if code == "stale-code" {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error": {"message": "no active login", "type": "invalid_request_error"}})),
+            )
+                .into_response()
+        } else if code == "stale-suffix-code" {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error": {"message": "No active login session found", "type": "invalid_request_error"}})),
+            )
+                .into_response()
         } else {
-            (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid code"}))).into_response()
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": "invalid code", "type": "invalid_request_error"}})),
+            )
+                .into_response()
         }
     }
 
@@ -566,6 +654,7 @@ mod tests {
         let app = Router::new()
             .route("/healthz", get(mock_healthz))
             .route("/login/start", post(mock_login_start))
+            .route("/login/status", get(mock_login_status))
             .route("/login/code", post(mock_login_code))
             .route("/login/abandon", post(mock_login_abandon))
             .route("/sink", get(mock_sink))
@@ -785,21 +874,23 @@ mod tests {
         let h = Harness::new().await;
         let c = h.http();
         let cookie = format!("session={}", h.sid);
-        let r = c
-            .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
-            .header("cookie", &cookie)
-            .header("x-csrf-token", &h.csrf)
-            .header("content-type", "application/json")
-            .body(json!({"code": "pending-code"}).to_string())
-            .send()
-            .await
-            .unwrap();
-        assert!(!r.status().is_success(), "unconfirmed login must not report success");
-        let body: Value = r.json().await.unwrap();
-        assert_eq!(body["logged_in"], json!(false), "logged_in stays false");
-        assert!(!h.dir.path().join("config.json").exists(), "no config written when unconfirmed");
-        let svc = h.state.auth_service().unwrap();
-        assert_eq!(svc.provider_key("claude-sidecar"), None, "no key stored when unconfirmed");
+        for code in ["unconfirmed-code", "ok-false-code"] {
+            let r = c
+                .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &h.csrf)
+                .header("content-type", "application/json")
+                .body(json!({"code": code}).to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 409, "unconfirmed login must not report success: {code}");
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["logged_in"], json!(false), "logged_in stays false: {code}");
+            assert!(!h.dir.path().join("config.json").exists(), "no config written when unconfirmed");
+            let svc = h.state.auth_service().unwrap();
+            assert_eq!(svc.provider_key("claude-sidecar"), None, "no key stored when unconfirmed");
+        }
 
         let r = c
             .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
@@ -813,6 +904,176 @@ mod tests {
         assert_eq!(r.status().as_u16(), 400, "sidecar rejected code passes as 400");
         let body: Value = r.json().await.unwrap();
         assert!(body["error"].as_str().unwrap_or("").contains("invalid code"), "safe sidecar error surfaced: {body}");
+    }
+
+    #[tokio::test]
+    async fn login_code_accepted_with_stale_healthz_persists_and_status_reports_logged_in() {
+        let h = Harness::new().await;
+        assert!(!h.mock.lock().unwrap().logged_in, "mock healthz starts logged out");
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body(json!({"code": "accepted-code"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "sidecar 2xx code acceptance is confirmation");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["logged_in"], json!(true));
+        assert_eq!(body["connection"], json!("claude-sidecar"));
+        assert_eq!(body["models"], json!(["sonnet", "opus", "haiku"]));
+
+        let svc = h.state.auth_service().unwrap();
+        assert_eq!(svc.provider_key("claude-sidecar").as_deref(), Some(SECRET), "provider key stored");
+        let text = std::fs::read_to_string(h.dir.path().join("config.json")).expect("config saved");
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc.pointer("/duskrouter/connections/claude-sidecar/claudeSidecar"), Some(&json!(true)));
+
+        // Mock /healthz still says logged_in:false, yet status reports connected.
+        let r = c
+            .get(format!("{}/gui/claude-sidecar/status", h.app_base))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["logged_in"], json!(true), "persisted connection makes status logged_in: {body}");
+    }
+
+    #[tokio::test]
+    async fn login_code_sidecar_no_active_login_is_409_with_human_message() {
+        let h = Harness::new().await;
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body(json!({"code": "stale-code"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 409, "sidecar 409 passes through as 409");
+        let body: Value = r.json().await.unwrap();
+        let err = body["error"].as_str().unwrap_or("");
+        assert!(err.contains("Claude sign-in session"), "human message surfaced: {body}");
+        assert!(!err.contains("claude sidecar error"), "not generic 502 text: {body}");
+    }
+
+    #[tokio::test]
+    async fn login_code_sidecar_no_active_login_with_suffix_is_human_409() {
+        let h = Harness::new().await;
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body(json!({"code": "stale-suffix-code"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 409, "sidecar 409 passes through as 409");
+        let body: Value = r.json().await.unwrap();
+        let err = body["error"].as_str().unwrap_or("");
+        assert!(err.contains("Connect Claude in browser again"), "human message surfaced: {body}");
+    }
+
+    #[tokio::test]
+    async fn login_code_key_store_failure_does_not_persist_connection_flag() {
+        let h = Harness::new().await;
+        // A malformed storage key makes the provider-key save fail after login.
+        std::fs::write(h.dir.path().join("storage.key"), "not-a-valid-key").unwrap();
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body(json!({"code": "good-code"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 500, "key store failure surfaces as 500");
+        assert!(!h.dir.path().join("config.json").exists(), "no connection flag persisted before key stored");
+        assert_eq!(h.state.auth_service().unwrap().provider_key("claude-sidecar"), None, "no key stored");
+    }
+
+    #[tokio::test]
+    async fn login_start_409_recovers_active_login_url() {
+        let h = Harness::new().await;
+        {
+            let mut g = h.mock.lock().unwrap();
+            g.start_conflict = true;
+            g.active_login_url = Some("https://claude.ai/oauth/authorize?state=active1".to_string());
+        }
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/start", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "active login recovered");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["url"], json!("https://claude.ai/oauth/authorize?state=active1"));
+        let recs = records(&h.mock);
+        let st = recs.iter().find(|r| r.1 == "/login/status").expect("login/status called");
+        assert_eq!(st.2.as_deref(), Some(SECRET), "login/status carries the bridge secret header");
+    }
+
+    #[tokio::test]
+    async fn login_start_conflict_without_active_login_returns_error() {
+        let h = Harness::new().await;
+        h.mock.lock().unwrap().start_conflict = true;
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/start", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert!(!r.status().is_success(), "no active url -> error");
+        let body: Value = r.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap_or("").contains("login already in progress"), "nested sidecar message surfaced: {body}");
+    }
+
+    #[tokio::test]
+    async fn forbidden_from_sidecar_maps_to_generic_502() {
+        let h = Harness::new().await;
+        h.mock.lock().unwrap().start_forbidden = true;
+        let c = h.http();
+        let cookie = format!("session={}", h.sid);
+        let r = c
+            .post(format!("{}/gui/claude-sidecar/login/start", h.app_base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &h.csrf)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 502, "sidecar 403 is not a router session 403");
+        let text = r.text().await.unwrap();
+        assert!(!text.contains(SECRET), "no secret echoed: {text}");
     }
 
     #[tokio::test]
@@ -1028,7 +1289,7 @@ mod tests {
         let h = Harness::new().await;
         let c = h.http();
         let cookie = format!("session={}", h.sid);
-        for code in ["   ".to_string(), "x".repeat(5000)] {
+        for code in ["   ".to_string(), "x".repeat(513)] {
             let r = c
                 .post(format!("{}/gui/claude-sidecar/login/code", h.app_base))
                 .header("cookie", &cookie)

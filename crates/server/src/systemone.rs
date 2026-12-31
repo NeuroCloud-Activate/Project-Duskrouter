@@ -35,6 +35,7 @@
 //! `state`, `questions` and answers are never stored — only model,
 //! provider, attempt classes, latency and cost scalars.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -608,6 +609,11 @@ fn named_decision_routers(config: &Value) -> Vec<NamedDecisionRouter> {
             .pointer("/duskrouter/allowRemoteJev")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        settings.local_judge_url = config
+            .pointer("/duskrouter/localJudgeUrl")
+            .and_then(Value::as_str)
+            .unwrap_or(crate::jev::DEFAULT_JEV_URL)
+            .to_string();
         if let Some(raw) = judge.get("fallbacks") {
             settings.jev_fallbacks = crate::config_store::parse_jev_fallbacks(Some(raw)).unwrap_or_default();
         }
@@ -847,6 +853,12 @@ struct ListingCache {
 
 static LISTING_CACHE: OnceLock<Mutex<Option<ListingCache>>> = OnceLock::new();
 
+/// Test-only namespace generation: bumping it on `clear_listing_cache_for_test`
+/// isolates each test's cached rows from in-flight fetches aborted by a prior
+/// test (wiremock recycles loopback ports).
+#[cfg(test)]
+static LISTING_CACHE_TEST_SALT: AtomicU64 = AtomicU64::new(0);
+
 fn listing_cache() -> &'static Mutex<Option<ListingCache>> {
     LISTING_CACHE.get_or_init(|| Mutex::new(None))
 }
@@ -899,8 +911,9 @@ async fn fetch_listing_json(url: &str, api_key: Option<&str>) -> Result<Value, S
 }
 
 /// Cache key for discovered rows: configured connection ids +
-/// bases + active judge, so two configs (and parallel tests with
-/// different mocks) never share another config's listings.
+/// bases + active judge + local judge URL, so two configs (and
+/// parallel tests with different mocks) never share another
+/// config's listings.
 fn listing_cache_key(config: &Value, settings: &crate::config_store::DuskRouterSettings) -> String {
     let conns = connections_of(config);
     let mut parts: Vec<String> = conns
@@ -914,12 +927,18 @@ fn listing_cache_key(config: &Value, settings: &crate::config_store::DuskRouterS
         })
         .collect();
     parts.sort();
+    #[cfg(test)]
+    let salt = format!("|t{}", LISTING_CACHE_TEST_SALT.load(Ordering::Relaxed));
+    #[cfg(not(test))]
+    let salt = "";
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}{}",
         parts.join(","),
         settings.jev_url,
         settings.jev_model,
-        settings.jev_provider
+        settings.jev_provider,
+        settings.local_judge_url,
+        salt
     )
 }
 
@@ -1022,6 +1041,17 @@ async fn discovered_targets(
             }
         }
     }
+    // decision_models::build_decision_models has its own process-global
+    // listing cache keyed by URL; salt every fetch URL after all rewrites
+    // so an aborted prior test on a recycled port cannot poison this one.
+    #[cfg(test)]
+    for src in &mut sources {
+        let sep = if src.listing_url.contains('?') { '&' } else { '?' };
+        src.listing_url.push_str(&format!(
+            "{sep}__dusk_test_gen={}",
+            LISTING_CACHE_TEST_SALT.load(Ordering::Relaxed)
+        ));
+    }
     let mut data = crate::decision_models::build_decision_models(&input, &sources).await;
     let now_ms = crate::upstream::now_ms() as i64;
     data.rows.retain(|r| row_zen_entitled(r, config, runtime.store.as_deref(), now_ms));
@@ -1088,8 +1118,9 @@ async fn discovered_targets(
         let entry = conns.get(&conn_id);
         let base = match (&conn_id[..], row.provider.as_str()) {
             ("local-judge", _) => {
-                // Endpoint is the configured judge URL verbatim.
-                trim(&settings.jev_url).to_string()
+                // Configured local-judge endpoint (localJudgeUrl under an
+                // OpenRouter primary; otherwise jevUrl).
+                crate::decision_models::local_judge_endpoint_url(settings).unwrap_or_default()
             }
             _ => {
                 let kind = crate::connections::ConnectionKind::parse(&conn_type);
@@ -1332,7 +1363,8 @@ async fn post_judge_once_with_deadline(
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|s| s.min(crate::limits::MAX_STATED_RESET_SECS));
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -2040,6 +2072,7 @@ mod tests {
     /// on live listing discovery.
     #[cfg(test)]
     fn clear_listing_cache_for_test() {
+        LISTING_CACHE_TEST_SALT.fetch_add(1, Ordering::Relaxed);
         *listing_cache().lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
@@ -3979,5 +4012,104 @@ fn judge_model_objects_lists_named_decision_router() {
     assert_eq!(named["systemone"], json!(true));
     assert!(objs.iter().any(|o| o["id"] == json!("active-model") && o["api"] == json!("systemone")),
         "active judge listing must be preserved alongside the named router");
+}
+
+#[test]
+fn named_decision_routers_inherit_local_judge_url() {
+    let cfg = json!({
+        "duskrouter": {
+            "jevProvider": "openrouter",
+            "jevUrl": "https://openrouter.ai/api/v1",
+            "localJudgeUrl": "http://192.168.1.30:8013/v1/systemone",
+            "routers": {
+                "lab-decider": {
+                    "kind": "decision",
+                    "chain": [],
+                    "judge": {
+                        "provider": "openrouter",
+                        "url": "https://openrouter.ai/api/v1",
+                        "model": "some-model",
+                    },
+                },
+            },
+        }
+    });
+    let routers = named_decision_routers(&cfg);
+    assert_eq!(routers.len(), 1);
+    let r = &routers[0];
+    assert_eq!(r.settings.local_judge_url, "http://192.168.1.30:8013/v1/systemone");
+    assert_eq!(
+        crate::decision_models::local_judge_endpoint_url(&r.settings),
+        Some("http://192.168.1.30:8013/v1/systemone".to_string())
+    );
+
+    let mut no_local = cfg.clone();
+    no_local["duskrouter"]
+        .as_object_mut()
+        .unwrap()
+        .remove("localJudgeUrl");
+    let routers = named_decision_routers(&no_local);
+    assert_eq!(routers[0].settings.local_judge_url, crate::jev::DEFAULT_JEV_URL);
+
+    // listing cache key must distinguish configs that differ only in local_judge_url.
+    let empty_cfg = json!({});
+    let s1 = crate::config_store::DuskRouterSettings::default();
+    let s2 = crate::config_store::DuskRouterSettings {
+        local_judge_url: "http://192.168.1.30:8013/v1/systemone".to_string(),
+        ..Default::default()
+    };
+    assert_ne!(listing_cache_key(&empty_cfg, &s1), listing_cache_key(&empty_cfg, &s2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openrouter_local_judge_target_uses_local_judge_url() {
+    // OpenRouter primary: discovered local-judge target must post to the
+    // configured localJudgeUrl, never to the OpenRouter jevUrl base.
+    let mock = MockServer::start().await;
+    clear_listing_cache_for_test();
+    let local_listing = format!("{}/v1/models", mock.uri());
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "torchcast-decision-4b-v1.3"}],
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": "perplexity/pplx-decider-v1.3:free",
+                "architecture": {"output_modalities": ["decisions"]},
+            }],
+        })))
+        .mount(&mock)
+        .await;
+    let local_endpoint = format!("{}/v1/systemone", mock.uri());
+    let cfg = json!({
+        "duskrouter": {
+            "jevProvider": "openrouter",
+            "jevUrl": format!("{}/api/v1", mock.uri()),
+            "jevModel": "perplexity/pplx-decider-v1.3:free",
+            "localJudgeUrl": local_endpoint,
+            "connections": {
+                "orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())},
+            },
+        }
+    });
+    let settings = crate::config_store::build_runtime(&cfg.to_string()).unwrap().duskrouter;
+    assert_eq!(
+        crate::decision_models::local_judge_listing_url(&settings).as_deref(),
+        Some(local_listing.as_str()),
+        "listing derives from localJudgeUrl"
+    );
+    let rt = ProxyRuntime::default();
+    let targets = discovered_targets(&rt, &cfg, &settings).await;
+    let local = targets
+        .iter()
+        .find(|t| t.conn == "local-judge")
+        .expect("local-judge target discovered from local listing");
+    assert_eq!(local.url, local_endpoint, "local-judge posts to localJudgeUrl");
+    assert_eq!(local.model, "torchcast-decision-4b-v1.3");
 }
 }

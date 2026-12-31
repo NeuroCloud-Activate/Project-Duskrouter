@@ -635,6 +635,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireModelComboboxes(document);
     wireWizardModels(document);
     wireKeyModels(document);
+    wireJudgeTest();
     wireCopyButtons();
     wireToggleButtons();
     wireKindDefaults(document);
@@ -656,10 +657,9 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     captureInitialFields(document);
   });
 
-  var SETTINGS_TAB_NAMES = ["account", "keys", "advanced", "backup"];
+  var SETTINGS_TAB_NAMES = ["account", "advanced", "backup"];
   var SETTINGS_ANCHOR_TABS = {
     "password-card": "account", "qr-card": "account",
-    "keys-card": "keys", "mcp-card": "keys", "opencode-card": "keys",
     "advanced-card": "advanced", "jev-settings-card": "advanced", "judge": "advanced",
     "backup-card": "backup", "reset-card": "backup",
   };
@@ -4093,7 +4093,7 @@ function formatNumThreshold(n) {
     });
     var values = cells.map(function (td, i) {
       var ds = td.getAttribute("data-sort");
-      return ds != null ? ds : display[i];
+      return ds != null ? ds : (td.getAttribute("data-detail-text") || display[i]);
     });
     // D4: the pinned first column is capped with ellipsis; keep the
     // full text reachable via title (the detail row also carries it).
@@ -4773,7 +4773,8 @@ function formatNumThreshold(n) {
             rich.push({ label: col.label, node: node, col: i, j: j, showLabel: j === 0 });
           });
         } else if (include) {
-          parts.push({ label: col.label, value: r.display[i] || "—" });
+          var fullVal = tds[i] ? tds[i].getAttribute("data-detail-text") : null;
+          parts.push({ label: col.label, value: fullVal || r.display[i] || "—" });
         }
       });
       detailCell.textContent = "";
@@ -5005,6 +5006,55 @@ function formatNumThreshold(n) {
     }
 
     render();
+  }
+
+  // Judge model row Test button (Decisions table): posts provider+model to
+  // /gui/routers/judge-test and shows active + response time inline.
+  function wireJudgeTest() {
+    if (isNode) return;
+    if (document.__drJudgeTestWired) return;
+    document.__drJudgeTestWired = true;
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("[data-judge-test]") : null;
+      if (!btn) return;
+      ev.preventDefault();
+      var provider = btn.getAttribute("data-provider") || "";
+      var model = btn.getAttribute("data-model") || "";
+      var cell = btn.closest("td") || btn.parentNode;
+      var out = cell ? cell.querySelector("[data-judge-test-result]") : null;
+      var body = new URLSearchParams();
+      body.set("_csrf", csrf);
+      body.set("provider", provider);
+      body.set("model", model);
+      btn.disabled = true;
+      if (out) { out.textContent = "Testing…"; out.className = "judge-test-result"; }
+      fetch("/gui/routers/judge-test", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "X-CSRF-Token": csrf },
+        body: body.toString()
+      }).then(function (resp) {
+        return resp.json().then(function (data) { return { status: resp.status, data: data }; });
+      }).then(function (r) {
+        var d = (r && r.data) || {};
+        if (out) {
+          var answered = r.status < 400 && d.active === true;
+          var parts = [d.isActive ? "Active" : "Not active"];
+          if (answered) {
+            if (d.ms != null) parts.push(d.ms + " ms");
+            if (d.tier) parts.push(String(d.tier));
+          } else {
+            parts.push(d.error ? String(d.error) : "No response");
+          }
+          out.textContent = parts.join(" · ");
+          out.className = "judge-test-result " + (answered ? "judge-test-ok" : "judge-test-fail");
+        }
+      }).catch(function () {
+        if (out) { out.textContent = "Test failed"; out.className = "judge-test-result judge-test-fail"; }
+      }).then(function () {
+        btn.disabled = false;
+      });
+    });
   }
 
   // Phone name cap: insert <wbr> after / - : in first-column text so long

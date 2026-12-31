@@ -141,6 +141,9 @@ pub fn fallback_conns_from_doc(
     };
     let mut out = Vec::with_capacity(conns.len());
     for (id, entry) in conns {
+        if !crate::config_store::connection_enabled(entry) {
+            continue;
+        }
         let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
         let kind = crate::connections::ConnectionKind::parse(ty);
         let base_url = fallback_base_url(entry, &kind);

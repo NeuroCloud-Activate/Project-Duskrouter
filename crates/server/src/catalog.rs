@@ -30,6 +30,12 @@ pub struct ModelsDevEntry {
     pub video: Option<bool>,
     pub reasoning: Option<bool>,
     pub tools: Option<bool>,
+    /// models.dev `reasoning_options` `type:"effort"` values, deduped in order.
+    pub effort_variants: Vec<String>,
+    /// models.dev `type` ("chat" / "embedding" / …).
+    pub model_type: Option<String>,
+    /// models.dev `/modalities/output` list.
+    pub output_modalities: Option<Vec<String>>,
 }
 
 /// Test-only models.dev URL override (wiremock stand-in; mirrors
@@ -1477,6 +1483,28 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
 /// Provider prices stay authoritative; models.dev never
 /// overwrites a set value; Go rows untouched. Fetch failure
 /// keeps last-good data and never errors the refresh.
+/// models.dev provider keys that may describe this connection: the kind's
+/// canonical provider first, then the connection id (custom gateways named
+/// after a models.dev provider, e.g. "deepseek").
+fn models_dev_provider_candidates(conn: &ConnectionConfig) -> Vec<&str> {
+    let kind_key = match conn.kind {
+        ConnectionKind::OpenCodeGo => Some("opencode-go"),
+        ConnectionKind::OpenCodeZen => Some("opencode"),
+        ConnectionKind::OpenRouter => Some("openrouter"),
+        ConnectionKind::DeepSeek => Some("deepseek"),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    if let Some(k) = kind_key {
+        out.push(k);
+    }
+    let id = conn.id.as_str();
+    if !id.is_empty() && !out.contains(&id) {
+        out.push(id);
+    }
+    out
+}
+
 async fn models_dev_second_pass(
     store: &Arc<Store>,
     candidate_memo: &Arc<Mutex<HashMap<(String, String), (Option<crate::upstream::Candidate>, std::time::Instant)>>>,
@@ -1504,7 +1532,13 @@ async fn models_dev_second_pass(
                 .split_once('/')
                 .map(|(_, tail)| tail)
                 .unwrap_or(&row.model);
-            let Some(entry) = map.get(&row.model).or_else(|| map.get(key)) else {
+            // Prefer the connection provider's own models.dev entry; the bare
+            // key is last-provider-wins (HashMap collision) and is used only
+            // when the connection's provider has no models.dev entry.
+            let provider_entry = models_dev_provider_candidates(conn).into_iter().find_map(|pk| {
+                map.get(&format!("{pk}/{}", row.model)).or_else(|| map.get(&format!("{pk}/{key}")))
+            });
+            let Some(entry) = provider_entry.or_else(|| map.get(&row.model)).or_else(|| map.get(key)) else {
                 continue;
             };
             // Seeded bridge rows carry observed-headless fallback values
@@ -1564,6 +1598,56 @@ async fn models_dev_second_pass(
                     row.context_window = Some(ctx as i64);
                     caps["contextAssumed"] = Value::Bool(false);
                     caps.remove("contextEstimate");
+                    caps_dirty = true;
+                }
+            }
+            // Per-model effort variants from models.dev replace only an
+            // empty list or the generic low/medium/high capability fallback.
+            // `entry` is the connection provider's own models.dev entry
+            // (computed above); an empty provider list means "no fill".
+            {
+                if !entry.effort_variants.is_empty() {
+                    let current: Vec<&str> = caps
+                        .get("effortVariants")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let fresh: Vec<&str> = entry.effort_variants.iter().map(String::as_str).collect();
+                    if current != fresh {
+                        caps.insert(
+                            "effortVariants".to_string(),
+                            serde_json::json!(entry.effort_variants),
+                        );
+                        row.supports_effort_param = Some(true);
+                        caps_dirty = true;
+                    }
+                    if matches!(row.supports_reasoning, None | Some(false)) {
+                        row.supports_reasoning = Some(true);
+                    }
+                }
+                // Fill missing modalities/types from this provider's own
+                // models.dev entry so upstream embedding rows are not
+                // mislabelled as chat-completions.
+                if caps.get("outputModalities").is_none() {
+                    if let Some(list) = &entry.output_modalities {
+                        caps.insert("outputModalities".to_string(), serde_json::json!(list));
+                        caps_dirty = true;
+                    }
+                }
+                let dev_embedding = entry.model_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("embedding"))
+                    || entry.output_modalities.as_ref().is_some_and(|l| {
+                        l.iter().any(|m| m.to_ascii_lowercase().contains("embedding"))
+                    });
+                let api_source = caps.get("apiSource").and_then(Value::as_str);
+                if dev_embedding
+                    && api_source.is_none_or(|s| s == "catalog")
+                    && !caps
+                        .get("api")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| a.to_ascii_lowercase().contains("embedding"))
+                {
+                    caps.insert("api".to_string(), serde_json::json!("embeddings"));
+                    caps.insert("apiSource".to_string(), serde_json::json!("catalog"));
                     caps_dirty = true;
                 }
             }
@@ -2484,7 +2568,7 @@ fn parse_models_dev(payload: &Value) -> HashMap<String, ModelsDevEntry> {
     let Some(providers) = payload.as_object() else {
         return out;
     };
-    for provider in providers.values() {
+    for (provider_id, provider) in providers {
         let Some(models) = provider.get("models").and_then(Value::as_object) else {
             continue;
         };
@@ -2504,31 +2588,58 @@ fn parse_models_dev(payload: &Value) -> HashMap<String, ModelsDevEntry> {
                 .get("reasoning")
                 .and_then(Value::as_bool)
                 .or_else(|| entry.pointer("/capabilities/reasoning").and_then(Value::as_bool));
-            out.insert(
-                model_id.clone(),
-                ModelsDevEntry {
-                    input: cost.and_then(|c| c.get("input")).and_then(Value::as_f64),
-                    output: cost.and_then(|c| c.get("output")).and_then(Value::as_f64),
-                    cache_read: cost.and_then(|c| c.get("cache_read")).and_then(Value::as_f64),
-                    context: entry
-                        .pointer("/limit/context")
-                        .and_then(Value::as_u64)
-                        .or_else(|| entry.pointer("/limit/context").and_then(Value::as_i64).and_then(|n| u64::try_from(n).ok())),
-                    max_output: entry
-                        .pointer("/limit/output")
-                        .and_then(Value::as_u64)
-                        .or_else(|| entry.pointer("/limit/output").and_then(Value::as_i64).and_then(|n| u64::try_from(n).ok())),
-                    vision,
-                    document,
-                    audio,
-                    video,
-                    reasoning,
-                    tools: entry
-                        .get("tool_call")
-                        .and_then(Value::as_bool)
-                        .or_else(|| entry.pointer("/capabilities/tool_call").and_then(Value::as_bool)),
-                },
-            );
+            let effort_variants: Vec<String> = entry
+                .get("reasoning_options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    let mut seen = HashSet::new();
+                    opts.iter()
+                        .filter(|o| o.get("type").and_then(Value::as_str) == Some("effort"))
+                        .filter_map(|o| o.get("values").and_then(Value::as_array))
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .filter(|s| seen.insert(s.to_string()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let output_modalities = entry
+                .pointer("/modalities/output")
+                .or_else(|| entry.get("output_modalities"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            let entry_val = ModelsDevEntry {
+                input: cost.and_then(|c| c.get("input")).and_then(Value::as_f64),
+                output: cost.and_then(|c| c.get("output")).and_then(Value::as_f64),
+                cache_read: cost.and_then(|c| c.get("cache_read")).and_then(Value::as_f64),
+                context: entry
+                    .pointer("/limit/context")
+                    .and_then(Value::as_u64)
+                    .or_else(|| entry.pointer("/limit/context").and_then(Value::as_i64).and_then(|n| u64::try_from(n).ok())),
+                max_output: entry
+                    .pointer("/limit/output")
+                    .and_then(Value::as_u64)
+                    .or_else(|| entry.pointer("/limit/output").and_then(Value::as_i64).and_then(|n| u64::try_from(n).ok())),
+                vision,
+                document,
+                audio,
+                video,
+                reasoning,
+                tools: entry
+                    .get("tool_call")
+                    .and_then(Value::as_bool)
+                    .or_else(|| entry.pointer("/capabilities/tool_call").and_then(Value::as_bool)),
+                effort_variants,
+                model_type: entry.get("type").and_then(Value::as_str).map(str::to_string),
+                output_modalities,
+            };
+            // Bare key keeps alphabetical last-provider-wins behavior for
+            // existing callers; provider-scoped key lets the fill pick the
+            // connection's own provider instead of a collision.
+            out.insert(model_id.clone(), entry_val.clone());
+            out.insert(format!("{provider_id}/{model_id}"), entry_val);
         }
     }
     out
@@ -3200,14 +3311,20 @@ fn parse_models_payload_entries(
             "supports_tools", "supportsTools", "supports_function_calling", "function_calling", "tools",
         ]))
         .or_else(|| bflag(entry.pointer("/capabilities/tools")));
+        let go_effort_cap = entry
+            .pointer("/capabilities/reasoning/effort")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty());
         let supports_reasoning = bflag(field(entry, &["supports_reasoning", "supportsReasoning", "reasoning"]))
             .or_else(|| bflag(entry.pointer("/capabilities/reasoning/supported")))
             .or_else(|| bflag(entry.pointer("/capabilities/reasoning")))
+            .or(go_effort_cap)
             .unwrap_or_else(|| reasoning_family(&model));
         let supports_prompt_caching = bflag(field(entry, &[
             "supports_prompt_caching", "supportsPromptCaching", "prompt_caching",
         ]));
         let supports_effort_param = bflag(field(entry, &["supports_effort_param", "supportsEffortParam"]))
+            .or(go_effort_cap)
             .unwrap_or_else(|| reasoning_family(&model));
         let supports_output_config_effort = bflag(field(entry, &[
             "supports_output_config_effort", "supportsOutputConfigEffort",
@@ -3292,6 +3409,15 @@ fn parse_models_payload_entries(
             s
         };
 
+        // Embedding models announce themselves via output modalities,
+        // not an `api` field (OpenRouter / custom listings).
+        let embedding_from_modalities = output_modalities
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|s| s.to_ascii_lowercase().contains("embedding")))
+            || entry
+                .pointer("/architecture/modality")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().to_ascii_lowercase().ends_with("->embedding"));
         // Native API (§28/§30): Go entries must publish a known api;
         // anything else unknown stays unknown/ineligible. Non-Go kinds
         // fall back to the connection dialect (§5) as apiSource=connection.
@@ -3305,6 +3431,7 @@ fn parse_models_payload_entries(
                     None => (Some(conn.kind.default_api().to_string()), "connection", false, true),
                 }
             }
+            _ if embedding_from_modalities => (Some("embeddings".to_string()), "catalog", false, true),
             _ if conn.kind.is_go() => (None, "unknown", true, false),
             // ElevenLabs is audio-only: rows stay known-api but
             // ineligible, so chat candidates/direct picks skip them
@@ -3383,6 +3510,7 @@ fn parse_models_payload_entries(
                 .get("effortVariants")
                 .or_else(|| entry.get("efforts"))
                 .or_else(|| entry.get("supported_efforts"))
+                .or_else(|| entry.pointer("/capabilities/reasoning/effort"))
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
             match explicit {
@@ -3421,6 +3549,14 @@ fn parse_models_payload_entries(
         }
         if !effort_variants.is_empty() {
             caps["effortVariants"] = serde_json::json!(effort_variants);
+        }
+        if let Some(default_effort) = entry
+            .pointer("/capabilities/reasoning/default/value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            caps["defaultEffort"] = Value::String(default_effort.to_string());
         }
         if let Some(op) = &or_pricing {
             let mut pj = serde_json::Map::new();
@@ -5148,20 +5284,65 @@ mod tests {
     }
 
     #[test]
-    fn go_payload_keeps_only_plan_chat_models() {
-        // Go plan offers chat models only; its /v1/models listing also
-        // carries type decision/embedding entries outside the plan.
+    fn go_payload_keeps_chat_and_real_embedding_models() {
+        // Go /v1/models includes real embedding entries (embeddings api)
+        // alongside chat models, plus decision entries outside the plan.
         // No-type fixture entries remain accepted (legacy shape).
         let conn = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
         let payload = json!({"data": [
             {"id": "go-chat-1", "type": "chat"},
             {"id": "go-chat-2"},
             {"id": "jev-1.16", "type": "decision", "api": {"systemone": {"base_url": "https://x"}}},
-            {"id": "text-embedding-3-small", "type": "embedding"},
+            {"id": "text-embedding-3-small", "type": "embedding", "recommended_api": "embeddings"},
+            {"id": "qwen3-embedding-8b", "type": "embedding", "recommended_api": "embeddings"},
+            {"id": "gemini-embedding-2", "type": "embedding", "recommended_api": "embeddings"},
         ]});
         let rows = parse_models_payload(&conn, &payload, 42);
         let models: Vec<&str> = rows.iter().map(|r| r.model.as_str()).collect();
-        assert_eq!(models, vec!["go-chat-1", "go-chat-2"], "only plan chat rows: {models:?}");
+        assert_eq!(models, vec![
+            "go-chat-1", "go-chat-2", "text-embedding-3-small", "qwen3-embedding-8b", "gemini-embedding-2"
+        ], "chat and real embedding rows: {models:?}");
+        for row in rows.iter().skip(2) {
+            let caps: Value = serde_json::from_str(row.caps_extra_json.as_deref().unwrap()).unwrap();
+            assert_eq!(caps["api"], json!("embeddings"), "{} api", row.model);
+            assert_eq!(caps["apiSource"], json!("catalog"), "{} apiSource", row.model);
+            assert!(!direct_row_ok(row), "{} must stay out of chat", row.model);
+        }
+    }
+
+    #[test]
+    fn go_capabilities_reasoning_effort_and_default_land_at_refresh() {
+        let conn = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
+        let payload = json!({"data": [
+            {"id": "kimi-k3.2-flash", "type": "chat", "capabilities": {
+                "reasoning": {"effort": ["low", "high", "max"], "default": {"value": "high"}}
+            }}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        let row = &rows[0];
+        let caps: Value = serde_json::from_str(row.caps_extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(row.supports_effort_param, Some(true), "Go reasoning effort implies effort param");
+        assert_eq!(row.supports_reasoning, Some(true), "Go reasoning effort implies reasoning");
+        assert_eq!(caps["effortVariants"], json!(["low", "high", "max"]));
+        assert_eq!(caps["defaultEffort"], json!("high"));
+    }
+
+    #[test]
+    fn openrouter_embedding_entries_classified_from_modalities() {
+        let conn = connection_defaults("openrouter", &ConnectionKind::OpenRouter);
+        let payload = json!({"data": [
+            {"id": "openai/text-embedding-3-small", "architecture": {
+                "modality": "text->embedding", "output_modalities": ["embedding"]
+            }},
+            {"id": "org/e5-large", "output_modalities": ["embeddings"]},
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let caps: Value = serde_json::from_str(row.caps_extra_json.as_deref().unwrap()).unwrap();
+            assert_eq!(caps["api"], json!("embeddings"), "{} api: {caps}", row.model);
+            assert_eq!(caps["apiSource"], json!("catalog"), "{} apiSource", row.model);
+        }
     }
 
     #[test]
@@ -6743,6 +6924,305 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         assert_eq!(bare.max_output, None);
         assert_eq!(bare.vision, None);
         assert_eq!(bare.reasoning, None);
+    }
+
+    /// Slice 2: models.dev `reasoning_options` effort values parse into
+    /// ordered, deduped effort variants; toggle/other options are ignored.
+    #[test]
+    fn parse_models_dev_reads_effort_reasoning_options() {
+        let payload = json!({
+            "prov-a": {"models": {
+                "deepseek": {"reasoning_options": [
+                    {"type": "effort", "values": ["low", "high", "max"]},
+                    {"type": "toggle"}
+                ]},
+                "dedup": {"reasoning_options": [
+                    {"type": "toggle"},
+                    {"type": "effort", "values": [" low ", "high", "", "low", "max"]}
+                ]},
+                "toggle-only": {"reasoning_options": [{"type": "toggle"}]},
+                "absent": {}
+            }}
+        });
+        let map = parse_models_dev(&payload);
+        assert_eq!(map["deepseek"].effort_variants, vec!["low", "high", "max"]);
+        assert_eq!(
+            map["prov-a/deepseek"].effort_variants,
+            vec!["low", "high", "max"],
+            "provider-scoped key keeps this provider's effort list"
+        );
+        assert_eq!(map["dedup"].effort_variants, vec!["low", "high", "max"]);
+        assert!(map["toggle-only"].effort_variants.is_empty(), "toggle is not an effort list");
+        assert!(map["absent"].effort_variants.is_empty(), "absent reasoning_options is empty");
+    }
+
+    /// Slice 2: the connection provider's models.dev effort variants replace
+    /// any differing stored list; `none`/`max` pass through verbatim.
+    #[tokio::test]
+    async fn models_dev_fill_replaces_generic_effort_variants_only() {
+        let _guard = MODELS_DEV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let row = |model: &str, caps: Value, reasoning: Option<bool>| CatalogRow {
+            conn: "prov-a".to_string(),
+            model: model.to_string(),
+            supports_effort_param: Some(true),
+            supports_reasoning: reasoning,
+            caps_extra_json: Some(caps.to_string()),
+            ..Default::default()
+        };
+        store
+            .upsert_catalog(vec![
+                row(
+                    "prov-a/gpt-priced",
+                    json!({"api": "chat-completions", "effortVariants": ["low", "medium", "high"]}),
+                    Some(false),
+                ),
+                row(
+                    "prov-a/explicit-model",
+                    json!({"api": "chat-completions", "effortVariants": ["low", "medium", "high", "xhigh"]}),
+                    Some(true),
+                ),
+                row("prov-a/hy4", json!({"api": "chat-completions"}), None),
+                row("prov-a/toggle-only", json!({"api": "chat-completions"}), Some(false)),
+            ])
+            .unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"prov-a":{"models":{
+                    "gpt-priced":{"reasoning_options":[{"type":"effort","values":["low","high","max"]},{"type":"toggle"}]},
+                    "explicit-model":{"reasoning_options":[{"type":"effort","values":["low","high","max","xhigh"]}]},
+                    "hy4":{"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["none","high"]}]},
+                    "toggle-only":{"reasoning_options":[{"type":"toggle"}]}
+                }}}"#,
+                "application/json",
+            ))
+            .mount(&mock)
+            .await;
+        let conn = connection_defaults("prov-a", &ConnectionKind::Custom);
+        let memo = Arc::new(Mutex::new(HashMap::new()));
+        set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
+        models_dev_second_pass(&store, &memo, &conn).await;
+        set_models_dev_url_override(None);
+        let rows: HashMap<String, CatalogRow> = store
+            .catalog_rows_for_conn("prov-a")
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.model.clone(), r))
+            .collect();
+        let variants = |row: &CatalogRow| -> Value {
+            let caps: Value =
+                serde_json::from_str(row.caps_extra_json.as_deref().unwrap_or("{}")).unwrap();
+            caps.get("effortVariants").cloned().unwrap_or(Value::Null)
+        };
+        let priced = &rows["prov-a/gpt-priced"];
+        assert_eq!(variants(priced), json!(["low", "high", "max"]), "generic fallback replaced");
+        assert_eq!(priced.supports_effort_param, Some(true), "effort param kept true");
+        assert_eq!(priced.supports_reasoning, Some(true), "effort options raise reasoning");
+        let explicit = &rows["prov-a/explicit-model"];
+        assert_eq!(
+            variants(explicit),
+            json!(["low", "high", "max", "xhigh"]),
+            "connection provider corrects a differing stored list"
+        );
+        let hy4 = &rows["prov-a/hy4"];
+        assert_eq!(variants(hy4), json!(["none", "high"]), "empty list filled verbatim");
+        assert_eq!(hy4.supports_effort_param, Some(true));
+        assert_eq!(hy4.supports_reasoning, Some(true), "None reasoning raised true");
+        let toggle_only = &rows["prov-a/toggle-only"];
+        assert_eq!(variants(toggle_only), Value::Null, "toggle-only leaves no effort variants");
+        assert_eq!(toggle_only.supports_reasoning, Some(false), "toggle-only does not raise reasoning");
+        store.shutdown().unwrap();
+    }
+
+    /// Slice 2b: effort fill uses the connection's own models.dev provider
+    /// entry, not the bare model id overwritten by a colliding provider.
+    #[tokio::test]
+    async fn models_dev_fill_prefers_connection_provider_effort_over_collisions() {
+        let _guard = MODELS_DEV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let row = |model: &str| CatalogRow {
+            conn: "opencode-go".to_string(),
+            model: model.to_string(),
+            supports_effort_param: Some(true),
+            supports_reasoning: Some(false),
+            caps_extra_json: Some(
+                json!({"api": "chat-completions", "effortVariants": ["low", "medium", "high"]})
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        store
+            .upsert_catalog(vec![
+                row("kimi-k3.2-flash"),
+                row("toggle-only-go"),
+            ])
+            .unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"opencode-go":{"models":{
+                    "kimi-k3.2-flash":{"reasoning_options":[{"type":"effort","values":["low","high","max"]}]},
+                    "toggle-only-go":{"reasoning_options":[{"type":"toggle"}]}
+                }},
+                "zro":{"models":{
+                    "kimi-k3.2-flash":{"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}]},
+                    "toggle-only-go":{"reasoning_options":[{"type":"effort","values":["low","high"]}]}
+                }}}"#,
+                "application/json",
+            ))
+            .mount(&mock)
+            .await;
+        let conn = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
+        let memo = Arc::new(Mutex::new(HashMap::new()));
+        set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
+        models_dev_second_pass(&store, &memo, &conn).await;
+        set_models_dev_url_override(None);
+        let rows: HashMap<String, CatalogRow> = store
+            .catalog_rows_for_conn("opencode-go")
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.model.clone(), r))
+            .collect();
+        let variants = |row: &CatalogRow| -> Value {
+            let caps: Value =
+                serde_json::from_str(row.caps_extra_json.as_deref().unwrap_or("{}")).unwrap();
+            caps.get("effortVariants").cloned().unwrap_or(Value::Null)
+        };
+        assert_eq!(
+            variants(&rows["kimi-k3.2-flash"]),
+            json!(["low", "high", "max"]),
+            "opencode-go effort list wins over colliding zro list"
+        );
+        assert_eq!(
+            variants(&rows["toggle-only-go"]),
+            json!(["low", "medium", "high"]),
+            "provider entry with no effort list must not borrow zro's list"
+        );
+        store.shutdown().unwrap();
+    }
+
+    /// Bare-key collision from another provider must never overwrite a
+    /// connection-derived chat `api` with `embeddings`, and the
+    /// connection's own models.dev effort list corrects a stale stored list.
+    #[tokio::test]
+    async fn models_dev_fill_never_borrows_colliding_api_and_replaces_stale_efforts() {
+        let _guard = MODELS_DEV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        store
+            .upsert_catalog(vec![
+                CatalogRow {
+                    conn: "opencode-go".to_string(),
+                    model: "chat-ok".to_string(),
+                    caps_extra_json: Some(
+                        json!({"api": "chat-completions", "apiSource": "connection"}).to_string(),
+                    ),
+                    ..Default::default()
+                },
+                CatalogRow {
+                    conn: "opencode-go".to_string(),
+                    model: "kimi-k3.2-flash".to_string(),
+                    supports_effort_param: Some(true),
+                    caps_extra_json: Some(
+                        json!({
+                            "api": "chat-completions", "apiSource": "connection",
+                            "effortVariants": ["low", "medium", "high", "xhigh", "max"]
+                        })
+                        .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"opencode-go":{"models":{
+                    "kimi-k3.2-flash":{"reasoning_options":[{"type":"effort","values":["low","high","max"]}]}
+                }},
+                "zro":{"models":{
+                    "chat-ok":{"type":"embedding","output_modalities":["embedding"]},
+                    "kimi-k3.2-flash":{"type":"embedding","output_modalities":["embedding"],
+                        "reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}]}
+                }}}"#,
+                "application/json",
+            ))
+            .mount(&mock)
+            .await;
+        let conn = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
+        let memo = Arc::new(Mutex::new(HashMap::new()));
+        set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
+        models_dev_second_pass(&store, &memo, &conn).await;
+        set_models_dev_url_override(None);
+        let rows: HashMap<String, CatalogRow> = store
+            .catalog_rows_for_conn("opencode-go")
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.model.clone(), r))
+            .collect();
+        let caps = |row: &CatalogRow| -> Value {
+            serde_json::from_str(row.caps_extra_json.as_deref().unwrap_or("{}")).unwrap()
+        };
+        assert_eq!(
+            caps(&rows["chat-ok"])["api"],
+            json!("chat-completions"),
+            "unrelated provider's embedding entry must not overwrite chat api"
+        );
+        assert_eq!(
+            caps(&rows["kimi-k3.2-flash"])["effortVariants"],
+            json!(["low", "high", "max"]),
+            "connection provider corrects a stale stored effort list"
+        );
+        store.shutdown().unwrap();
+    }
+
+    /// models.dev `type` and `/modalities/output` fill missing output
+    /// modalities and api on stored rows (embeddings must not stay chat).
+    #[tokio::test]
+    async fn models_dev_fill_sets_output_modalities_and_embeddings_api() {
+        let _guard = MODELS_DEV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        store
+            .upsert_catalog(vec![CatalogRow {
+                conn: "prov-a".to_string(),
+                model: "prov-a/emb-1".to_string(),
+                caps_extra_json: Some(json!({"api": "chat-completions"}).to_string()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"prov-a":{"models":{
+                    "emb-1":{"type":"embedding","modalities":{"output":["embedding"]}}
+                }}}"#,
+                "application/json",
+            ))
+            .mount(&mock)
+            .await;
+        let parsed = parse_models_dev(&json!({"prov-a": {"models": {
+            "emb-1": {"type": "embedding", "modalities": {"output": ["embedding"]}}
+        }}}));
+        assert_eq!(parsed["prov-a/emb-1"].output_modalities, Some(vec!["embedding".into()]));
+        assert_eq!(parsed["prov-a/emb-1"].model_type.as_deref(), Some("embedding"));
+        let conn = connection_defaults("prov-a", &ConnectionKind::Custom);
+        let memo = Arc::new(Mutex::new(HashMap::new()));
+        set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
+        models_dev_second_pass(&store, &memo, &conn).await;
+        set_models_dev_url_override(None);
+        let row = &store.catalog_rows_for_conn("prov-a").unwrap()[0];
+        let caps: Value = serde_json::from_str(row.caps_extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(caps["outputModalities"], json!(["embedding"]));
+        assert_eq!(caps["api"], json!("embeddings"), "models.dev embedding type upgrades api");
+        store.shutdown().unwrap();
     }
 
     #[tokio::test]

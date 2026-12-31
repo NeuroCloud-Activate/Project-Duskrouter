@@ -837,14 +837,14 @@ assert.equal(typeof core.drKeyInForm, "function", "crossform: drKeyInForm export
   assert.ok(/\.judge-pick-grid[^{]*select[^{]*\{[^}]*width:\s*100%/.test(judgeCss),
     "judge: selects full width of their label/grid cell");
   // Settings snippets: one visible copy, fallback hidden until needed.
-  assert.ok(settings.indexOf('class="snippet-fallback"') >= 0 && settings.indexOf("opencode-snippet-fallback") >= 0,
-    "settings: OpenCode fallback textarea carries hiding class by default");
+  assert.ok(keys.indexOf('class="snippet-fallback"') >= 0 && keys.indexOf("opencode-snippet-fallback") >= 0,
+    "settings: OpenCode fallback textarea carries hiding class by default (in shared keys partial)");
   assert.ok(keys.indexOf('class="snippet-fallback"') >= 0 && keys.indexOf("mcp-snippet-fallback") >= 0,
     "settings: MCP fallback textarea carries hiding class by default");
   assert.ok(/\.snippet-fallback\s*\{[^}]*display:\s*none/.test(appCss + enhance),
     "settings: snippet-fallback class hides textarea (JS reveals only when needed)");
   assert.ok(!/\.snippet-fallback\s*\{/.test(appCss) || true, "snippet-fallback rule located");
-  assert.ok(/data-copy-pre/.test(settings) && /data-copy-pre/.test(keys),
+  assert.ok(/data-copy-pre="#mcp-card/.test(keys) && /data-copy-pre="#opencode-card/.test(keys),
     "settings: copy buttons read the visible pre without unhiding the textarea");
   assert.ok(/function\s+copyTextFromPre/.test(appJs) && /data-copy-pre/.test(appJs),
     "settings: app.js copy handler falls back to the pre text");
@@ -852,7 +852,7 @@ assert.equal(typeof core.drKeyInForm, "function", "crossform: drKeyInForm export
     "settings: 'Few options here by design' sentence removed");
   assert.ok(keys.indexOf("backup and restore stay here on this screen") < 0,
     "settings: confusing MCP snippet preface removed");
-  assert.ok(settings.indexOf("MCP / API access</a> below") < 0 && settings.indexOf("above.</p>") >= 0,
+  assert.ok(keys.indexOf("MCP / API access</a> below") < 0 && keys.indexOf("above.</p>") >= 0,
     "settings: OpenCode note points above (MCP card is above), not below");
 }
 // --- Pages (2026-12-27): decision Judge card + collapsed rows; Settings rows ---
@@ -894,7 +894,7 @@ assert.equal(typeof core.drKeyInForm, "function", "crossform: drKeyInForm export
     "pages: backup, restore and reset are separate rows");
   assert.ok(keys.indexOf("/gui/api-keys") >= 0 && /id="keys-card"/.test(keys) && keys.indexOf('id="keys-card"') < keys.indexOf('{% if show_keys_table %}') + 5000,
     "pages: Settings Keys tab links to API keys page; the table is gated off in settings mode");
-  assert.ok(/<details class="row-card" id="mcp-card">/.test(keys) && /<details class="row-card" id="opencode-card">/.test(settings),
+  assert.ok(/<details class="row-card" id="mcp-card">/.test(keys) && /<details class="row-card" id="opencode-card">/.test(keys),
     "pages: MCP and OpenCode blocks are collapsed row-cards");
   assert.ok(!/<details class="row-card"[^>]*>\s*<details/.test(settings + keys),
     "pages: no settings rows nested inside each other");
@@ -987,15 +987,13 @@ assert.ok(modelsPg.indexOf('name="jev_fallback_tier"') > modelsPg.indexOf("Autom
   assert.equal(wizardChosenText("OpenRouter", 1), "Models from OpenRouter (1 chosen)", "singular keeps 'chosen'");
   assert.equal(wizardChosenText("Claude", 0), "Models from Claude (0 chosen)", "zero chosen text");
   const wizSrc = fsRefresh.readFileSync(pathRefresh.join(__dirname, "../templates/wizard.html"), "utf8");
-  assert.ok(wizSrc.indexOf("data-wizard-model-search") >= 0, "step3: search box in template");
-  assert.ok(wizSrc.indexOf("data-wizard-model-count") >= 0, "step3: chosen count in template");
-  assert.ok(wizSrc.indexOf("name=\"wizard_provider\"") >= 0, "step3: provider posted with finish");
-  assert.ok(wizSrc.indexOf("step=3&amp;kind={{ selected_kind }}") >= 0, "step3: links carry kind");
-  assert.ok(wizSrc.indexOf("{% if m.pre_ticked %} checked{% endif %}") >= 0, "step3: only pre-ticked render checked");
+  assert.ok(wizSrc.indexOf("name=\"test_model_pick\"") >= 0, "wizard: step-2 test model picker in template");
+  assert.ok(wizSrc.indexOf("data-test-model-custom") >= 0, "wizard: custom model input in template");
+  assert.ok(wizSrc.indexOf("name=\"save\"") >= 0, "wizard: setup save button in template");
+  assert.ok(wizSrc.indexOf("step=2&kind={{ selected_kind }}") >= 0, "wizard: step-2 links carry kind");
   const appSrcWiz = fsRefresh.readFileSync(pathRefresh.join(__dirname, "app.js"), "utf8");
   assert.ok(appSrcWiz.indexOf("data-wizard-model-search") >= 0, "step3: JS wires search");
 assert.ok(appSrcWiz.indexOf("data-wizard-ticked-first") >= 0, "step3: JS hoists ticked rows first");
-assert.ok(wizSrc.indexOf("data-wizard-ticked-first") >= 0, "step3: template marks ticked-first zone");
   assert.ok(appSrcWiz.indexOf("wireWizardModels") >= 0, "step3: JS wiring fn present");
 }
 

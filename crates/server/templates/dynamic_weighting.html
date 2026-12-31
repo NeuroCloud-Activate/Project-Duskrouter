@@ -89,25 +89,17 @@
 <p class="muted">Pay-per-use providers start unticked.</p>
 {% if !dw_auto_group_on %}<p class="muted" data-dw-provider-hint>Turn on Auto-group above to change these — your ticks are kept while it is off.</p>{% endif %}
 <p class="muted">These choices apply to every provider, not just OpenCode Go.</p>
-<div class="table-wrap">
-<table class="dw-table">
-<thead><tr>
-<th>Provider</th>
-<th>Advertise<small class="muted">Show models from this provider in the model list</small></th>
-<th>Auto group<small class="muted">Share load and fail over to the same model on other checked providers</small></th>
-<th>Always rank last<small class="muted">Only use this provider after the others</small></th>
-</tr></thead>
-<tbody>
+<div class="dw-providers">
 {% for p in dw_providers %}
-<tr data-provider="{{ p.id }}">
-<td data-label="Provider">{{ p.label }}</td>
-<td data-label="Advertise"><label class="check-label"><input type="checkbox" name="advertiseProvider" value="{{ p.id }}"{% if p.advertised %} checked{% endif %}> Advertise</label></td>
-<td data-label="Auto group"><label class="check-label"><input type="checkbox" name="autoGroupProvider" value="{{ p.id }}"{% if p.checked %} checked{% endif %}{% if !dw_auto_group_on %} disabled{% endif %}> Auto group</label></td>
-<td data-label="Always rank last"><label class="check-label"><input type="checkbox" name="autoGroupLastResort" value="{{ p.id }}"{% if p.last_resort %} checked{% endif %}{% if !p.checked %} disabled{% endif %}> Always rank last</label></td>
-</tr>
+<details class="row-card dw-provider" data-provider="{{ p.id }}">
+<summary class="row-summary"><span class="row-title">{{ p.label }}{% if p.disabled %} <span class="pill">Disabled</span>{% endif %}</span><span class="row-status">{% if p.checked %}Auto group on{% else %}Auto group off{% endif %}{% if p.advertised %} · Advertised{% endif %}{% if p.last_resort %} · Rank last{% endif %}</span></summary>
+<div class="row-body dw-provider-body">
+<label class="check-label dw-option"><input type="checkbox" name="advertiseProvider" value="{{ p.id }}"{% if p.advertised %} checked{% endif %}><span><strong>Advertise</strong><small class="muted">Show models from this provider in the model list</small></span></label>
+<label class="check-label dw-option"><input type="checkbox" name="autoGroupProvider" value="{{ p.id }}"{% if p.checked %} checked{% endif %}{% if !dw_auto_group_on %} disabled{% endif %}><span><strong>Auto group</strong><small class="muted">Share load and fail over to the same model on other checked providers</small></span></label>
+<label class="check-label dw-option"><input type="checkbox" name="autoGroupLastResort" value="{{ p.id }}"{% if p.last_resort %} checked{% endif %}{% if !p.checked %} disabled{% endif %}><span><strong>Always rank last</strong><small class="muted">Only use this provider after the others</small></span></label>
+</div>
+</details>
 {% endfor %}
-</tbody>
-</table>
 </div>
 <button type="submit" class="btn-secondary" title="Save provider choices">Apply</button>
 </form>

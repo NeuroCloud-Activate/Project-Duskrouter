@@ -663,6 +663,7 @@ impl AppState {
         let connections: Vec<connections::ConnectionConfig> = settings
             .connections
             .iter()
+            .filter(|(_, v)| config_store::connection_enabled(v))
             .map(|(id, v)| {
                 let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 let kind = connections::ConnectionKind::parse(typ);
@@ -2069,6 +2070,7 @@ fn build_live_engine(
     let connections: Vec<connections::ConnectionConfig> = settings
         .connections
         .iter()
+        .filter(|(_, v)| config_store::connection_enabled(v))
         .map(|(id, v)| {
             let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
             let kind = connections::ConnectionKind::parse(typ);

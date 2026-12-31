@@ -3,7 +3,6 @@
 <h1 class="page-title">Settings</h1>
 <div class="settings-tabs" role="tablist" aria-label="Settings sections" data-settings-tabs>
   <button type="button" role="tab" id="settings-tab-account" aria-controls="settings-panel-account" aria-selected="true" data-settings-tab="account">Account</button>
-  <button type="button" role="tab" id="settings-tab-keys" aria-controls="settings-panel-keys" aria-selected="false" tabindex="-1" data-settings-tab="keys">Keys &amp; API</button>
   <button type="button" role="tab" id="settings-tab-advanced" aria-controls="settings-panel-advanced" aria-selected="false" tabindex="-1" data-settings-tab="advanced">Advanced</button>
   <button type="button" role="tab" id="settings-tab-backup" aria-controls="settings-panel-backup" aria-selected="false" tabindex="-1" data-settings-tab="backup">Backup &amp; reset</button>
 </div>
@@ -31,20 +30,6 @@
   <div class="qr-box">{{ qr_svg|safe }}</div>
   <p><code>{{ qr_url }}</code></p>
   <p class="muted">Scan with your phone, then use Add to Home Screen.</p>
-</details>
-</div>
-
-<div class="settings-panel" role="tabpanel" id="settings-panel-keys" aria-labelledby="settings-tab-keys" tabindex="0">
-{{ keys_html|safe }}
-
-
-<details class="row-card" id="opencode-card">
-  <summary>OpenCode snippet</summary>
-  <p class="muted">Paste into opencode.json. See also <a href="#mcp-card">MCP / API access</a> above.</p>
-  <pre class="snippet-pre" tabindex="0" aria-label="OpenCode snippet (scrollable)">{{ opencode_snippet_pretty }}</pre>
-  <noscript><style>.snippet-fallback{display:block;width:100%}</style></noscript>
-  <textarea id="opencode-snippet-fallback" class="snippet-fallback" rows="5" readonly aria-label="OpenCode snippet (selectable fallback)">{{ opencode_snippet_pretty }}</textarea>
-  <button type="button" class="btn-secondary" data-copy-pre="#opencode-card .snippet-pre" data-copy-fallback="#opencode-snippet-fallback" title="Copy the OpenCode snippet">Copy snippet</button>
 </details>
 </div>
 

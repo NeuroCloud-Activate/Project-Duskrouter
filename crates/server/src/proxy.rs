@@ -3,10 +3,11 @@
 //!
 //! Layer order (outermost first): security headers → 32 MiB body cap
 //! (before auth, no JSON parse) → Host guard → bearer/CSRF auth →
-//! handlers. Client-visible statuses follow spec §7.7/R5: exhaustion
-//! is `503` (never `429`), non-retryable is `400` +
+//! handlers. Client-visible statuses follow spec §7.7/R5: route
+//! exhaustion is `503` (never `429`), non-retryable is `400` +
 //! `x-should-retry:false`, bad DuskRouter key is `401` +
-//! `x-should-retry:false`. Decisions §25: all-limited exhaustion
+//! `x-should-retry:false`. One exception (issue 12): a direct pick
+//! over a saturated local-model lane answers `429` with `Retry-After`. Decisions §25: all-limited exhaustion
 //! carries `Retry-After` = seconds to the earliest stated reset (may
 //! exceed 60) and names that time in US Eastern.
 
@@ -666,6 +667,87 @@ pub fn is_local_or_private_base_url(url: &str) -> bool {
         || is_private_ip_literal(&host)
 }
 
+/// Issue 12: per-model active-lane cap for LOCAL/private upstream
+/// models, read from `duskrouter.models["conn/model"].laneCap`, then
+/// `duskrouter.connections.<id>.models.<model>.laneCap`, then the global
+/// `duskrouter.localLaneCap` default (0). Non-local or cap 0 -> 0 (no cap).
+fn local_lane_cap(config: &Value, provider: &str, model: &str) -> usize {
+    let Some(conn) = config
+        .get("duskrouter")
+        .and_then(|d| d.get("connections"))
+        .and_then(|c| c.get(provider))
+    else {
+        return 0;
+    };
+    let base = conn.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+    if !is_local_or_private_base_url(base) {
+        return 0;
+    }
+    let key = format!("{provider}/{model}");
+    let raw = config
+        .get("duskrouter")
+        .and_then(|d| d.get("models"))
+        .and_then(|m| m.get(&key))
+        .and_then(|e| e.get("laneCap"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            conn.get("models")
+                .and_then(|m| m.get(model))
+                .and_then(|e| e.get("laneCap"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_else(|| {
+            config
+                .get("duskrouter")
+                .and_then(|d| d.get("localLaneCap"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        });
+    raw as usize
+}
+
+/// Issue 12: direct-pick lane saturation (the one allowed 429).
+fn lane_busy_response() -> Response {
+    let mut resp = error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_error",
+        "model_lanes_busy",
+        "model lane busy; retry later",
+    );
+    if let Ok(v) = HeaderValue::from_str(
+        &(crate::failover::LANE_CAP_COOLDOWN_MS / 1000).max(1).to_string(),
+    ) {
+        resp.headers_mut().insert("retry-after", v);
+    }
+    resp
+}
+
+/// Issue 5: honest 503 when every candidate is cooled/benched (zero
+/// attempts made): surface the earliest reset instead of a bare 503.
+fn cooled_exhaustion_response(
+    failover: &Arc<std::sync::Mutex<crate::failover::FailoverWalk>>,
+    candidates: &[crate::upstream::Candidate],
+) -> Option<ProxyError> {
+    let now_ms = crate::upstream::now_ms();
+    let w = failover.lock().unwrap_or_else(|p| p.into_inner());
+    let earliest = candidates
+        .iter()
+        .filter_map(|c| w.cooled_until_of(&c.r, now_ms))
+        .min()?;
+    let secs = ((earliest.saturating_sub(now_ms)) / 1000).max(1);
+    Some(ProxyError {
+        status: 503,
+        retry_after: Some(secs),
+        code: "all_models_unavailable",
+        ty: "server_error",
+        message: format!(
+            "all models are cooling down; earliest reset at {} (US Eastern)",
+            crate::upstream::format_eastern_ms(earliest)
+        ),
+        should_retry_false: false,
+    })
+}
+
 fn host_allowed(headers: &HeaderMap, config: &Value) -> bool {
     let Some(host) = headers
         .get("host")
@@ -1059,14 +1141,34 @@ fn context_cap(config: &Value) -> Option<u64> {
 }
 
 /// Picker (router/role) model object: advertises the tightest bound
-/// that applies to every candidate — `min(router budget, cap)` — and
-/// omits `limit` entirely when neither knob bounds it.
-fn picker_model_object(id: &str, config: &Value) -> Value {
+/// that applies to every candidate — `min(router budget, cap, the
+/// smallest catalog context window across the router's refs)` — and
+/// omits `limit` entirely when no knob bounds it.
+fn picker_model_object(state: &crate::AppState, id: &str, config: &Value) -> Value {
     let mut obj = model_object(id);
     if let Ok(resolved) = crate::pipeline::resolve_router(config, id) {
         if !resolved.is_direct {
+            // Spec §12.1: autorouters never advertise an effort level;
+            // the chosen ref's #variant supplies effort downstream.
+            obj["capabilities"] = json!({ "reasoning": { "supported": false } });
+            let catalog = state.proxy_runtime().catalog.clone();
+            let min_catalog_window: Option<u64> = catalog.as_ref().and_then(|cat| {
+                let refs: Vec<&autorouter_core_impl::ModelRef> = match &resolved.role_refs {
+                    Some(refs) => refs.iter().collect(),
+                    None => resolved.router_cfg.tiers.iter().flatten().collect(),
+                };
+                let mut min: Option<u64> = None;
+                for r in refs {
+                    if let Some(cand) = cat.candidate(&r.provider, &r.model) {
+                        if cand.context_window > 0 {
+                            min = Some(min.map_or(cand.context_window, |m: u64| m.min(cand.context_window)));
+                        }
+                    }
+                }
+                min
+            });
             let window = crate::context_fit::effective_window(
-                u64::MAX,
+                min_catalog_window.unwrap_or(u64::MAX),
                 resolved.router_cfg.context_window,
                 context_cap(config),
             );
@@ -1165,7 +1267,12 @@ fn direct_model_objects(
         .get("duskrouter")
         .and_then(|d| d.get("connections"))
         .and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| crate::config_store::connection_enabled(v))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
         .unwrap_or_default();
 
     // Config-referenced (conn, model) pairs: tiers, roles, shareGroups.
@@ -3036,11 +3143,12 @@ async fn handle_chat_dialect(
     // targets, failures cool per §25/§7.7 (stated resets always,
     // guessed never the last alive fitting candidate).
     let failover = runtime.failover.clone();
-    let max_attempts = {
+    let max_attempts_base = {
         let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
         w.sync_config(&config);
         w.prune(crate::upstream::now_ms());
-        w.max_attempts as usize
+        crate::pipeline::router_max_failover_attempts(&config, &resolved.router_key)
+            .unwrap_or(w.max_attempts) as usize
     };
     // Guardrail escalation: providers benched by a safeguard refusal
     // sort after same-tier candidates from other providers (never
@@ -3127,6 +3235,16 @@ async fn handle_chat_dialect(
     // B3: candidate-attributed capture at send-failure time (recovered
     // failures survive into settle; terminal rows reuse this verbatim).
     let mut send_failures: Vec<crate::pipeline::SendFailureCapture> = Vec::new();
+    // Issue 5: a router walk must try every candidate it has, not stop
+    // at the default send budget while untried models remain.
+    let max_attempts = max_attempts_base.max(candidates.len());
+    let mut bad_request_seen = false;
+    {
+        let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
+        for c in &candidates {
+            w.observe_candidate(&c.r);
+        }
+    }
     let mut sends = 0usize;
     let mut physical_sends = 0usize;
     let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3171,6 +3289,24 @@ async fn handle_chat_dialect(
                 continue;
             }
         }
+        // Issue 12: local-model lane cap. Full lane -> short cooldown and
+        // router falls through to the next candidate (never a hard error).
+        let lane_permit = {
+            let cap = local_lane_cap(&config, &target.r.provider, &target.r.model);
+            if cap == 0 {
+                None
+            } else {
+                let key = format!("{}/{}", target.r.provider, target.r.model);
+                match runtime.adapter.share.try_acquire_lane(&key, cap) {
+                    Some(p) => Some(p),
+                    None => {
+                        let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
+                        w.record_lane_cooldown(&target.r, crate::upstream::now_ms());
+                        continue;
+                    }
+                }
+            }
+        };
         sends += 1;
         physical_sends += 1;
         let mut attempt_body = body.clone();
@@ -3327,22 +3463,28 @@ async fn handle_chat_dialect(
                         continue;
                     }
                     if e.class == ErrorClass::BadRequest {
-                        // Non-fallback 400 stops the walk (Task 17 T11).
-                        record_request_failure_row(
-                            &runtime, &ctx, &body, &config, &resolved, &requested_model,
-                            is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
-                            &send_failures, &errors, sends,
-                            captured_turn_index, &ana, pre_step_last_ref.clone(),
-                            struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
-                        );
-                        return to_response(&ProxyError {
-                            status: 400,
-                            retry_after: None,
-                            code: "upstream_bad_request",
-                            ty: "invalid_request_error",
-                            message: upstream_bad_request_message(&e),
-                            should_retry_false: true,
-                        });
+                        // Issue 5: router walks fail over inside the
+                        // router; only a direct pick stops on 400.
+                        if resolved.is_direct {
+                            record_request_failure_row(
+                                &runtime, &ctx, &body, &config, &resolved, &requested_model,
+                                is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
+                                &send_failures, &errors, sends,
+                                captured_turn_index, &ana, pre_step_last_ref.clone(),
+                                struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
+                            );
+                            return to_response(&ProxyError {
+                                status: 400,
+                                retry_after: None,
+                                code: "upstream_bad_request",
+                                ty: "invalid_request_error",
+                                message: upstream_bad_request_message(&e),
+                                should_retry_false: true,
+                            });
+                        }
+                        bad_request_seen = true;
+                        errors.push(e);
+                        continue;
                     }
                     errors.push(e);
                     continue;
@@ -3529,7 +3671,11 @@ async fn handle_chat_dialect(
                     // Background settles run fully parallel: the store
                     // writer now acks per job (each Job carries its own
                     // ack channel), so no process-wide guard is needed.
+                    // Issue 12: hold the local lane permit until the
+                    // committed stream ends (settle task completes).
+                    let lane_permit_bg = lane_permit;
                     tokio::spawn(async move {
+                        let _lane_permit = lane_permit_bg;
                         // Wait for the capture tap's final report
                         // (upstream EOF), then settle off-path. The
                         // 60 s deadline mirrors the old in-path drain:
@@ -3630,21 +3776,26 @@ async fn handle_chat_dialect(
                     continue;
                 }
                 if e.class == ErrorClass::BadRequest {
-                    record_request_failure_row(
-                        &runtime, &ctx, &body, &config, &resolved, &requested_model,
-                        is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
-                        &send_failures, std::slice::from_ref(&e), sends,
-                        captured_turn_index, &ana, pre_step_last_ref.clone(),
-                        struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
-                    );
-                    return to_response(&ProxyError {
-                        status: 400,
-                        retry_after: None,
-                        code: "upstream_bad_request",
-                        ty: "invalid_request_error",
-                        message: upstream_bad_request_message(&e),
-                        should_retry_false: true,
-                    });
+                    if resolved.is_direct {
+                        record_request_failure_row(
+                            &runtime, &ctx, &body, &config, &resolved, &requested_model,
+                            is_shadow, "", jev_ms, grant.key_id.clone(), core_row.clone(),
+                            &send_failures, std::slice::from_ref(&e), sends,
+                            captured_turn_index, &ana, pre_step_last_ref.clone(),
+                            struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
+                        );
+                        return to_response(&ProxyError {
+                            status: 400,
+                            retry_after: None,
+                            code: "upstream_bad_request",
+                            ty: "invalid_request_error",
+                            message: upstream_bad_request_message(&e),
+                            should_retry_false: true,
+                        });
+                    }
+                    bad_request_seen = true;
+                    errors.push(e);
+                    continue;
                 }
                 errors.push(e);
                 continue;
@@ -3684,7 +3835,13 @@ async fn handle_chat_dialect(
             struggle_hit, struggle_bumped_tier.clone(), &jev_judge_chain,
         );
     }
-    to_response(&exhaustion_response(&errors, overflow_only, false))
+    let err = if errors.is_empty() {
+        cooled_exhaustion_response(&failover, &candidates)
+            .unwrap_or_else(|| exhaustion_response(&errors, overflow_only, bad_request_seen))
+    } else {
+        exhaustion_response(&errors, overflow_only, bad_request_seen)
+    };
+    to_response(&err)
 }
 
 /// §34 serve-time live weights: rebuild the allowance doc from polled
@@ -3737,11 +3894,55 @@ fn exhausted_providers(runtime: &ProxyRuntime, config: &Value) -> std::collectio
     out
 }
 
+/// Issue 13: stamp active failover cooldowns/benches into the allowance
+/// doc's `usage.<provider>.cooledUntil` so weight_view and the GUI
+/// "Cooling down" labels light up for the earliest/current cooldown.
+fn stamp_cooled_until(runtime: &ProxyRuntime, doc: &mut Value, now_ms: i64) {
+    let snapshot = {
+        let w = runtime
+            .failover
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        w.snapshot(now_ms.max(0) as u64)
+    };
+    let mut per_provider: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    for c in snapshot {
+        let provider = if c.scope == "provider" {
+            c.ref_.clone()
+        } else {
+            match c.ref_.split_once('/') {
+                Some((p, _)) if !p.is_empty() => p.to_string(),
+                _ => continue,
+            }
+        };
+        per_provider
+            .entry(provider)
+            .and_modify(|u| *u = (*u).max(c.until_ms))
+            .or_insert(c.until_ms);
+    }
+    if per_provider.is_empty() {
+        return;
+    }
+    if !doc.get("usage").is_some_and(Value::is_object) {
+        doc["usage"] = json!({});
+    }
+    if let Some(usage) = doc.get_mut("usage").and_then(Value::as_object_mut) {
+        for (provider, until) in per_provider {
+            let entry = usage.entry(provider).or_insert_with(|| json!({}));
+            if entry.is_object() {
+                entry["cooledUntil"] = json!(until);
+            }
+        }
+    }
+}
+
 fn stamp_live_weights(
     runtime: &ProxyRuntime,
     config: &Value,
 ) -> Option<std::collections::BTreeMap<String, f64>> {
     use std::collections::BTreeMap;
+    let now_ms_plain = crate::upstream::now_ms() as i64;
     // W2 defect 2: non-Go sibling weights are config-only (no store
     // needed) — stamp them unconditionally so equal-weight load-share
     // works even in store-less runtimes; Go path unchanged below.
@@ -3749,7 +3950,18 @@ fn stamp_live_weights(
         .adapter
         .share
         .set_sibling_weights(crate::connections::sibling_share_weights(config));
-    let store = runtime.store.as_ref()?;
+    let Some(store) = runtime.store.as_ref() else {
+        let mut doc = json!({"providers": {}, "usage": {}});
+        stamp_cooled_until(runtime, &mut doc, now_ms_plain);
+        if doc
+            .get("usage")
+            .and_then(Value::as_object)
+            .is_some_and(|u| !u.is_empty())
+        {
+            runtime.adapter.share.set_allowance_snapshot(doc);
+        }
+        return None;
+    };
     let go_ids = crate::connections::go_connection_ids(config);
     // Claude plan connections (type claude-bridge / claude-token) carry the
     // same live-window meter (`allowance_windows` rows). Stamp them into
@@ -3797,6 +4009,7 @@ fn stamp_live_weights(
         if let Some(dw) = config.pointer("/duskrouter/dynamicWeighting").cloned() {
             empty_doc["dynamicWeighting"] = dw;
         }
+        stamp_cooled_until(runtime, &mut empty_doc, now_ms_plain);
         runtime.adapter.share.set_allowance_snapshot(empty_doc);
         return None;
     }
@@ -3895,6 +4108,17 @@ fn stamp_live_weights(
         usage.insert(id.clone(), entry);
     }
     if usage.is_empty() && providers.is_empty() {
+        // Still publish a cooling-only doc so weight_view/GUI label
+        // active failover cooldowns even with no metered windows.
+        let mut doc = json!({"providers": {}, "usage": {}});
+        stamp_cooled_until(runtime, &mut doc, now_ms);
+        if doc
+            .get("usage")
+            .and_then(Value::as_object)
+            .is_some_and(|u| !u.is_empty())
+        {
+            runtime.adapter.share.set_allowance_snapshot(doc);
+        }
         return None;
     }
     let mut doc = json!({
@@ -3935,6 +4159,9 @@ fn stamp_live_weights(
             doc["failoverAccount"] = json!(first);
         }
     }
+    // Issue 13: stamp cooledUntil for active cooldowns onto the doc
+    // before it is published (GUI/weight_view cooling labels).
+    stamp_cooled_until(runtime, &mut doc, now_ms);
     // Per-model Go monthly caps (limits cache) seed the plan factors:
     // `go.monthly_usage.{go,go-plus,go-teams}` per model from catalog
     // caps, else fallback factors (1 / 4 / 1.1) apply in core.
@@ -4165,6 +4392,7 @@ fn record_failure(
     // guarantees that; only the early return that dropped every
     // non-first candidate's failure is gone.
     let now = crate::upstream::now_ms();
+    let router_cooldown_ms = crate::pipeline::router_cooldown_ms(core_cfg, &ctx.router_key);
     let alive = {
         let w = failover.lock().unwrap_or_else(|p| p.into_inner());
         candidates
@@ -4197,7 +4425,7 @@ fn record_failure(
         }
     }
     let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
-    w.apply_failure(err, target, alive, now);
+    w.apply_failure_with_cooldown(err, target, alive, now, router_cooldown_ms);
     // 429 usage-limit: re-read this account's usage now (not next poll tick)
     // so the next request's weights already see it spent. Fire-and-forget.
     if err.status == Some(429)
@@ -5563,11 +5791,12 @@ async fn serve_direct_walk(
     // "cause direct = sent" holds.
     let is_shadow = false;
     let failover = runtime.failover.clone();
-    let max_attempts = {
+    let max_attempts_base = {
         let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
         w.sync_config(config);
         w.prune(crate::upstream::now_ms());
-        w.max_attempts as usize
+        crate::pipeline::router_max_failover_attempts(config, &resolved.router_key)
+            .unwrap_or(w.max_attempts) as usize
     };
     // Guardrail escalation (same as main walk): benched providers
     // sort after same-tier other-provider candidates.
@@ -5669,6 +5898,13 @@ async fn serve_direct_walk(
     if !grant.is_unrestricted() {
         candidates = crate::pipeline::filter_candidates_for_key(grant, config, resolved, candidates);
     }
+    let max_attempts = max_attempts_base.max(candidates.len());
+    {
+        let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
+        for c in &candidates {
+            w.observe_candidate(&c.r);
+        }
+    }
     let request_received_ms = crate::upstream::now_ms();
     for target in &candidates {
         if sends >= max_attempts
@@ -5720,6 +5956,26 @@ async fn serve_direct_walk(
                 continue;
             }
         }
+        // Issue 12: local-model lane cap. A direct pick over a full lane
+        // gets an honest 429 (the one allowed 429 exception).
+        let lane_permit = {
+            let cap = local_lane_cap(config, &target.r.provider, &target.r.model);
+            if cap == 0 {
+                None
+            } else {
+                let key = format!("{}/{}", target.r.provider, target.r.model);
+                match runtime.adapter.share.try_acquire_lane(&key, cap) {
+                    Some(p) => Some(p),
+                    None => {
+                        {
+                            let mut w = failover.lock().unwrap_or_else(|p| p.into_inner());
+                            w.record_lane_cooldown(&target.r, crate::upstream::now_ms());
+                        }
+                        return lane_busy_response();
+                    }
+                }
+            }
+        };
         sends += 1;
         physical_sends += 1;
         let mut attempt_body = body.clone();
@@ -5996,7 +6252,9 @@ async fn serve_direct_walk(
                         jev_judge: None,
                         judge_chain: Vec::new(),
                     };
+                    let lane_permit_bg = lane_permit;
                     tokio::spawn(async move {
+                        let _lane_permit = lane_permit_bg;
                         let report = capture_bg.wait_report().await;
                         if let Some(report) = report {
                             let bytes_now = tee_settle
@@ -6088,9 +6346,12 @@ async fn serve_direct_walk(
             is_shadow, "", None, grant.key_id.clone(), None,
             &cap_failures, &errors, sends, None, &ana, None, false, None, &[],
         );
-        return to_response(&exhaustion_response(&errors, overflow_only, false));
+        let err = exhaustion_response(&errors, overflow_only, false);
+        return to_response(&err);
     }
-    to_response(&exhaustion_response(&[], false, false))
+    let err = cooled_exhaustion_response(&failover, &candidates)
+        .unwrap_or_else(|| exhaustion_response(&[], false, false));
+    to_response(&err)
 }
 
 fn committed_response(committed: CommittedStream) -> Response {
@@ -6160,7 +6421,7 @@ pub async fn get_models(
     let config = state.config_value();
     let grant = req.extensions().get::<KeyGrant>().cloned().unwrap_or_else(|| KeyGrant::unrestricted(None, true));
     let pickers = picker_model_ids(&config);
-    let mut data: Vec<Value> = pickers.iter().map(|id| picker_model_object(id, &config)).collect();
+    let mut data: Vec<Value> = pickers.iter().map(|id| picker_model_object(&state, id, &config)).collect();
     data.extend(direct_model_objects(&state, &config, &pickers));
     // Judge (systemone) models: marked `"api": "systemone"` so clients
     // route them to POST /v1/systemone instead of chat.
@@ -6286,7 +6547,7 @@ pub async fn get_model_by_id(
         }
     }
     if is_picker_model_id(&config, &decoded) {
-        (StatusCode::OK, Json(picker_model_object(&decoded, &config))).into_response()
+        (StatusCode::OK, Json(picker_model_object(&state, &decoded, &config))).into_response()
     } else if let Some(obj) = direct_model_objects(&state, &config, &picker_model_ids(&config))
         .into_iter()
         .find(|o| o.get("id").and_then(Value::as_str) == Some(decoded.as_str()))
@@ -7184,6 +7445,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn autorouter_model_object_does_not_advertise_effort() {
+        let config = json!({"routes": {"Auto": ["opencode-go/kimi-k3.2-flash#high"]}});
+        let state = crate::AppState::new().with_config_value(config.clone());
+        let obj = picker_model_object(&state, "Auto", &config);
+        assert_eq!(obj["capabilities"]["reasoning"], json!({"supported": false}));
+        assert!(obj.get("effortVariants").is_none());
+        assert!(obj["capabilities"].get("effort").is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn client_status_mapping_matrix_never_429() {
         // Pure mapping (T31 skeleton).
@@ -7285,7 +7556,9 @@ mod tests {
         let ra = mixed.retry_after.expect("Retry-After present");
         assert!((1..=60).contains(&ra), "RA {ra} in 1..60");
 
-        // HTTP scenarios; count client-visible 429s (must stay 0).
+        // HTTP scenarios; count client-visible 429s. Issue 12 lifts the
+        // never-429 contract ONLY for a local-model lane cap (covered by
+        // `lane_cap_direct_pick_429`); route exhaustion stays 503.
         let mut client_429s = 0u32;
         let upstream429 = MockServer::start().await;
         Mock::given(method("POST"))
@@ -7337,7 +7610,10 @@ mod tests {
         assert_eq!(resp.headers()["x-should-retry"], "false");
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["error"]["code"], "upstream_bad_request");
-        assert_eq!(upstream400.received_requests().await.unwrap().len(), 1, "non-fallback 400 does not walk");
+        // Issue 5: router walks try remaining candidates on BadRequest and
+        // end on the honest 400 when every candidate failed that way.
+        let hits = upstream400.received_requests().await.unwrap().len();
+        assert!(hits >= 1, "400 exhaustion tried candidates, hits={hits}");
         handle.abort();
 
         // Bad key / unknown model / invalid JSON never 429.
@@ -7383,7 +7659,10 @@ mod tests {
         assert_eq!(resp.json::<Value>().await.unwrap()["error"]["code"], "invalid_request");
         handle.abort();
 
-        assert_eq!(client_429s, 0, "client-visible 429 count must be 0");
+        assert_eq!(
+            client_429s, 0,
+            "route exhaustion stays 503; the only allowed 429 is the local lane cap"
+        );
     }
 
     fn two_conn_state(url_a: &str, url_b: &str) -> crate::AppState {
@@ -7576,10 +7855,10 @@ mod tests {
         handle.abort();
     }
 
-    // T11: unmatched 400 does not walk -- exactly one upstream call,
-    // 400 + x-should-retry:false, candidate not cooled.
+    // Issue 5: router walks fail over inside the router on a non-fallback
+    // 400; only a direct pick stops on 400 (next test).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn non_fallback_4xx_does_not_walk() {
+    async fn router_400_walks_and_fails_over() {
         let mock_a = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -7609,17 +7888,414 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert_eq!(resp.status(), 200, "router 400 fails over to next candidate");
+        assert_eq!(resp.headers()["x-duskrouter-cause"], "failover");
+        let _ = resp.text().await.unwrap();
+        assert_eq!(mock_a.received_requests().await.unwrap().len(), 1);
+        assert_eq!(mock_b.received_requests().await.unwrap().len(), 1, "router tried next candidate");
+        handle.abort();
+    }
+
+    // Issue 5: a tiny configured send budget (maxFailoverAttempts=1) must
+    // still walk every candidate in a router walk, including ladders longer
+    // than 2x the configured budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_walk_ignores_short_attempt_budget() {
+        let mut fail_mocks = Vec::new();
+        let mut connections = serde_json::Map::new();
+        let mut keys = BTreeMap::new();
+        let mut tiers = Vec::new();
+        for i in 0..5 {
+            let id = format!("conFail{i}");
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(503)
+                        .set_body_string("{\"error\":{\"message\":\"boom\"}}")
+                        .insert_header("content-type", "application/json"),
+                )
+                .mount(&mock)
+                .await;
+            connections.insert(
+                id.clone(),
+                json!({"type": "openai-compat", "baseUrl": mock.uri()}),
+            );
+            keys.insert(id.clone(), format!("sk-fail-{i}"));
+            tiers.push(format!("{id}/model-{i}"));
+            fail_mocks.push(mock);
+        }
+        let mock_ok = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(STREAM_B)
+                    .insert_header("content-type", "text/event-stream"),
+            )
+            .mount(&mock_ok)
+            .await;
+        connections.insert(
+            "conOk".to_string(),
+            json!({"type": "openai-compat", "baseUrl": mock_ok.uri()}),
+        );
+        keys.insert("conOk".to_string(), "sk-ok".to_string());
+        tiers.push("conOk/model-ok".to_string());
+        let tiers = json!(tiers);
+        let config = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": connections,
+                "maxFailoverAttempts": 1,
+                "firstChunkTimeoutMs": 60000
+            },
+            "auto": {
+                "mode": "shadow",
+                "tiers": {"SIMPLE": tiers, "MEDIUM": tiers, "COMPLEX": tiers, "REASONING": tiers},
+                "routers": {"budget-router": {"tiers": {"SIMPLE": tiers, "MEDIUM": tiers, "COMPLEX": tiers, "REASONING": tiers}}}
+            }
+        });
+        let cfg = Arc::new(config.clone());
+        let upstream: Arc<dyn DynUpstreamClient> = Arc::new(
+            crate::upstream::ReqwestUpstreamClient::new(
+                Arc::new(move || cfg.clone()),
+                Arc::new(crate::upstream::StaticUpstreamKeys(keys)),
+            ),
+        );
+        let state = crate::AppState::new()
+            .with_config_value(config)
+            .with_api_keys(vec![KeyEntry {
+                key: VALID_KEY.into(),
+                grant: Grant::unrestricted(Some("k1".into()), true),
+            }])
+            .with_csrf_token("csrf-test-token")
+            .with_upstream_dyn(upstream)
+            .with_pricer(Arc::new(book()));
+        let (base, handle) = spawn(state.clone()).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "budget-router", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "budget 1 still walks all 6 router candidates");
+        let _ = resp.text().await.unwrap();
+        for (i, mock) in fail_mocks.iter().enumerate() {
+            assert_eq!(mock.received_requests().await.unwrap().len(), 1, "candidate {i} tried");
+        }
+        assert_eq!(mock_ok.received_requests().await.unwrap().len(), 1, "6th candidate reached");
+        handle.abort();
+    }
+
+    // Issue 13: active cooldowns stamp cooledUntil into the allowance doc.
+    #[test]
+    fn stamp_cooled_until_marks_allowance_doc() {
+        let state = crate::AppState::new().with_config_value(json!({
+            "duskrouter": {"connections": {}}
+        }));
+        let runtime = state.proxy_runtime();
+        let now = crate::upstream::now_ms();
+        {
+            let mut w = runtime.failover.lock().unwrap();
+            w.record_cooldown(&ref_of("conA", "m"), now + 30_000);
+        }
+        let mut doc = json!({"usage": {}});
+        stamp_cooled_until(&runtime, &mut doc, now as i64);
+        let until = doc["usage"]["conA"]["cooledUntil"]
+            .as_u64()
+            .expect("cooledUntil stamped");
+        assert!(until >= now + 29_000, "until {until} about now+30s");
+    }
+
+    // Issue 5: when every router candidate fails BadRequest the end state
+    // is an honest 400 (bad_request_seen), not a 503, and all tried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_all_bad_requests_exhausts_400() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("{\"error\":{\"message\":\"unknown field xyz\"}}")
+                    .insert_header("content-type", "application/json"),
+            )
+            .mount(&mock_a)
+            .await;
+        let mock_b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("{\"error\":{\"message\":\"unknown field abc\"}}")
+                    .insert_header("content-type", "application/json"),
+            )
+            .mount(&mock_b)
+            .await;
+        let state = two_conn_state(&mock_a.uri(), &mock_b.uri());
+        let (base, handle) = spawn(state.clone()).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "walk-router", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 400);
         assert_eq!(resp.headers()["x-should-retry"], "false");
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["error"]["code"], "upstream_bad_request");
-        assert_eq!(mock_a.received_requests().await.unwrap().len(), 1, "exactly one upstream call");
-        assert_eq!(mock_b.received_requests().await.unwrap().len(), 0, "walk stopped");
-        let now = crate::upstream::now_ms();
-        let runtime = state.proxy_runtime();
-        let walk = runtime.failover.lock().unwrap();
-        assert!(!walk.is_cooled(&ref_of("conA", "model-a"), now), "P not cooled on unmatched 400");
+        assert_eq!(mock_a.received_requests().await.unwrap().len(), 1);
+        assert_eq!(mock_b.received_requests().await.unwrap().len(), 1, "all router candidates tried");
         handle.abort();
+    }
+
+    // Issue 5/direct: a direct pick still stops on a non-fallback 400.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_pick_non_fallback_400_stops() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("{\"error\":{\"message\":\"unknown field xyz\"}}")
+                    .insert_header("content-type", "application/json"),
+            )
+            .mount(&mock_a)
+            .await;
+        let (state, _dir) = direct_test_state(&mock_a.uri());
+        let (base, handle) = spawn(state.clone()).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "conA/model-a", "messages": [{"role": "user", "content": "hi"}], "stream": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_eq!(resp.headers()["x-should-retry"], "false");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "upstream_bad_request");
+        assert_eq!(mock_a.received_requests().await.unwrap().len(), 1);
+        handle.abort();
+    }
+
+    // Issue 5: fully cooled candidates make zero attempts and surface an
+    // honest 503 with Retry-After = earliest reset (never bare 503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cooled_router_surfaces_earliest_reset() {
+        let mock_a = MockServer::start().await;
+        let mock_b = MockServer::start().await;
+        let state = two_conn_state(&mock_a.uri(), &mock_b.uri());
+        let runtime = state.proxy_runtime();
+        let now = crate::upstream::now_ms();
+        {
+            let mut w = runtime.failover.lock().unwrap();
+            w.record_cooldown(&ref_of("conA", "model-a"), now + 45_000);
+            w.record_cooldown(&ref_of("conB", "model-b"), now + 90_000);
+        }
+        let (base, handle) = spawn(state.clone()).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "walk-router", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 503);
+        let ra: u64 = resp.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((30..=60).contains(&ra), "Retry-After surfaces earliest reset (~45s): {ra}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "all_models_unavailable");
+        assert!(
+            body["error"]["message"].as_str().unwrap_or("").contains("cooling down"),
+            "message: {body}"
+        );
+        assert_eq!(mock_a.received_requests().await.unwrap().len(), 0);
+        assert_eq!(mock_b.received_requests().await.unwrap().len(), 0);
+        handle.abort();
+    }
+
+    // Issue 12: lane cap helper reads config override order and local-only.
+    #[test]
+    fn local_lane_cap_config_resolution() {
+        let local = json!({
+            "duskrouter": {
+                "connections": {
+                    "loc": {"type": "openai-compat", "baseUrl": "http://127.0.0.1:8080/v1",
+                        "models": {"m": {"laneCap": 3}}},
+                    "remote": {"type": "openai-compat", "baseUrl": "https://api.example.com/v1"}
+                },
+                "models": {"loc/m2": {"laneCap": 2}}
+            }
+        });
+        assert_eq!(local_lane_cap(&local, "loc", "m"), 3, "nested connection override");
+        assert_eq!(local_lane_cap(&local, "loc", "m2"), 2, "models map override wins");
+        assert_eq!(local_lane_cap(&local, "loc", "other"), 0, "global default 0 (off)");
+        assert_eq!(local_lane_cap(&local, "remote", "m"), 0, "remote never capped");
+        let global = json!({"duskrouter": {"localLaneCap": 4, "connections": {
+            "loc": {"type": "openai-compat", "baseUrl": "http://localhost:8080"}
+        }}});
+        assert_eq!(local_lane_cap(&global, "loc", "m"), 4, "global default applies");
+        let zero = json!({"duskrouter": {"localLaneCap": 0, "connections": {
+            "loc": {"type": "openai-compat", "baseUrl": "http://localhost:8080"}
+        }}});
+        assert_eq!(local_lane_cap(&zero, "loc", "m"), 0, "0 disables cap");
+    }
+
+    // Issue 12: lane permits are non-blocking, per-key, and release on drop.
+    #[test]
+    fn share_tracker_lane_permits() {
+        let share = Arc::new(crate::adapter::ShareTracker::new());
+        let p = share.try_acquire_lane("loc/m", 1).expect("first lane");
+        assert!(share.try_acquire_lane("loc/m", 1).is_none(), "cap 1 full");
+        assert!(share.try_acquire_lane("loc/other", 1).is_some(), "per-model key");
+        drop(p);
+        assert_eq!(share.active_lane_count("loc/m"), 0);
+        assert!(share.try_acquire_lane("loc/m", 1).is_some(), "released");
+    }
+
+    // Issue 12: direct pick over a full local lane answers the one allowed
+    // 429 (with Retry-After) and never hits the upstream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lane_cap_direct_pick_429() {
+        let mock_a = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(STREAM_B)
+                    .insert_header("content-type", "text/event-stream"),
+            )
+            .mount(&mock_a)
+            .await;
+        let (state, _dir) = direct_test_state(&mock_a.uri());
+        {
+            let mut cfg = (*state.config_value()).clone();
+            cfg["duskrouter"]["localLaneCap"] = json!(1);
+            state.set_config_value(cfg);
+        }
+        let runtime = state.proxy_runtime();
+        let held = runtime
+            .adapter
+            .share
+            .try_acquire_lane("conA/model-a", 1)
+            .expect("hold the only lane");
+        let (base, handle) = spawn(state.clone()).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "conA/model-a", "messages": [{"role": "user", "content": "hi"}], "stream": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 429, "lane cap direct pick 429");
+        assert_eq!(resp.headers()["retry-after"], "5");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "model_lanes_busy");
+        assert_eq!(mock_a.received_requests().await.unwrap().len(), 0);
+        let cooled = runtime
+            .failover
+            .lock()
+            .unwrap()
+            .cooldown_until(&ref_of("conA", "model-a"));
+        assert!(cooled.is_some(), "lane rejection records short cooldown");
+        drop(held);
+        handle.abort();
+    }
+
+    // Issue 12: router walk over a full local lane falls through to the
+    // next candidate instead of erroring.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lane_cap_router_falls_through_to_next_candidate() {
+        let mock_a = MockServer::start().await;
+        let mock_b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(STREAM_B)
+                    .insert_header("content-type", "text/event-stream"),
+            )
+            .mount(&mock_b)
+            .await;
+        let tiers = json!(["conA/model-a", "conB/model-b"]);
+        let config = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": {
+                    "conA": {"type": "openai-compat", "baseUrl": mock_a.uri()},
+                    "conB": {"type": "openai-compat", "baseUrl": mock_b.uri()}
+                },
+                "maxFailoverAttempts": 4,
+                "localLaneCap": 1,
+                "firstChunkTimeoutMs": 60000
+            },
+            "auto": {
+                "mode": "shadow",
+                "tiers": {"SIMPLE": tiers, "MEDIUM": tiers, "COMPLEX": tiers, "REASONING": tiers},
+                "routers": {"lane-router": {"tiers": {"SIMPLE": tiers, "MEDIUM": tiers, "COMPLEX": tiers, "REASONING": tiers}}}
+            }
+        });
+        let cfg = Arc::new(config.clone());
+        let upstream: Arc<dyn DynUpstreamClient> = Arc::new(
+            crate::upstream::ReqwestUpstreamClient::new(
+                Arc::new(move || cfg.clone()),
+                Arc::new(crate::upstream::StaticUpstreamKeys(BTreeMap::from([
+                    ("conA".to_string(), "sk-a".to_string()),
+                    ("conB".to_string(), "sk-b".to_string()),
+                ]))),
+            ),
+        );
+        let state = crate::AppState::new()
+            .with_config_value(config)
+            .with_api_keys(vec![KeyEntry {
+                key: VALID_KEY.into(),
+                grant: Grant::unrestricted(Some("k1".into()), true),
+            }])
+            .with_csrf_token("csrf-test-token")
+            .with_upstream_dyn(upstream)
+            .with_pricer(Arc::new(book()));
+        let runtime = state.proxy_runtime();
+        let held = runtime
+            .adapter
+            .share
+            .try_acquire_lane("conA/model-a", 1)
+            .expect("hold conA lane");
+        let (base, handle) = spawn(state.clone()).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "lane-router", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "router falls through full lane");
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("Hello from B"), "served by next candidate: {text}");
+        assert_eq!(mock_a.received_requests().await.unwrap().len(), 0);
+        assert_eq!(mock_b.received_requests().await.unwrap().len(), 1);
+        drop(held);
+        handle.abort();
+    }
+
+    // Issue 20: per-router maxFailoverAttempts and cooldownMs helpers.
+    #[test]
+    fn per_router_max_attempts_and_cooldown_helpers() {
+        let cfg = json!({
+            "auto": {"routers": {"fast": {"maxFailoverAttempts": 2, "cooldownMs": 30000}}}
+        });
+        assert_eq!(
+            crate::pipeline::router_max_failover_attempts(&cfg, "fast"),
+            Some(2)
+        );
+        assert_eq!(crate::pipeline::router_max_failover_attempts(&cfg, "other"), None);
+        let core = crate::pipeline::parse_auto_config(&cfg);
+        assert_eq!(crate::pipeline::router_cooldown_ms(&core, "fast"), 30_000);
+        assert_eq!(
+            crate::pipeline::router_cooldown_ms(&core, "other"),
+            crate::failover::DEFAULT_COOLDOWN_MS
+        );
     }
 
     const ANTHROPIC_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" from Anthropic\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
@@ -10467,8 +11143,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn picker_limit_context_from_router_budget() {
         let upstream = upstream_ok().await;
-        // Named router inherits the default 400k budget (cap off):
-        // the picker object advertises it.
+        // Named router inherits the default 400k budget (cap off): the
+        // picker object advertises the smaller of that and the smallest
+        // catalog context window across the router's refs (model-b 180k).
         let (state, _dir) = direct_test_state(&upstream.uri());
         let (base, handle) = spawn(state).await;
         let resp = client()
@@ -10479,9 +11156,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200, "picker by-id must answer");
         let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["limit"]["context"], 400_000, "picker advertises router budget: {body}");
+        assert_eq!(body["limit"]["context"], 180_000, "picker clamps to min catalog window: {body}");
         handle.abort();
-        // Budget 0 + cap off: no limit key at all (today's bare object).
+        // Budget 0 + cap off: no router budget, but the catalog minimum
+        // still bounds the advertised window.
         let (state, _dir) = direct_test_state(&upstream.uri());
         let mut cfg = (*state.config_value()).clone();
         cfg["auto"]["routers"]["direct-router"]["contextWindow"] = json!(0);
@@ -10495,7 +11173,26 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let body: Value = resp.json().await.unwrap();
-        assert!(body.get("limit").is_none(), "budget 0 + cap off omits limit: {body}");
+        assert_eq!(body["limit"]["context"], 180_000, "budget 0 leaves the catalog minimum: {body}");
+        handle.abort();
+        // No catalog row for any tier ref: falls back to the configured
+        // router window (inherited 400k).
+        let (state, _dir) = direct_test_state(&upstream.uri());
+        let mut cfg = (*state.config_value()).clone();
+        cfg["auto"]["routers"]["direct-router"]["tiers"] = json!({
+            "SIMPLE": ["conA/uncatalogued-m"], "MEDIUM": [], "COMPLEX": [], "REASONING": []
+        });
+        state.set_config_value(cfg);
+        let (base, handle) = spawn(state).await;
+        let resp = client()
+            .get(format!("{base}/v1/models/direct-router"))
+            .bearer_auth(VALID_KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["limit"]["context"], 400_000, "no catalog row falls back to configured window: {body}");
         handle.abort();
     }
 
@@ -11331,7 +12028,8 @@ mod tests {
         store.shutdown().unwrap();
     }
 
-    // Refunds never let a ladder of dead models be walked end to end.
+    // Refunds are bounded by 2x max_attempts (where max_attempts covers
+    // the whole candidate ladder), so dead refs never send more than once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn many_dead_refs_stop_at_twice_the_budget() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -11355,7 +12053,10 @@ mod tests {
         let _ = resp.text().await;
         handle.abort();
         let sends = log.lock().unwrap().len();
-        assert!((1..=8).contains(&sends), "physical sends must be capped, got {sends}");
+        assert!(
+            (1..=12).contains(&sends),
+            "physical sends must be bounded by candidate count, got {sends}"
+        );
     }
 
     // Issue 2 RED: exact live ladder on fresh state must reach live

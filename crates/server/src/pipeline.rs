@@ -546,8 +546,9 @@ pub fn apply_jev_fallback(
 pub fn jev_fallback_tier_for(merged: &Value, router_key: Option<&str>) -> crate::jev::Tier {
     use crate::jev::Tier;
     let raw = router_key.and_then(|key| {
+        let escaped = key.replace('~', "~0").replace('/', "~1");
         merged
-            .pointer(&format!("/auto/routers/{key}/jev/fallbackTier"))
+            .pointer(&format!("/auto/routers/{escaped}/jev/fallbackTier"))
             .and_then(Value::as_str)
     });
     let raw = match raw {
@@ -698,7 +699,11 @@ pub fn resolve_router(merged: &Value, requested_model: &str) -> Result<ResolvedR
                 .get("duskrouter")
                 .and_then(|d| d.get("connections"))
                 .and_then(Value::as_object)
-                .is_some_and(|conns| conns.contains_key(&parsed.provider));
+                .is_some_and(|conns| {
+                    conns
+                        .get(&parsed.provider)
+                        .is_some_and(crate::config_store::connection_enabled)
+                });
             if conn_exists {
                 return Ok(ResolvedRouter {
                     router_key: "auto".to_string(),
@@ -736,7 +741,11 @@ pub fn resolve_router(merged: &Value, requested_model: &str) -> Result<ResolvedR
                     .get("duskrouter")
                     .and_then(|d| d.get("connections"))
                     .and_then(Value::as_object)
-                    .and_then(|o| o.keys().next().cloned())
+                    .and_then(|o| {
+                        o.iter()
+                            .find(|(_, v)| crate::config_store::connection_enabled(v))
+                            .map(|(k, _)| k.clone())
+                    })
                     .unwrap_or_default();
                 if !first_conn.is_empty() || !g.join_models.is_empty() {
                     // Only claim grouped when a join override exists
@@ -1026,6 +1035,17 @@ impl CandidateProvider for ConfigCandidateProvider {
                 }
             }
         }
+        // Disabled connections serve nothing: drop their refs here
+        // (bare grouped refs carry no provider and stay; expansion
+        // only reaches enabled catalogued connections).
+        refs.retain(|r| {
+            config
+                .get("duskrouter")
+                .and_then(|d| d.get("connections"))
+                .and_then(|c| c.get(&r.provider))
+                .map(crate::config_store::connection_enabled)
+                .unwrap_or(true)
+        });
         Ok(refs
             .into_iter()
             .map(|r| {
@@ -1058,6 +1078,43 @@ fn api_string(v: &Value) -> Option<String> {
             .find(|k| !k.trim().is_empty())
             .map(|k| k.trim().to_string()),
         _ => None,
+    }
+}
+
+/// Optional per-router send-budget override (`auto.routers.<key>
+/// .maxFailoverAttempts`, issue 20); `None` = use the global
+/// `duskrouter.maxFailoverAttempts` default.
+pub fn router_max_failover_attempts(merged: &Value, router_key: &str) -> Option<u32> {
+    if router_key.is_empty() {
+        return None;
+    }
+    let escaped = router_key.replace('~', "~0").replace('/', "~1");
+    let entry = merged.pointer(&format!("/auto/routers/{escaped}"))?;
+    let raw = entry
+        .get("maxFailoverAttempts")
+        .or_else(|| entry.get("max_failover_attempts"))
+        .and_then(Value::as_u64)?;
+    Some((raw as u32).clamp(1, 7))
+}
+
+/// Effective fallback cooldown for a router (`RouterCfg.cooldown_ms`
+/// honors `auto.routers.<key>.cooldownMs`; issue 20); 0 maps back to
+/// the 240 s default.
+pub fn router_cooldown_ms(
+    cfg: &autorouter_core_impl::config::Config,
+    router_key: &str,
+) -> u64 {
+    let rcfg = if router_key.is_empty() || router_key == "auto" {
+        &cfg.default_router
+    } else {
+        cfg.routers
+            .get(router_key)
+            .unwrap_or(&cfg.default_router)
+    };
+    if rcfg.cooldown_ms == 0 {
+        crate::failover::DEFAULT_COOLDOWN_MS
+    } else {
+        rcfg.cooldown_ms
     }
 }
 
@@ -3364,6 +3421,40 @@ pub fn settle_decision(store: &Store, row: DecisionRow) -> Result<(), StoreError
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disabled_connection_serves_no_candidates_or_direct_pick() {
+        let merged = json!({
+            "duskrouter": {"connections": {
+                "off": {"type": "openai-compat", "enabled": false},
+                "on": {"type": "openai-compat"}
+            }},
+            "auto": {"routers": {"r": {"id": "r", "mode": "enforce", "tiers": {
+                "SIMPLE": ["off/m1", "on/m2"], "MEDIUM": ["off/m1"], "COMPLEX": [], "REASONING": []
+            }}}}
+        });
+        assert!(resolve_router(&merged, "off/m1").is_err(), "disabled direct pick rejected");
+        assert!(resolve_router(&merged, "on/m2").is_ok(), "enabled direct pick allowed");
+        let resolved = resolve_router(&merged, "r").expect("named router resolves");
+        let ctx = SessionContext {
+            session_id: None,
+            affinity: None,
+            is_child: false,
+            parent_session_id: None,
+            turn_index: None,
+            router_key: resolved.router_key.clone(),
+            router_cfg: resolved.router_cfg.clone(),
+            relay_headers: Vec::new(),
+        };
+        let cands = ConfigCandidateProvider
+            .candidates_for(&ctx, "r", &merged)
+            .expect("candidates");
+        let refs: Vec<String> = cands
+            .iter()
+            .map(|c| format!("{}/{}", c.r.provider, c.r.model))
+            .collect();
+        assert_eq!(refs, vec!["on/m2".to_string()], "disabled ref dropped: {refs:?}");
+    }
 
     #[test]
     fn period_reset_is_next_et_midnight() {

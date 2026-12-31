@@ -635,11 +635,11 @@ select option:checked { background: var(--surface-3); color: var(--text-primary)
    cell, while Provider (2nd col) and Composite (7th col, 3rd
    visible) keep their widths and stay fully on screen. */
 @media (max-width: 759px) {
-  #grid-decision td:first-child, #grid-decision th:first-child { max-width: 15ch; box-sizing: border-box; }
+  #grid-decision td:first-child, #grid-decision th:first-child { max-width: 30ch; box-sizing: border-box; }
   #grid-decision td:first-child code, #grid-decision td:first-child span { display: inline; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; max-width: none; }
 }
 .app-shell.frame-390 #grid-decision td:first-child,
-.app-shell.frame-390 #grid-decision th:first-child { max-width: 15ch; box-sizing: border-box; }
+.app-shell.frame-390 #grid-decision th:first-child { max-width: 30ch; box-sizing: border-box; }
 .app-shell.frame-390 #grid-decision td:first-child code,
 .app-shell.frame-390 #grid-decision td:first-child span { display: inline; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; max-width: none; }
 
@@ -776,8 +776,13 @@ columns fit the width, hidden detail columns ride the tapped row. */
 
 /* #6/#33: row disclosure button beside the model name (replaces the old
    clipped keys-menu dots) and the #30 member list in the expanded row. */
-.row-menu-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 4px; margin-left: 4px; background: transparent; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text-secondary); line-height: 1; cursor: pointer; }
+.row-menu-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 4px; margin-left: 4px; background: transparent; border: 0; color: var(--text-secondary); line-height: 1; vertical-align: middle; cursor: pointer; }
 .row-menu-btn[aria-expanded="true"] { background: var(--surface-3); color: var(--text-primary); }
+.row-menu-dots { display: block; fill: currentColor; }
+/* Models grid: left-align and vertically center the first cell's contents
+   (app.css sets `code` to vertical-align:bottom, which sinks the name). */
+table#grid-models td:first-child, table#grid-models th:first-child { text-align: left; vertical-align: middle; }
+table#grid-models td:first-child code, table#grid-models td:first-child .tag-free, table#grid-models td:first-child .row-menu-btn { vertical-align: middle; }
 .model-members { list-style: none; margin: 0 0 var(--space-2); padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 /* #7: active-filter chips above the grid table. */
 .grid-active-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin: 0 0 var(--space-2); }
@@ -888,3 +893,66 @@ details.row-card > summary:has(.tier-model-list) { flex-direction: column; align
 .audio-chain-num { flex: 0 0 auto; }
 .audio-chain-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .audio-chain-actions { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+/* --- Issue 13: cooldown ice-crystal icon + detail (Activity, Models) --- */
+.cool-mark { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; vertical-align: middle; }
+.cool-mark-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; padding: 0; border: 0; background: transparent; color: #2f9bd6; cursor: pointer; list-style: none; }
+.cool-mark-btn::-webkit-details-marker { display: none; }
+.cool-icon { display: block; }
+.cool-detail { font-size: var(--text-xs); color: var(--text-secondary); white-space: normal; }
+.act-failover-arrow { display: block; font-size: var(--text-xs); color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere; }
+
+/* --- Issue 3: per-tier usage/cost preview blocks --- */
+.usage-preview-tier-block { margin: 0 0 var(--space-3); }
+.usage-preview-tier-block:last-child { margin-bottom: 0; }
+.usage-preview-tier-head { margin: 0 0 var(--space-1); }
+
+/* --- Issue 8: Models table on phones scrolls inside its wrapper; model
+   names never break mid-word (whole table min-widths, nowrap cells). --- */
+@media (max-width: 759px) {
+  .grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: auto !important; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid { table-layout: auto !important; width: max-content !important; min-width: 100% !important; max-width: none !important; }
+  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid th,
+  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid td { overflow: visible; white-space: nowrap; overflow-wrap: normal; word-break: normal; max-width: none; }
+  #grid-models th, #grid-models td { min-width: 4.5rem; }
+  #grid-models td:first-child, #grid-models th:first-child { min-width: 12rem; max-width: none; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+  #grid-models td:first-child code { white-space: nowrap; overflow-wrap: normal; }
+}
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: auto !important; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid { table-layout: auto !important; width: max-content !important; min-width: 100% !important; max-width: none !important; }
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid th,
+.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid td { overflow: visible; white-space: nowrap; overflow-wrap: normal; word-break: normal; max-width: none; }
+.app-shell.frame-390 #grid-models th, .app-shell.frame-390 #grid-models td { min-width: 4.5rem; }
+.app-shell.frame-390 #grid-models td:first-child, .app-shell.frame-390 #grid-models th:first-child { min-width: 12rem; max-width: none; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+.app-shell.frame-390 #grid-models td:first-child code { white-space: nowrap; overflow-wrap: normal; }
+
+/* --- Issue 15: Dynamic Weighting provider sections (single column) --- */
+.dw-providers { display: flex; flex-direction: column; gap: var(--space-2); }
+.dw-provider-body { display: flex; flex-direction: column; gap: var(--space-2); }
+@media (max-width: 759px) {
+  details.dw-provider > summary.row-summary .row-status { white-space: normal; overflow-wrap: anywhere; margin-left: 0; text-align: left; }
+}
+.app-shell.frame-390 details.dw-provider > summary.row-summary .row-status { white-space: normal; overflow-wrap: anywhere; margin-left: 0; text-align: left; }
+.dw-option { display: flex; align-items: flex-start; gap: var(--space-2); }
+.dw-option input { flex: none; }
+.dw-option small { display: block; font-weight: var(--weight-regular); }
+.weights-block + .weights-block { margin-top: var(--space-3); }
+.weights-model-line { margin: 0 0 var(--space-1); }
+.weights-shares { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); margin: 0 0 var(--space-2); }
+.weights-provider { font-weight: var(--weight-medium); }
+
+/* --- Issue 18: Decisions table model cell, status badge, Test button --- */
+.decision-model-cell { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.decision-model-cell code { white-space: normal; overflow-wrap: anywhere; }
+.decision-status-badge { white-space: nowrap; overflow-wrap: normal; word-break: keep-all; flex: none; }
+.decision-status-off { color: var(--text-muted); font-size: var(--text-xs); }
+#grid-decision td:first-child .decision-status-badge,
+#grid-decision th:first-child .decision-status-badge { display: inline-block; white-space: nowrap; overflow-wrap: normal; word-break: keep-all; }
+.judge-test-btn { min-height: var(--touch-min); }
+.judge-test-result { display: block; font-size: var(--text-xs); white-space: normal; }
+.judge-test-ok { color: var(--status-ok); }
+.judge-test-fail { color: var(--status-error); }
+@media (max-width: 759px) {
+  #grid-decision td:first-child .decision-model-cell { display: flex; flex-wrap: wrap; }
+}
+.app-shell.frame-390 #grid-decision td:first-child .decision-model-cell { display: flex; flex-wrap: wrap; }

@@ -1,3 +1,4 @@
+<style>.audio-callable code { color: var(--text-primary); font-weight: var(--weight-regular); }</style>
 <section class="card" id="router-new-audio-card">
 <h2>Named routers</h2>
 <p class="muted">Each named router below is callable by its name shown in code. Its chain is tried in order when a request does not pin a full <code>connection/model</code> ref.</p>
@@ -22,7 +23,7 @@
 
 <section class="card" id="{{ transcription_card.card_id }}">
 <h2>Transcription</h2>
-{% if transcription_card.callable_name != "" %}<p class="muted">Call this chain <code>{{ transcription_card.callable_name }}</code> in transcription requests.</p>{% endif %}
+{% if transcription_card.callable_name != "" %}<p class="muted audio-callable">Call this chain <code>{{ transcription_card.callable_name }}</code> in transcription requests.</p>{% endif %}
 <form method="post" action="/gui/routers/audio-chains" id="{{ transcription_card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ transcription_card.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ transcription_card.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
@@ -41,7 +42,7 @@
 
 <section class="card" id="{{ speech_card.card_id }}">
 <h2>Speech</h2>
-{% if speech_card.callable_name != "" %}<p class="muted">Call this chain <code>{{ speech_card.callable_name }}</code> in speech requests.</p>{% endif %}
+{% if speech_card.callable_name != "" %}<p class="muted audio-callable">Call this chain <code>{{ speech_card.callable_name }}</code> in speech requests.</p>{% endif %}
 <form method="post" action="/gui/routers/audio-chains" id="{{ speech_card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ speech_card.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ speech_card.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">

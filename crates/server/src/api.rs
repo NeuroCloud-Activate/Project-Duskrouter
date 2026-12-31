@@ -539,11 +539,27 @@ fn provider_json(state: &crate::AppState, id: &str, conn: &Value) -> Value {
                 "fetchedMs": b.fetched_ms,
             })
         });
+    // GUI-parity display label: provider_display_name + duplicate
+    // suffixing across all configured connections (`conn_display_names_from_config`).
+    let display_name = {
+        let cfg = state.config_value();
+        crate::gui::conn_display_names_from_config(Some(&cfg))
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::gui::provider_display_name(
+                    id,
+                    conn.get("name").and_then(Value::as_str).unwrap_or(""),
+                    conn.get("type").and_then(Value::as_str).unwrap_or(""),
+                )
+            })
+    };
     // `balance` must be a key in the output object, so build via a
     // mutable map seeded from the base fields.
     let mut out = json!({
         "id": id,
         "name": conn.get("name").and_then(Value::as_str).unwrap_or(id),
+        "displayName": display_name,
         "type": conn.get("type").and_then(Value::as_str).unwrap_or("openai-compat"),
         "baseUrl": conn.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
         "configured": configured,
@@ -1994,8 +2010,11 @@ fn seed_after_catalog_refresh(state: &crate::AppState) {
     };
     let store = service.store();
     let mut all: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-    for conn in connections_of(&state.config_value()).keys() {
-        if let Ok(rows) = store.catalog_rows_for_conn(conn) {
+    for (conn, entry) in connections_of(&state.config_value()) {
+        if !crate::config_store::connection_enabled(&entry) {
+            continue;
+        }
+        if let Ok(rows) = store.catalog_rows_for_conn(&conn) {
             for row in &rows {
                 if !row.model.is_empty() && crate::catalog::direct_row_ok(row) {
                     all.entry(row.conn.clone()).or_default().push(row.model.clone());
@@ -2790,6 +2809,11 @@ pub async fn list_keys(
     let Some(s) = svc(&state) else {
         return no_auth();
     };
+    let owner_filter = r
+        .query
+        .get("owner")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let now = keys::now_ms();
     let list = match s.keys().list_keys() {
         Ok(v) => v,
@@ -2797,6 +2821,14 @@ pub async fn list_keys(
     };
     let keys_json: Vec<Value> = list
         .iter()
+        .filter(|rec| match &owner_filter {
+            Some(want) => rec
+                .owner
+                .as_deref()
+                .map(|o| o.trim().eq_ignore_ascii_case(want))
+                .unwrap_or(false),
+            None => true,
+        })
         .map(|rec| {
             let (api, actual) = s.keys().period_spend(&rec.id, &rec.budget_period, now);
             rec.public_json(api, actual)
@@ -6177,6 +6209,159 @@ pub async fn put_jev_config(
     }
 }
 
+/// One-target judge client for POST /api/jev/test `{provider, model}`:
+/// resolves the listed judge provider to the same endpoint/key the live
+/// judge fallback walk uses, and validates the URL with the same SSRF
+/// gate as the active judge (`validate_judge_url` for local targets,
+/// connection-grade validation for cloud judge providers).
+fn single_judge_client_config(
+    state: &crate::AppState,
+    settings: &config_store::DuskRouterSettings,
+    provider: &str,
+    model: &str,
+) -> Result<crate::jev::JevClientConfig, (&'static str, String)> {
+    let active_provider = settings.jev_provider_kind();
+    let explicit_jev_key = svc(state)
+        .and_then(|s| s.provider_key("jevApiKey"))
+        .filter(|k| !k.trim().is_empty());
+    let conns = {
+        let doc = state.config_value();
+        crate::rest::fallback_conns_from_doc(&doc, &|id: &str| {
+            svc(state).and_then(|s| s.provider_key(id))
+        })
+    };
+    let mut cfg = jev_client_config(state, settings);
+    cfg.model = model.to_string();
+    cfg.fallbacks = Vec::new();
+    let mut remote = false;
+    let (url, api_key, kind) = match provider {
+        "local-judge" => {
+            let url = if active_provider == crate::jev::JevProvider::OpenRouter {
+                crate::decision_models::local_judge_endpoint_url(settings).ok_or((
+                    "invalid_request",
+                    "local judge endpoint is not configured".to_string(),
+                ))?
+            } else {
+                settings.jev_url.trim().trim_end_matches('/').to_string()
+            };
+            if url.is_empty() {
+                return Err((
+                    "invalid_request",
+                    "local judge endpoint is not configured".to_string(),
+                ));
+            }
+            let key = if active_provider == crate::jev::JevProvider::OpenRouter {
+                None
+            } else {
+                explicit_jev_key.clone()
+            };
+            (url, key, crate::jev::JevProvider::Shim)
+        }
+        "openrouter" => {
+            remote = true;
+            let conn = conns
+                .iter()
+                .filter(|c| c.kind == crate::connections::ConnectionKind::OpenRouter)
+                .min_by(|a, b| a.id.cmp(&b.id))
+                .ok_or((
+                    "invalid_request",
+                    "no OpenRouter connection is configured".to_string(),
+                ))?;
+            let api_key = conn
+                .api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .or_else(|| {
+                    if active_provider == crate::jev::JevProvider::OpenRouter {
+                        explicit_jev_key.clone()
+                    } else {
+                        None
+                    }
+                })
+                .filter(|k| !k.trim().is_empty())
+                .ok_or((
+                    "invalid_request",
+                    "OpenRouter judge requires a configured key".to_string(),
+                ))?;
+            (
+                crate::jev::judge_url_for("openrouter", &conn.base_url),
+                Some(api_key),
+                crate::jev::JevProvider::OpenRouter,
+            )
+        }
+        "opencode-zen" => {
+            remote = true;
+            let conn = conns
+                .iter()
+                .filter(|c| c.kind == crate::connections::ConnectionKind::OpenCodeZen)
+                .min_by(|a, b| a.id.cmp(&b.id))
+                .ok_or((
+                    "invalid_request",
+                    "no OpenCode Zen connection is configured".to_string(),
+                ))?;
+            let api_key = conn
+                .api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .ok_or((
+                    "invalid_request",
+                    "OpenCode Zen judge requires a configured key".to_string(),
+                ))?;
+            (
+                crate::jev::judge_url_for("opencode-zen", &conn.base_url),
+                Some(api_key),
+                crate::jev::JevProvider::Custom,
+            )
+        }
+        other => {
+            let conn = conns
+                .iter()
+                .find(|c| c.id == other)
+                .ok_or(("invalid_request", format!("unknown judge provider '{other}'")))?;
+            let api_key = conn
+                .api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .ok_or((
+                    "invalid_request",
+                    format!("judge connection '{other}' has no configured key"),
+                ))?;
+            let kind = if conn.kind == crate::connections::ConnectionKind::OpenRouter {
+                remote = true;
+                crate::jev::JevProvider::OpenRouter
+            } else {
+                if matches!(
+                    conn.kind,
+                    crate::connections::ConnectionKind::OpenCodeZen
+                        | crate::connections::ConnectionKind::OpenCodeGo
+                ) {
+                    remote = true;
+                }
+                crate::jev::JevProvider::Custom
+            };
+            (
+                crate::jev::judge_url_for(conn.kind.as_str(), &conn.base_url),
+                Some(api_key),
+                kind,
+            )
+        }
+    };
+    if remote {
+        crate::ssrf::validate_connection_url(&url).map_err(|e| ("invalid_jev_url", e))?;
+    } else {
+        let mut gate = settings.clone();
+        gate.jev_provider = kind.as_str().to_string();
+        gate.jev_url = url.clone();
+        validate_judge_url(&gate, settings.allow_remote_jev)
+            .map_err(|e| ("invalid_jev_url", e))?;
+    }
+    cfg.url = url;
+    cfg.api_key = api_key;
+    cfg.provider = kind;
+    cfg.allow_remote_jev = settings.allow_remote_jev || remote;
+    Ok(cfg)
+}
+
 pub async fn test_jev(
     state: axum::extract::State<crate::AppState>,
     req: Request<Body>,
@@ -6193,15 +6378,76 @@ pub async fn test_jev(
         .map(|rt| rt.duskrouter)
         .unwrap_or_default();
 
-    // SSRF gate before any judge probe: a public jevUrl must not be
-    // poked (with the saved judge key) while allowRemoteJev is false.
-    if let Err(e) = validate_judge_url(&settings, settings.allow_remote_jev) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invalid_jev_url",
-            format!("duskrouter.jevUrl: {e}"),
-        );
-    }
+    // Optional per-model probe: {provider, model} targets one listed judge
+    // row instead of the active primary+fallback chain.
+    let provider_req = r
+        .body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model_req = r
+        .body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let per_model = match (provider_req, model_req) {
+        (None, None) => None,
+        (Some(p), Some(m)) => {
+            if m.chars().count() > 200 || m.chars().any(|c| c.is_control()) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "model must be a model id (<=200 chars, no control characters)",
+                );
+            }
+            Some((p.to_string(), m.to_string()))
+        }
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "provider and model must be provided together",
+            )
+        }
+    };
+
+    let (client, probed, is_active_target) = match per_model {
+        Some((provider, model)) => {
+            let target_cfg = match single_judge_client_config(&state, &settings, &provider, &model) {
+                Ok(c) => c,
+                Err((code, msg)) => return err(StatusCode::BAD_REQUEST, code, msg),
+            };
+            let active_label = match settings.jev_provider_kind() {
+                crate::jev::JevProvider::OpenRouter => "openrouter",
+                _ => "local-judge",
+            };
+            let is_active_target =
+                provider == active_label && model == settings.jev_model.trim();
+            (
+                crate::jev::HttpJevClient::new(target_cfg),
+                Some((provider, model)),
+                is_active_target,
+            )
+        }
+        None => {
+            // SSRF gate before any judge probe: a public jevUrl must not be
+            // poked (with the saved judge key) while allowRemoteJev is false.
+            if let Err(e) = validate_judge_url(&settings, settings.allow_remote_jev) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_jev_url",
+                    format!("duskrouter.jevUrl: {e}"),
+                );
+            }
+            (
+                crate::jev::HttpJevClient::new(jev_client_config(&state, &settings)),
+                None,
+                true,
+            )
+        }
+    };
 
     static NONCE: AtomicU64 = AtomicU64::new(1);
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
@@ -6212,8 +6458,6 @@ pub async fn test_jev(
         keys::now_ms(),
         nonce
     );
-
-    let client = crate::jev::HttpJevClient::new(jev_client_config(&state, &settings));
 
     with_jev_track(&state, |t| t.in_flight += 1);
     let guard = InFlightGuard { app: state.0.clone() };
@@ -6257,16 +6501,28 @@ pub async fn test_jev(
         None
     };
 
-    record_live_jev_call_serving(&state, ok_flag, ms, error_text.clone(), serving.as_ref());
+    // Only an active-chain probe updates the active judge status; a
+    // per-model test of another row must not overwrite reachable/serving.
+    if is_active_target {
+        record_live_jev_call_serving(&state, ok_flag, ms, error_text.clone(), serving.as_ref());
+    }
 
-    let body = json!({
+    let mut body = json!({
         "ok": ok_flag,
+        "active": ok_flag,
+        "isActive": is_active_target,
         "ms": ms,
         "tier": tier_label,
         "probs": probs,
         "noul": verdict.noul,
         "error": error_text,
     });
+    if let Some((provider, model)) = probed {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("provider".to_string(), json!(provider));
+            obj.insert("model".to_string(), json!(model));
+        }
+    }
     ok(scrub_value(&state, &[], &body))
 }
 
@@ -6711,7 +6967,7 @@ add("/api/efficiency/suggestions", "get", op("Efficiency cost-per-clean suggesti
     add("/api/catalog/refresh", "post", op("Refresh catalog from providers", "catalog", vec![], true));
     add("/api/dry-run", "post", op("Simulate routing decision without LLM/upstream call", "routing", vec![], true));
 
-    add("/api/keys", "get", op("List virtual keys", "keys", vec![], false));
+    add("/api/keys", "get", op("List virtual keys (optional ?owner= filter)", "keys", vec![q("owner", "Filter by key owner (case-insensitive)")], false));
     add("/api/keys", "post", op("Create virtual key (plaintext shown once)", "keys", vec![], true));
     add("/api/keys/{id}", "put", op("Update virtual key profile or budget", "keys", vec![p("id", "Key id")], true));
     add("/api/keys/{id}/revoke", "post", op("Revoke virtual key", "keys", vec![p("id", "Key id")], false));
@@ -10293,6 +10549,243 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         assert!(disk_cfg.contains("jevUrl"), "jev config persisted to config.json");
         let _ = dir_path_unused();
 
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jev_test_per_model_probes_requested_target() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {"tier": {"choice": "MEDIUM", "probabilities": {"SIMPLE": 0.1, "MEDIUM": 0.8, "COMPLEX": 0.05, "REASONING": 0.05}}}
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(wm_path("/api/v1/decisions"))
+            .and(wiremock::matchers::header("authorization", "Bearer sk-or-test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {"tier": {"choice": "COMPLEX"}}
+            })))
+            .mount(&mock)
+            .await;
+        let (_dir, mut state, master) = authed_state();
+        let svc = state.auth_service().unwrap();
+        svc.set_provider_key("orconn", Some("sk-or-test-key"));
+        state = state.with_config_value(json!({
+            "duskrouter": {
+                "connections": {"orconn": {"type": "openrouter", "baseUrl": format!("{}/api/v1", mock.uri())}},
+                "jevProvider": "openrouter",
+                "jevUrl": format!("{}/api/v1", mock.uri()),
+                "jevModel": "active/or-model",
+                "localJudgeUrl": format!("{}/v1/systemone", mock.uri())
+            }
+        }));
+        let (base, handle) = spawn(state).await;
+        let cli = client();
+
+        // Per-model local-judge probe with a different model than the active judge.
+        let resp = cli
+            .post(format!("{base}/api/jev/test"))
+            .bearer_auth(&master)
+            .json(&json!({"provider": "local-judge", "model": "torchcast-decision-4b-v1.3"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["active"], true, "{body}");
+        assert_eq!(body["isActive"], false, "{body}");
+        assert!(body["ms"].as_u64().is_some(), "{body}");
+        assert_eq!(body["tier"].as_str().unwrap_or("").to_ascii_uppercase(), "MEDIUM", "{body}");
+        assert!(body["error"].is_null(), "{body}");
+        assert_eq!(body["provider"], json!("local-judge"));
+        assert_eq!(body["model"], json!("torchcast-decision-4b-v1.3"));
+
+        // The single-target client sent the requested model id (not the active one).
+        let reqs = mock.received_requests().await.unwrap_or_default();
+        let sent: Vec<Value> = reqs
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .collect();
+        assert!(
+            sent.iter().any(|b| b["model"] == json!("torchcast-decision-4b-v1.3")),
+            "probe body carried requested model: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|b| b["model"] == json!("active/or-model")),
+            "per-model probe must not use active judge model: {sent:?}"
+        );
+
+        // Per-model OpenRouter probe hits the OR connection with its own key.
+        let resp = cli
+            .post(format!("{base}/api/jev/test"))
+            .bearer_auth(&master)
+            .json(&json!({"provider": "openrouter", "model": "perplexity/pplx-decider-v1.3:free"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["active"], true, "{body}");
+        assert_eq!(body["tier"].as_str().unwrap_or("").to_ascii_uppercase(), "COMPLEX", "{body}");
+
+        // Validation: incomplete pair / unknown provider -> 400.
+        let r = cli
+            .post(format!("{base}/api/jev/test"))
+            .bearer_auth(&master)
+            .json(&json!({"provider": "local-judge"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        let r = cli
+            .post(format!("{base}/api/jev/test"))
+            .bearer_auth(&master)
+            .json(&json!({"provider": "nope-provider", "model": "m"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        handle.abort();
+
+        // SSRF gate on a per-model target (metadata URL rejected).
+        let (_dir2, state2, _master2) = authed_state();
+        let mut bad = config_store::DuskRouterSettings::default();
+        bad.jev_provider = "shim".to_string();
+        bad.jev_url = "http://169.254.169.254/latest/meta-data".to_string();
+        let (code, _msg) = single_judge_client_config(&state2, &bad, "local-judge", "m")
+            .expect_err("metadata local judge target must be rejected");
+        assert_eq!(code, "invalid_jev_url");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_keys_filters_by_owner_case_insensitively() {
+        let (_dir, state, master) = authed_state();
+        let (base, handle) = spawn(state).await;
+        let cli = client();
+        let cases: [(&str, Option<&str>); 4] = [
+            ("alice-a", Some("Alice")),
+            ("alice-b", Some("alice")),
+            ("bob-c", Some("Bob")),
+            ("no-owner", None),
+        ];
+        for (name, owner) in cases {
+            let mut body = json!({"name": name});
+            if let Some(o) = owner {
+                body["owner"] = json!(o);
+            }
+            let r = cli
+                .post(format!("{base}/api/keys"))
+                .bearer_auth(&master)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 201, "create {name}");
+        }
+        let names_of = |v: &Value| -> Vec<String> {
+            v["keys"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|k| k["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        let all: Value = cli
+            .get(format!("{base}/api/keys"))
+            .bearer_auth(&master)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let all_names = names_of(&all);
+        for want in ["alice-a", "alice-b", "bob-c", "no-owner"] {
+            assert!(all_names.iter().any(|n| n == want), "unfiltered list missing {want}: {all_names:?}");
+        }
+        let alice: Value = cli
+            .get(format!("{base}/api/keys?owner=alice"))
+            .bearer_auth(&master)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_names = names_of(&alice);
+        assert!(
+            alice_names.contains(&"alice-a".to_string()) && alice_names.contains(&"alice-b".to_string()),
+            "case-insensitive match: {alice_names:?}"
+        );
+        assert!(
+            !alice_names.contains(&"bob-c".to_string()) && !alice_names.contains(&"no-owner".to_string()),
+            "excludes other owners/unowned: {alice_names:?}"
+        );
+        let bob: Value = cli
+            .get(format!("{base}/api/keys?owner=BOB"))
+            .bearer_auth(&master)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(names_of(&bob), vec!["bob-c".to_string()]);
+        let none: Value = cli
+            .get(format!("{base}/api/keys?owner=nobody"))
+            .bearer_auth(&master)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(names_of(&none).is_empty(), "{none}");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_expose_gui_display_name_with_dedup() {
+        let (_dir, state, master) = authed_state();
+        let state = state.with_config_value(json!({
+            "duskrouter": {"connections": {
+                "opencode-go": {"type": "opencode-go", "name": "Go A", "baseUrl": "https://opencode.ai/inference/go"},
+                "opencode-go-2": {"type": "opencode-go", "name": "Go A", "baseUrl": "https://opencode.ai/inference/go"},
+                "myor": {"type": "openrouter", "name": "My OR", "baseUrl": "https://openrouter.ai/api/v1"},
+                "lab": {"type": "openai-compat", "name": "My Lab", "baseUrl": "http://127.0.0.1:9/v1"}
+            }}
+        }));
+        let (base, handle) = spawn(state).await;
+        let cli = client();
+        let body: Value = cli
+            .get(format!("{base}/api/providers"))
+            .bearer_auth(&master)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let display = |id: &str| -> String {
+            body["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == json!(id))
+                .and_then(|p| p["displayName"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        // Saved name wins over the provider heuristic; dedup suffixes only
+        // when two connections share the same saved name.
+        assert_eq!(display("opencode-go"), "Go A 1", "{body}");
+        assert_eq!(display("opencode-go-2"), "Go A 2", "{body}");
+        assert_eq!(display("myor"), "My OR", "{body}");
+        assert_eq!(display("lab"), "My Lab", "{body}");
         handle.abort();
     }
 

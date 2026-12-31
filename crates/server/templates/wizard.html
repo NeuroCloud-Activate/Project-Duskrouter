@@ -5,7 +5,6 @@
   <div class="tablist" role="tablist" aria-label="Wizard steps">
     {% if step == 1 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=1" class="sand-tab active" title="Step 1 - choose one provider to add">1 - Choose</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=1" class="sand-tab" title="Step 1 - choose one provider to add">1 - Choose</a>{% endif %}
     {% if step == 2 && selected.is_some() %}<a role="tab" aria-selected="true" href="/gui/wizard?step=2&kind={{ selected_kind }}" class="sand-tab active" title="Step 2 - set this one up">2 - Set up</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=1" class="sand-tab" title="Step 2 - set this one up">2 - Set up</a>{% endif %}
-    {% if selected_kind != "custom" %}{% if step == 3 %}<a role="tab" aria-selected="true" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab active" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% else %}<a role="tab" aria-selected="false" tabindex="-1" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}" class="sand-tab" title="Step 3 - models and chat key">3 - Models &amp; key</a>{% endif %}{% endif %}
   </div>
 
   {% if needs_setup %}
@@ -61,7 +60,7 @@
   <p class="muted" data-acp-detail>Needs the local `agy` CLI on this host.</p>
 
   {% else if selected_kind == "torchcast" %}
-  <p class="muted">Sets the local JEV judge at <code>http://127.0.0.1:8013/v1/systemone</code> with model <code>torchcast-decision-4b-v1.3</code>. No API key or chat connection needed.</p>
+  <p class="muted">Sets the local loopback JEV judge at <code>http://127.0.0.1:8013/v1/systemone</code> with model <code>torchcast-decision-4b-v1.3</code>. No API key or chat connection needed.</p>
   <form method="post" action="/gui/wizard/setup" class="test-form wiz-form">
     <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
     <input type="hidden" name="kind" value="torchcast">
@@ -125,7 +124,7 @@
   </form>
   {% endif %}
   {% if saved_done %}
-  <p class="wiz-actions">{% if selected_kind == "custom" %}<a class="btn-primary wiz-btn" href="/gui/providers" title="Done - go to Providers">Done</a>{% else %}<a class="btn-primary wiz-btn" href="/gui/wizard?step=3&amp;kind={{ selected_kind }}&amp;id={{ p.id }}" title="Done - choose models and your chat key">Done</a>{% endif %} <a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Add another provider">Add another</a></p>
+  <p class="wiz-actions"><a class="btn-primary wiz-btn" href="/gui/home" title="Done - open Home">Done</a> <a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Add another provider">Add another</a></p>
   {% else %}
   <p class="wiz-actions"><a class="btn-secondary wiz-btn" href="/gui/wizard?step=1" title="Back to choose a provider">Back</a></p>
   {% endif %}
@@ -134,61 +133,6 @@
   <h2>Choose one provider first</h2>
   <p class="muted">Pick a provider on step 1, then set that one up here.</p>
   <p><a class="btn-primary" href="/gui/wizard?step=1" title="Back to choose a provider">Back to step 1</a></p>
-  {% endif %}
-  {% endif %}
-
-  {% if step == 3 && selected_kind != "custom" %}
-  <h2>Models &amp; key</h2>
-  {% if notice != "" %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
-  {% if err_style != "" %}<p class="notice field-error" role="alert">{{ err_style }} — check the fields below and try again.</p>{% endif %}
-  {% if auto_note != "" %}<p class="notice" role="alert">{{ auto_note }}</p>{% endif %}
-  <form method="post" action="/gui/wizard/finish">
-    <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
-    <input type="hidden" name="wizard_provider" value="{{ wizard_provider }}">
-    {% if wizard_provider != "" %}
-    <details class="wiz-models" data-wizard-models>
-      <summary class="wiz-models-summary"><span data-wizard-model-count>Models from {{ wizard_provider_label }} ({{ model_options.len() }} chosen)</span></summary>
-      <div class="wiz-models-body">
-        <label class="wiz-models-search-label"><span class="wiz-field-label">Search models</span>
-          <input type="search" name="wizard_model_search" data-wizard-model-search placeholder="Search {{ wizard_provider_label }} models" autocomplete="off">
-        </label>
-        <div class="wiz-models-list" data-wizard-ticked-first>
-          {% for m in model_options %}
-          <label class="wiz-model-row" data-wizard-model-row data-model="{{ m.label }}"><input type="checkbox" name="models" value="{{ m.value }}" {% if m.pre_ticked %} checked{% endif %}> {{ m.label }}</label>
-          {% endfor %}
-        </div>
-        <p class="muted wiz-models-note">Ticked models set up Auto once if it has no tiers yet; existing tiers stay untouched. More on Models.</p>
-      </div>
-    </details>
-    {% else %}
-    <p class="muted">Choose a provider on step 1 to see its models here.</p>
-    {% endif %}
-    <label>Chat key name (optional)
-      <input name="key_name" type="text" placeholder="wizard-chat">
-    </label>
-    <label>Key type
-      <select name="profile">
-        <option value="Chat" selected>Chat - for OpenCode/OpenChamber chat clients</option>
-        <option value="Admin">Admin - for this GUI / admin API</option>
-      </select>
-    </label>
-    <button type="submit" class="btn-primary" title="Create a chat key, then open Home">Create chat key</button>
-    <a class="btn-secondary" href="/gui/home" title="Skip key creation and open Home">Skip - open Home</a>
-  </form>
-  {% for s in seeds %}
-  <div class="tile">
-    <h3>{{ s.name }}</h3>
-    <p class="muted">{{ s.summary }}</p>
-    <p><a class="btn-secondary" href="{{ s.href }}" title="Open this starter router">Open {{ s.name }}</a></p>
-  </div>
-  {% endfor %}
-  {% if chat_key != "" %}
-  <div class="tile">
-    <h3>Your chat key - copy it now</h3>
-    <p>Key <code>{{ chat_key }}</code> ({{ chat_key_name }}). This is the only time it is shown.</p>
-    <p>Paste it into OpenChamber / OpenCode as your DuskRouter key, then pick &ldquo;Auto&rdquo; as the model.</p>
-    <p><a class="btn-quiet" href="/gui/providers" title="Done - go to Providers">Done - go to Providers</a></p>
-  </div>
   {% endif %}
   {% endif %}
 </div>

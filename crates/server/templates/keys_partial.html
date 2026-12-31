@@ -20,6 +20,17 @@
   </div>
   {% endif %}
   {% if show_keys_table %}
+  {% if is_admin && has_owner_options %}
+  <form method="get" action="/gui/api-keys" class="inline-form keys-owner-filter" id="keys-owner-filter">
+    <label>Owner
+      <select name="owner" aria-label="Filter keys by owner">
+        <option value=""{% if owner_filter == "" %} selected{% endif %}>All</option>
+        {% for o in owner_options %}<option value="{{ o.name }}"{% if o.name == owner_filter %} selected{% endif %}>{{ o.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="btn-secondary" title="Show only this owner's keys">Filter</button>
+  </form>
+  {% endif %}
   {% if has_keys %}
   <div class="table-wrap keys-table-wrap" tabindex="0">
   <table class="keys-table">
@@ -41,7 +52,7 @@
   </table>
   </div>
   {% else %}
-  <p class="muted">No virtual keys yet.</p>
+  {% if owner_filter != "" %}<p class="muted">No keys match this owner.</p>{% else %}<p class="muted">No virtual keys yet.</p>{% endif %}
   {% endif %}
   {% endif %}
   {% if show_create_form && is_admin %}
@@ -132,5 +143,14 @@
   <noscript><style>.snippet-fallback{display:block;width:100%}</style></noscript>
   <textarea id="mcp-snippet-fallback" class="snippet-fallback" rows="5" readonly aria-label="MCP registration snippet (selectable fallback)">{{ mcp_snippet_pretty }}</textarea>
   <button type="button" class="btn-secondary" data-copy-pre="#mcp-card .snippet-pre" data-copy-fallback="#mcp-snippet-fallback" title="Copy the MCP registration snippet">Copy MCP snippet</button>
+</details>
+
+<details class="row-card" id="opencode-card">
+  <summary>OpenCode snippet</summary>
+  <p class="muted">Paste into opencode.json. See also <a href="#mcp-card">MCP / API access</a> above.</p>
+  <pre class="snippet-pre" tabindex="0" aria-label="OpenCode snippet (scrollable)">{{ opencode_snippet_pretty }}</pre>
+  <noscript><style>.snippet-fallback{display:block;width:100%}</style></noscript>
+  <textarea id="opencode-snippet-fallback" class="snippet-fallback" rows="5" readonly aria-label="OpenCode snippet (selectable fallback)">{{ opencode_snippet_pretty }}</textarea>
+  <button type="button" class="btn-secondary" data-copy-pre="#opencode-card .snippet-pre" data-copy-fallback="#opencode-snippet-fallback" title="Copy the OpenCode snippet">Copy snippet</button>
 </details>
   {% endif %}

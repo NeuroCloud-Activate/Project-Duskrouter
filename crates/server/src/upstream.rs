@@ -1391,6 +1391,9 @@ pub fn go_sibling_key_candidates(
     let mut ids: Vec<String> = conns
         .iter()
         .filter(|(id, entry)| {
+            if !crate::config_store::connection_enabled(entry) {
+                return false;
+            }
             let ty = entry.get("type").and_then(Value::as_str).unwrap_or("");
             crate::connections::ConnectionKind::parse(ty).is_go() || id.starts_with("opencode-go")
         })
@@ -3121,9 +3124,18 @@ pub fn is_limit_exhaustion(message: &str) -> bool {
         "weekly limit",
         "monthly limit",
         "budget exceeded",
+        "free-models-per-day",
+        "free model limit",
     ]
     .iter()
     .any(|n| m.contains(n))
+}
+
+/// OpenRouter-style daily free-model allowance wording: an account-wide
+/// free quota, not a burst per-model throttle.
+pub fn is_free_model_limit(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("free-models-per-day") || m.contains("free model limit")
 }
 
 /// Provider-stated reset seconds (decisions §25 precedence chain).

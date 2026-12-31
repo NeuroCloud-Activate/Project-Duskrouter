@@ -86,7 +86,13 @@ pub fn normalize_model_id(id: &str) -> String {
             s = tail;
         }
     }
-    s.trim().to_ascii_lowercase()
+    let s = s.trim().to_ascii_lowercase();
+    // Same explicit alias as config_store::normalized_model_key.
+    if s == "hy4.1-flash" {
+        "hy4-flash".to_string()
+    } else {
+        s
+    }
 }
 
 fn finite(v: Option<f64>) -> Option<f64> {
@@ -281,6 +287,15 @@ mod tests {
         assert_eq!(normalize_model_id("  Opencode-Go/GLM-5.3-Flash#MAX "), "glm-5.3-flash");
         assert_eq!(normalize_model_id("\"claude-opus-5-6\""), "claude-opus-5-6");
         assert_eq!(normalize_model_id("claude-opus-5-6#"), "claude-opus-5-6");
+    }
+
+    #[test]
+    fn lookup_resolves_hy4_dot1_flash_to_hy4_flash() {
+        let aliased = lookup("opendesign/hy4.1-flash").expect("opendesign hy4.1-flash resolves");
+        let canonical = lookup("opencode-go/hy4-flash#high").expect("hy4-flash resolves");
+        assert_eq!(aliased.model, "hy4-flash");
+        assert_eq!(aliased.aa_intelligence_index, canonical.aa_intelligence_index);
+        assert_eq!(lookup("hy4.1-flash").unwrap().model, "hy4-flash");
     }
 
     #[test]

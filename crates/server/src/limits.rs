@@ -15,12 +15,23 @@
 //! The parser never invents a reset time: no signal -> `None`, and the
 //! failover walker falls back to its 240 s error-class cooldown.
 
+use std::borrow::Cow;
+
 use axum::http::HeaderMap;
 use serde_json::Value;
+
+/// Upper bound on any provider-stated reset (24 h): absurd prose or a
+/// bogus structured field must never bench a model for weeks.
+pub const MAX_STATED_RESET_SECS: u64 = 86_400;
 
 /// Seconds until the provider-stated reset, per the §25 chain.
 /// First match wins; `None` when no provider signal exists.
 pub fn stated_reset_seconds(headers: &HeaderMap, body_text: &str, now_ms: u64) -> Option<u64> {
+    stated_reset_seconds_uncapped(headers, body_text, now_ms)
+        .map(|s| s.min(MAX_STATED_RESET_SECS))
+}
+
+fn stated_reset_seconds_uncapped(headers: &HeaderMap, body_text: &str, now_ms: u64) -> Option<u64> {
     if let Some(v) = body_reset_seconds(body_text, now_ms) {
         return Some(v);
     }
@@ -51,16 +62,36 @@ pub fn stated_reset_seconds(headers: &HeaderMap, body_text: &str, now_ms: u64) -
             }
         }
     }
-    // (4) Explicit reset time in the message text, only with a named
-    // window/limit present (decisions §25) -- never invented.
-    message_reset_seconds(body_text, now_ms)
+    // (4) Explicit reset time in the provider's message, never from
+    // unrelated body fields (echoed prompts, request ids, docs links).
+    message_reset_seconds(&error_message_text(body_text), now_ms)
 }
 
-/// Step (4) of the §25 chain: an RFC3339 timestamp in free text,
-/// gated on a named window (`hour`/`weekly`/`monthly`/`daily`/
-/// `window`/`limit`/`quota`) so a stray timestamp never cools.
+fn error_message_text(body_text: &str) -> Cow<'_, str> {
+    match serde_json::from_str::<Value>(body_text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("message").and_then(Value::as_str))
+                .map(str::to_string)
+        }) {
+        Some(msg) => Cow::Owned(msg.to_string()),
+        None => Cow::Borrowed(body_text),
+    }
+}
+
+/// Step (4) of the §25 chain: an explicit reset in the message text.
+/// Two shapes, both explicit (never invented): a relative-duration
+/// phrase ("resets in 1 hour 20 minutes", "try again in 2h", "retry
+/// after 1800 seconds", "available in ...", "wait ...") or an RFC3339
+/// timestamp gated on a named window (`hour`/`weekly`/`monthly`/...)
+/// so a stray timestamp never cools.
 fn message_reset_seconds(text: &str, now_ms: u64) -> Option<u64> {
     let lower = text.to_ascii_lowercase();
+    if let Some(secs) = relative_reset_seconds(&lower) {
+        return Some(secs);
+    }
     if !["hour", "weekly", "monthly", "daily", "window", "limit", "quota"]
         .iter()
         .any(|w| lower.contains(w))
@@ -84,6 +115,92 @@ fn message_reset_seconds(text: &str, now_ms: u64) -> Option<u64> {
         }
     }
     None
+}
+
+/// Relative-duration reset phrase ("resets in 1 hour 20 minutes",
+/// "try again in 2h", "retry after 1800 seconds", ...). The phrase
+/// itself is the explicit reset signal.
+fn relative_reset_seconds(lower: &str) -> Option<u64> {
+    for phrase in ["resets in", "try again in", "retry after", "available in", "wait"] {
+        let Some(pos) = lower.find(phrase) else { continue };
+        // Word boundary on both sides: "await"/"waiting" is not "wait".
+        if lower[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let after = &lower[pos + phrase.len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            continue;
+        }
+        let rest = after.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '=' | '~' | '>' | '-' | '(')
+        });
+        if let Some(secs) = parse_human_duration_secs(rest) {
+            return Some(secs);
+        }
+    }
+    None
+}
+
+/// Human duration ("1 hour 20 minutes", "2h", "1800 seconds", "45s").
+fn parse_human_duration_secs(s: &str) -> Option<u64> {
+    let mut rest = s.trim_start();
+    let mut total = 0f64;
+    let mut any = false;
+    loop {
+        rest = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '+' | '&' | '(')
+        });
+        if rest.starts_with("and")
+            && rest[3..].chars().next().is_none_or(|c| c.is_whitespace() || c.is_ascii_digit())
+        {
+            rest = rest[3..].trim_start();
+        }
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            break;
+        }
+        let Ok(n) = rest[..num_end].parse::<f64>() else { break };
+        if !n.is_finite() || n < 0.0 {
+            break;
+        }
+        rest = rest[num_end..].trim_start();
+        let unit_end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        let mult = match unit {
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            "w" | "week" | "weeks" => 604_800.0,
+            _ => break,
+        };
+        rest = &rest[unit_end..];
+        total += n * mult;
+        any = true;
+        // A bare number is only accepted as the whole phrase ("wait 30").
+        if unit.is_empty() && !rest.trim().is_empty() {
+            any = false;
+            break;
+        }
+    }
+    if any && total > 0.0 {
+        let secs = total.ceil();
+        (secs.is_finite() && secs <= MAX_STATED_RESET_SECS as f64).then_some(secs as u64)
+    } else {
+        None
+    }
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -269,5 +386,55 @@ mod tests {
             stated_reset_seconds(&HeaderMap::new(), "{\"error\":{\"message\":\"slow down\"}}", now),
             None
         );
+    }
+
+    #[test]
+    fn message_reset_relative_durations() {
+        let now = 1_798_056_000_000u64;
+        let h = HeaderMap::new();
+        let cases: &[(&str, Option<u64>)] = &[
+            (
+                "5-hour limit reached; resets in 1 hour 20 minutes",
+                Some(4_800),
+            ),
+            ("try again in 2h", Some(7_200)),
+            ("retry after 1800 seconds", Some(1_800)),
+            ("available in 15 minutes", Some(900)),
+            ("please wait 45s", Some(45)),
+            ("try again in 2h30m", Some(9_000)),
+            ("resets in 1h 20m", Some(4_800)),
+            // No duration after the phrase, or no phrase at all: never invented.
+            ("resets in the next window", None),
+            ("waiting for capacity", None),
+            ("slow down", None),
+        ];
+        for (msg, expect) in cases {
+            let body = serde_json::json!({"error": {"message": msg}}).to_string();
+            assert_eq!(
+                stated_reset_seconds(&h, &body, now),
+                *expect,
+                "message: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn stated_reset_is_bounded_and_ignores_unrelated_body_prose() {
+        let now = 1_798_056_000_000u64;
+        let h = HeaderMap::new();
+        let cases: &[(&str, Option<u64>)] = &[
+            ("{\"error\":{\"message\":\"please wait 100000000000 days\"}}", None),
+            ("{\"error\":{\"message\":\"5-hour limit; resets in 30 days\"}}", None),
+            ("{\"error\":{\"message\":\"await 45s\"}}", None),
+            ("{\"error\":{\"message\":\"waiting for capacity, resets in 90s\"}}", Some(90)),
+            (
+                "{\"error\":{\"message\":\"try again in 90s\"},\"echo\":\"wait 100000000000 days\"}",
+                Some(90),
+            ),
+            ("{\"resets_in_seconds\": 999999999999}", Some(MAX_STATED_RESET_SECS)),
+        ];
+        for (body, expect) in cases {
+            assert_eq!(stated_reset_seconds(&h, body, now), *expect, "body: {body}");
+        }
     }
 }
