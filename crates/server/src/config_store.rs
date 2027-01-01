@@ -139,7 +139,7 @@ pub fn parse_jev_fallbacks(raw: Option<&Value>) -> Result<Vec<JevFallback>, Stri
 pub const RESERVED_ROUTER_KEYS: [&str; 4] =
     ["auto", "systemone", "judge", "duskrouter-judge"];
 
-/// Validate `duskrouter.routers` named decision/transcription/speech
+/// Validate `duskrouter.routers` named decision/transcription/speech/repair
 /// routers. Entries without a `kind` are legacy per-router chat
 /// overrides (repick/baseline/connections extras read elsewhere)
 /// and pass untouched; an entry carrying `kind` opts into the
@@ -147,7 +147,7 @@ pub const RESERVED_ROUTER_KEYS: [&str; 4] =
 /// - key is a valid slug (`gui::is_valid_router_key`: slugify == key)
 ///   and not reserved ([`RESERVED_ROUTER_KEYS`]);
 /// - no duplicate with an `auto.routers` key (one slug namespace);
-/// - `kind` is `decision`, `transcription`, or `speech`;
+/// - `kind` is `decision`, `transcription`, `speech`, or `repair`;
 /// - `chain` (when present) is an ordered array of refs: audio kinds
 ///   must parse via `AudioRef::parse` (conn/model, the
 ///   `duskrouter.audio` rule); decision allows conn/model and bare
@@ -199,9 +199,9 @@ pub fn validate_named_routers(doc: &Value) -> Result<(), String> {
         let Some(kind) = kind.as_str() else {
             return Err(format!("{label}.kind: must be a string, got {kind}"));
         };
-        if !matches!(kind, "decision" | "transcription" | "speech") {
+        if !matches!(kind, "decision" | "transcription" | "speech" | "repair") {
             return Err(format!(
-                "{label}.kind: must be \"decision\", \"transcription\", or \"speech\", got {kind:?}"
+                "{label}.kind: must be \"decision\", \"transcription\", \"speech\", or \"repair\", got {kind:?}"
             ));
         }
         if let Some(chain) = obj.get("chain").filter(|v| !v.is_null()) {
@@ -215,6 +215,9 @@ pub fn validate_named_routers(doc: &Value) -> Result<(), String> {
                 };
                 let ok = if kind == "decision" {
                     autorouter_core_impl::config::parse_ref_string(s).is_some()
+                } else if kind == "repair" {
+                    // Repair chains also accept bare grouped keys.
+                    repair_ref_ok(s)
                 } else {
                     crate::audio::AudioRef::parse(s).is_some()
                 };
@@ -231,6 +234,110 @@ pub fn validate_named_routers(doc: &Value) -> Result<(), String> {
         }
         if let Some(judge) = judge {
             validate_named_router_judge(&label, judge)?;
+        }
+    }
+    Ok(())
+}
+
+/// Repair refs accept `conn/model` **or** a bare grouped key
+/// (no `/`), which resolves to live group members at request time.
+fn repair_ref_ok(s: &str) -> bool {
+    crate::audio::AudioRef::parse(s).is_some() || crate::repair::is_bare_group_key(s)
+}
+
+/// Validate the transcription-repair config: the
+/// `duskrouter.audio.repair` chain (`conn/model` refs or bare
+/// grouped keys) and the optional `duskrouter.repair`
+/// profile object `{tiers, allowThinkingOnly, screening}`. Absent
+/// profile is fine (runtime derives the default from the chain);
+/// a present profile is strict: `tiers` an array of
+/// `{name (non-empty), models}` with parseable refs,
+/// `allowThinkingOnly` a bool, `screening` an object of
+/// non-negative integers (`tieMarginP90`, `simpleMaxWords`).
+pub fn validate_repair_profile(doc: &Value) -> Result<(), String> {
+    if let Some(chain) = doc.pointer("/duskrouter/audio/repair").filter(|v| !v.is_null()) {
+        let Some(arr) = chain.as_array() else {
+            return Err(format!("duskrouter.audio.repair: must be array of strings, got {chain}"));
+        };
+        for (i, item) in arr.iter().enumerate() {
+            match item.as_str() {
+                Some(s) if repair_ref_ok(s) => {}
+                _ => {
+                    return Err(format!(
+                        "duskrouter.audio.repair[{i}]: must be \"<connection>/<model>\" ref or bare grouped model key, got {item}"
+                    ))
+                }
+            }
+        }
+    }
+    let Some(profile) = doc.pointer("/duskrouter/repair").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let Some(obj) = profile.as_object() else {
+        return Err(format!("duskrouter.repair: must be object, got {profile}"));
+    };
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "tiers" | "allowThinkingOnly" | "screening") {
+            return Err(format!("duskrouter.repair: unknown key \"{k}\""));
+        }
+    }
+    if let Some(tiers) = obj.get("tiers").filter(|v| !v.is_null()) {
+        let Some(arr) = tiers.as_array() else {
+            return Err(format!("duskrouter.repair.tiers: must be an array, got {tiers}"));
+        };
+        for (i, tier) in arr.iter().enumerate() {
+            let label = format!("duskrouter.repair.tiers[{i}]");
+            let Some(tobj) = tier.as_object() else {
+                return Err(format!("{label}: must be an object, got {tier}"));
+            };
+            for k in tobj.keys() {
+                if !matches!(k.as_str(), "name" | "models") {
+                    return Err(format!("{label}: unknown key \"{k}\""));
+                }
+            }
+            let Some(name) = tobj.get("name").and_then(Value::as_str) else {
+                return Err(format!("{label}.name: must be a non-empty string"));
+            };
+            if name.trim().is_empty() {
+                return Err(format!("{label}.name: must be a non-empty string"));
+            }
+            if let Some(models) = tobj.get("models").filter(|v| !v.is_null()) {
+                let Some(marr) = models.as_array() else {
+                    return Err(format!("{label}.models: must be an array of refs, got {models}"));
+                };
+                for (j, item) in marr.iter().enumerate() {
+                    match item.as_str() {
+                        Some(s) if repair_ref_ok(s) => {}
+                        _ => {
+                            return Err(format!(
+                                "{label}.models[{j}]: must be \"<connection>/<model>\" ref or bare grouped model key, got {item}"
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(v) = obj.get("allowThinkingOnly").filter(|v| !v.is_null()) {
+        if !v.is_boolean() {
+            return Err(format!("duskrouter.repair.allowThinkingOnly: must be a bool, got {v}"));
+        }
+    }
+    if let Some(screening) = obj.get("screening").filter(|v| !v.is_null()) {
+        let Some(sobj) = screening.as_object() else {
+            return Err(format!("duskrouter.repair.screening: must be an object, got {screening}"));
+        };
+        for k in sobj.keys() {
+            if !matches!(k.as_str(), "tieMarginP90" | "simpleMaxWords") {
+                return Err(format!("duskrouter.repair.screening: unknown key \"{k}\""));
+            }
+        }
+        for k in ["tieMarginP90", "simpleMaxWords"] {
+            if let Some(v) = sobj.get(k).filter(|v| !v.is_null()) {
+                if v.as_u64().is_none() {
+                    return Err(format!("duskrouter.repair.screening.{k}: must be a non-negative integer, got {v}"));
+                }
+            }
         }
     }
     Ok(())
@@ -3017,14 +3124,15 @@ fn validate_duskrouter_inner(
     }
     // Audio chains: `duskrouter.audio.{transcription,speech}` each
     // absent/null or an array of "<connection>/<model>" refs (parsed
-    // by the same AudioRef rule the audio handlers use); a present
+    // by the same AudioRef rule the audio handlers use); the repair
+    // chain additionally accepts bare grouped keys. A present
     // but wrong-shaped block must never load (same posture as trial).
     if let Some(audio) = merged.get("duskrouter").and_then(|v| v.get("audio")) {
         if !audio.is_null() {
             if !audio.is_object() {
                 return Err(format!("duskrouter.audio: must be object, got {audio}"));
             }
-            for key in ["transcription", "speech"] {
+            for key in ["transcription", "speech", "repair"] {
                 if let Some(chain) = audio.get(key) {
                     if chain.is_null() {
                         continue;
@@ -3036,7 +3144,9 @@ fn validate_duskrouter_inner(
                     };
                     for (i, item) in arr.iter().enumerate() {
                         match item.as_str() {
-                            Some(s) if crate::audio::AudioRef::parse(s).is_some() => {}
+                            Some(s)
+                                if crate::audio::AudioRef::parse(s).is_some()
+                                    || (key == "repair" && crate::repair::is_bare_group_key(s)) => {}
                             _ => {
                                 return Err(format!(
                                     "duskrouter.audio.{key}[{i}]: must be \"<connection>/<model>\" ref, got {item}"
@@ -3199,6 +3309,8 @@ fn validate_duskrouter_inner(
     // Named decision/transcription/speech routers (kind-carrying
     // `duskrouter.routers` entries; kind-less legacy overrides pass).
     validate_named_routers(merged)?;
+    // Transcription-repair profile + chain (strict when present).
+    validate_repair_profile(merged)?;
     // SSRF gate for named-router judge URLs (same judge-grade rule
     // as `duskrouter.jevUrl` above): only materialized once the
     // router is designated, but never persist an unsafe judge URL.

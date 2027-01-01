@@ -40,8 +40,9 @@ assert.ok(actionsBody.indexOf("display: flex") >= 0, "audio-chain-actions is a f
 
 // (b) template wrappers (transcription + speech)
 const wrappers = tpl.match(/<span class="audio-chain-actions">/g) || [];
-// 2 legacy cards + 2 named-router loop cards (Slice N2), each reusing this row template.
-assert.equal(wrappers.length, 4, "template has 4 audio-chain-actions wrappers (2 legacy + 2 named loops)");
+// 2 legacy cards + 2 named-router loop cards (Slice N2) + repair tiers/named
+// loop cards reusing this row template.
+assert.equal(wrappers.length, 6, "template has 6 audio-chain-actions wrappers (2 legacy + 2 named loops + repair tier + named repair)");
 // Named-router cards reuse this row template; each mode keeps its own scoped save fields.
 assert.ok(tpl.indexOf('name="audio_router"') >= 0, "named audio card scope field present");
 assert.ok(tpl.indexOf("card.router_key") >= 0, "named audio chain scope bound to router key");

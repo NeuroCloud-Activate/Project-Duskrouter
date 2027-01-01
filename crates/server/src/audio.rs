@@ -104,8 +104,8 @@ fn check_budget(req: &Request<Body>, runtime: &crate::proxy::ProxyRuntime) -> Re
 }
 
 pub(crate) struct AudioRef {
-    conn: String,
-    model: String,
+    pub(crate) conn: String,
+    pub(crate) model: String,
 }
 
 impl AudioRef {
@@ -124,12 +124,12 @@ impl AudioRef {
             model: model.to_string(),
         })
     }
-    fn display(&self) -> String {
+    pub(crate) fn display(&self) -> String {
         format!("{}/{}", self.conn, self.model)
     }
 }
 
-fn chain_refs(config: &Value, key: &str) -> Vec<AudioRef> {
+pub(crate) fn chain_refs(config: &Value, key: &str) -> Vec<AudioRef> {
     config
         .pointer(&format!("/duskrouter/audio/{key}"))
         .or_else(|| config.get("duskrouter").and_then(|d| d.get("audio")).and_then(|a| a.get(key)))
@@ -143,7 +143,7 @@ fn chain_refs(config: &Value, key: &str) -> Vec<AudioRef> {
         .unwrap_or_default()
 }
 
-fn connection_exists(config: &Value, conn: &str) -> bool {
+pub(crate) fn connection_exists(config: &Value, conn: &str) -> bool {
     config
         .pointer("/duskrouter/connections")
         .and_then(|v| v.get(conn))
@@ -155,7 +155,7 @@ fn connection_exists(config: &Value, conn: &str) -> bool {
 /// matches this endpoint (`transcription` / `speech`). The stored
 /// shape is validated by sibling N1; runtime stays forgiving —
 /// unparseable refs are skipped like `chain_refs`.
-fn named_router_chain(config: &Value, key: &str, name: &str) -> Option<Vec<AudioRef>> {
+pub(crate) fn named_router_chain(config: &Value, key: &str, name: &str) -> Option<Vec<AudioRef>> {
     let routers = config.pointer("/duskrouter/routers").and_then(Value::as_object)?;
     let entry = routers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)?;
     if entry.get("kind").and_then(Value::as_str) != Some(key) {
@@ -277,7 +277,7 @@ fn all_resting_errors(candidates: &[AudioRef], mode: &str) -> Vec<UpstreamError>
         .collect()
 }
 
-fn candidate_base(config: &Value, cand: &AudioRef, is_eleven: bool) -> Option<String> {
+pub(crate) fn candidate_base(config: &Value, cand: &AudioRef, is_eleven: bool) -> Option<String> {
     let target = Candidate {
         r: autorouter_core_impl::ModelRef {
             provider: cand.conn.clone(),
@@ -303,7 +303,7 @@ fn join(base: &str, suffix: &str) -> String {
     format!("{}{suffix}", trim(base).trim_end_matches('/'))
 }
 
-fn upstream_key(runtime: &crate::proxy::ProxyRuntime, cand: &AudioRef) -> Option<String> {
+pub(crate) fn upstream_key(runtime: &crate::proxy::ProxyRuntime, cand: &AudioRef) -> Option<String> {
     let target = Candidate {
         r: autorouter_core_impl::ModelRef {
             provider: cand.conn.clone(),
@@ -320,7 +320,7 @@ fn upstream_key(runtime: &crate::proxy::ProxyRuntime, cand: &AudioRef) -> Option
         .filter(|s| !trim(s).is_empty())
 }
 
-fn apply_auth(headers: &mut HeaderMap, is_eleven: bool, key: &Option<String>) {
+pub(crate) fn apply_auth(headers: &mut HeaderMap, is_eleven: bool, key: &Option<String>) {
     // Cloudflare-fronted upstreams (ElevenLabs) can reject UA-less
     // requests (error 1010); reqwest sends none by default here.
     if let Ok(v) = HeaderValue::from_str("node-fetch/2.6.9") {
@@ -474,7 +474,7 @@ fn filter_audio_candidates(req: &Request<Body>, candidates: Vec<AudioRef>) -> Re
     filter_audio_candidates_grant(grant_of(req).as_ref(), candidates)
 }
 
-fn filter_audio_candidates_grant(grant: Option<&crate::pipeline::KeyGrant>, candidates: Vec<AudioRef>) -> Result<Vec<AudioRef>, Response> {
+pub(crate) fn filter_audio_candidates_grant(grant: Option<&crate::pipeline::KeyGrant>, candidates: Vec<AudioRef>) -> Result<Vec<AudioRef>, Response> {
     let Some(grant) = grant else {
         return Err(error_response(
             StatusCode::UNAUTHORIZED,

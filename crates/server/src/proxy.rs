@@ -665,7 +665,7 @@ pub fn is_local_or_private_base_url(url: &str) -> bool {
 /// models, read from `duskrouter.models["conn/model"].laneCap`, then
 /// `duskrouter.connections.<id>.models.<model>.laneCap`, then the global
 /// `duskrouter.localLaneCap` default (0). Non-local or cap 0 -> 0 (no cap).
-fn local_lane_cap(config: &Value, provider: &str, model: &str) -> usize {
+pub(crate) fn local_lane_cap(config: &Value, provider: &str, model: &str) -> usize {
     let Some(conn) = config
         .get("duskrouter")
         .and_then(|d| d.get("connections"))

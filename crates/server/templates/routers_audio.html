@@ -16,6 +16,13 @@
 <label>{{ router_new_speech.label }} <input name="name" type="text" placeholder="{{ router_new_speech.placeholder }}" required></label>
 <button type="submit" class="btn-secondary">{{ router_new_speech.label }}</button>
 </form>
+<form method="post" action="{{ router_new_repair.action }}" id="router-new-audio-repair-form" data-config-revision="{{ router_new_repair.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ router_new_repair.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="kind" value="{{ router_new_repair.kind }}">
+<label>{{ router_new_repair.label }} <input name="name" type="text" placeholder="{{ router_new_repair.placeholder }}" required></label>
+<button type="submit" class="btn-secondary">{{ router_new_repair.label }}</button>
+</form>
 </section>
 <section class="card" id="{{ audio_wrapper_id }}">
 <h2>Transcription &amp; speech</h2>
@@ -96,6 +103,79 @@
 {% for r in card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
 </ol>
 <p><label>Add model <select class="model-select" data-audio-add id="{{ card.add_id }}" aria-label="Add speech model to {{ card.router_key }}"><option value="">Choose model…</option>{% for o in card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ card.add_btn_id }}">Add model</button></p>
+<p class="audio-chain-status" data-audio-status id="{{ card.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+</section>
+{% endfor %}
+<section class="card" id="repair-audio-card">
+<h2>Transcription repair</h2>
+<p class="muted">Dictation cleanup (text in, cleaned text out) for <code>POST /v1/text/repair</code>. Short, plain text uses the simple tier; self-corrections, number-heavy or long text uses the complex tier. Thinking is forced off unless a model can only think. A local model whose lanes are all busy is skipped to the next tier.</p>
+{% for tier in repair_tiers %}
+<section class="card" id="{{ tier.card_id }}">
+<h2>{{ tier.name }} tier</h2>
+<form method="post" action="/gui/routers/repair" id="{{ tier.form_id }}" data-autosave data-audio-chain data-config-revision="{{ tier.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ tier.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="repair_action" value="save_tier">
+<input type="hidden" name="repair_tier_name" value="{{ tier.name }}">
+<input type="hidden" name="audio_mode" value="repair">
+<input type="hidden" name="audio_chain" id="{{ tier.hidden_id }}" value='{{ tier.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ tier.list_id }}">
+{% if tier.empty %}<li class="muted audio-chain-empty">Tier has no models. Add a model below — requests screened to this tier will fall through to the next tier.</li>{% endif %}
+{% for r in tier.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable — connection not configured</span>{% endif %} <span class="muted">{{ r.quality_label }}</span> <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ tier.add_id }}" aria-label="Add repair model to {{ tier.name }} tier"><option value="">Choose a model…</option>{% for o in tier.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ tier.add_btn_id }}">Add model</button></p>
+<p class="audio-chain-status" data-audio-status id="{{ tier.status_id }}" role="status"></p>
+<noscript><p class="banner banner-info" role="status">JavaScript off: the ordered list above is saved as shown. Use the controls below to change it, then Save.</p><button type="submit" class="btn-primary">Save</button></noscript>
+</form>
+{% for r in tier.rows %}
+<form method="post" action="/gui/routers/repair-quality-test" class="repair-quality-form">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="repair_model" value="{{ r.ref_str }}">
+<span>{{ r.label }} — {{ r.quality_label }}</span> <button type="submit" class="btn-secondary">Run repair quality test</button>
+</form>
+{% endfor %}
+<form method="post" action="/gui/routers/repair">
+<input type="hidden" name="config_revision" value="{{ tier.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="repair_action" value="remove_tier">
+<input type="hidden" name="repair_tier_name" value="{{ tier.name }}">
+<button type="submit" class="btn-secondary">Remove {{ tier.name }} tier</button>
+</form>
+</section>
+{% endfor %}
+<form method="post" action="/gui/routers/repair">
+<input type="hidden" name="config_revision" value="{{ repair_config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="repair_action" value="add_tier">
+<p><label>New tier name <input name="repair_new_tier_name" type="text" placeholder="e.g. formal" required></label> <button type="submit" class="btn-secondary">Add tier</button></p>
+</form>
+<form method="post" action="/gui/routers/repair">
+<input type="hidden" name="config_revision" value="{{ repair_config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="repair_action" value="save_options">
+<p><label><input type="checkbox" name="allow_thinking_only" value="true"{% if repair_allow_thinking_only %} checked{% endif %}> Allow models that can only think</label></p>
+<p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <button type="submit" class="btn-primary">Save repair options</button></p>
+</form>
+</section>
+{% for card in named_repair_cards %}
+<section class="card" id="{{ card.card_id }}">
+<h2>Repair — <code>{{ card.router_key }}</code></h2>
+<p class="muted">Call this router as <code class="router-call-model">{{ card.router_key }}</code> in repair requests. Models are tried in order, top first.</p>
+<form method="post" action="/gui/routers/audio-chains" id="{{ card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ card.config_revision }}">
+<input type="hidden" name="config_revision" value="{{ card.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="audio_mode" value="{{ card.kind }}">
+<input type="hidden" name="audio_router" value="{{ card.router_key }}">
+<input type="hidden" name="audio_chain" id="{{ card.hidden_id }}" value='{{ card.chain_json }}'>
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<ol class="audio-chain-list" id="{{ card.list_id }}">
+{% if card.empty %}<li class="muted audio-chain-empty">Chain empty. Add a model below — requests with no pinned ref will have no repair candidate until you add one.</li>{% endif %}
+{% for r in card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
+</ol>
+<p><label>Add model <select class="model-select" data-audio-add id="{{ card.add_id }}" aria-label="Add repair model to {{ card.router_key }}"><option value="">Choose model…</option>{% for o in card.options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" data-audio-add-btn id="{{ card.add_btn_id }}">Add model</button></p>
 <p class="audio-chain-status" data-audio-status id="{{ card.status_id }}" role="status"></p>
 <noscript><p class="banner banner-info" role="status">JavaScript is off — changes are saved with the Save button below.</p><button type="submit" class="btn-primary">Save</button></noscript>
 </form>

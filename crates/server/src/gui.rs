@@ -120,6 +120,12 @@ pub trait GuiBackend: Send + Sync + 'static {
     fn provider_key(&self, _id: &str) -> Option<String> {
         None
     }
+    /// One repair quality-test round for `model_ref`
+    /// (`connection/model`) against the embedded gold set. Default:
+    /// not wired.
+    fn repair_quality_test(&self, _model_ref: String) -> BoxFut<'static, Result<Value, String>> {
+        Box::pin(async { Err("repair quality test not wired yet".to_string()) })
+    }
     /// Live judge status for the Decision tab banner (reachable /
     /// median / p95 / last error). Default: unknown, never invented ok.
     fn jev_status(&self) -> BoxFut<'static, Value> {
@@ -2139,6 +2145,14 @@ impl GuiBackend for AppStateBackend {
             .auth_service()
             .and_then(|s| s.provider_key(id))
             .filter(|k| !k.trim().is_empty())
+    }
+    fn repair_quality_test(&self, model_ref: String) -> BoxFut<'static, Result<Value, String>> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            let config = state.config_value();
+            let runtime = state.proxy_runtime();
+            crate::repair::run_quality_test(&config, &runtime, &model_ref).await
+        })
     }
     fn jev_status(&self) -> BoxFut<'static, Value> {
         let state = self.state.clone();
@@ -5726,6 +5740,35 @@ pub struct RouterNewView {
     pub config_revision: String,
 }
 
+/// One saved repair-tier model row (Transcription repair section).
+#[derive(Clone)]
+pub struct RepairModelRowView {
+    pub ref_str: String,
+    pub label: String,
+    pub unavailable: bool,
+    pub up_disabled: bool,
+    pub down_disabled: bool,
+    pub quality_label: String,
+}
+
+/// One repair tier card (Transcription repair section).
+#[derive(Clone)]
+pub struct RepairTierView {
+    pub name: String,
+    pub form_id: String,
+    pub card_id: String,
+    pub list_id: String,
+    pub hidden_id: String,
+    pub add_id: String,
+    pub add_btn_id: String,
+    pub status_id: String,
+    pub options: Vec<JudgePickOptionView>,
+    pub rows: Vec<RepairModelRowView>,
+    pub chain_json: String,
+    pub empty: bool,
+    pub config_revision: String,
+}
+
 #[derive(Template)]
 #[template(path = "routers_audio.html")]
 pub struct RoutersAudioTemplate {
@@ -5737,6 +5780,13 @@ pub struct RoutersAudioTemplate {
     pub named_speech_cards: Vec<AudioChainCardView>,
     pub router_new_transcription: RouterNewView,
     pub router_new_speech: RouterNewView,
+    pub repair_tiers: Vec<RepairTierView>,
+    pub repair_config_revision: String,
+    pub repair_allow_thinking_only: bool,
+    pub repair_tie_margin_p90: usize,
+    pub repair_simple_max_words: usize,
+    pub router_new_repair: RouterNewView,
+    pub named_repair_cards: Vec<AudioChainCardView>,
 }
 
 fn conn_names_map_from(providers: &[Value]) -> BTreeMap<String, String> {
@@ -14969,8 +15019,8 @@ async fn routers_named_new_post(backend: State<Shared>, req: Request<Body>) -> R
         doc = json!({});
     }
     let kind = pc.field("kind").trim().to_string();
-    if !matches!(kind.as_str(), "decision" | "transcription" | "speech") {
-        return judge_pick_reject(&pc, StatusCode::UNPROCESSABLE_ENTITY, "Router kind must be decision, transcription or speech \u{2014} nothing saved.");
+    if !matches!(kind.as_str(), "decision" | "transcription" | "speech" | "repair") {
+        return judge_pick_reject(&pc, StatusCode::UNPROCESSABLE_ENTITY, "Router kind must be decision, transcription, speech or repair \u{2014} nothing saved.");
     }
     let name = pc.field("name").trim().to_string();
     if name.is_empty() {
@@ -15149,11 +15199,11 @@ async fn routers_audio_chains_post(backend: State<Shared>, req: Request<Body>) -
         doc = json!({});
     }
     let mode = pc.field("audio_mode").trim().to_string();
-    if mode != "transcription" && mode != "speech" {
+    if mode != "transcription" && mode != "speech" && mode != "repair" {
         return audio_chains_reject(
             &pc,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Audio chain mode must be transcription or speech — nothing was saved.",
+            "Audio chain mode must be transcription, speech or repair — nothing was saved.",
         );
     }
     let raw = pc.field("audio_chain");
@@ -15192,6 +15242,11 @@ async fn routers_audio_chains_post(backend: State<Shared>, req: Request<Body>) -
             );
         };
         let t = s.trim();
+        if mode == "repair" && crate::repair::is_bare_group_key(t) {
+            // Bare grouped key (repair chains only): any live member serves.
+            normalized.push(json!(t));
+            continue;
+        }
         let Some(r) = crate::audio::AudioRef::parse(t) else {
             return audio_chains_reject(
                 &pc,
@@ -15249,6 +15304,154 @@ async fn routers_audio_chains_post(backend: State<Shared>, req: Request<Body>) -
         }
         Err(e) => audio_chains_reject(&pc, e.status(), &e.message),
     }
+}
+
+/// Transcription-repair profile save: one form per tier
+/// (`repair_action=save_tier` with the shared `audio_chain` JSON),
+/// plus add/remove-tier and options forms. Mutates
+/// `duskrouter.repair` (materializing the chain-derived default
+/// first when absent) and validates before saving.
+async fn routers_repair_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    let mut doc = backend.config().await;
+    if let Some(r) = autosave_stale(&pc, &doc) {
+        return r;
+    }
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    let mut profile = crate::repair::parse_profile(&doc);
+    let action = pc.field("repair_action").trim().to_string();
+    let reject = |pc: &PostCtx, msg: &str| audio_chains_reject(pc, StatusCode::UNPROCESSABLE_ENTITY, msg);
+    match action.as_str() {
+        "save_tier" => {
+            let tier_name = pc.field("repair_tier_name").trim().to_string();
+            let Some(tier) = profile.tiers.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&tier_name)) else {
+                return reject(&pc, "Repair tier not found — nothing was saved.");
+            };
+            let parsed: Result<Value, String> = serde_json::from_str(pc.field("audio_chain")).map_err(|e| e.to_string());
+            let arr = match parsed {
+                Ok(v) => match v.as_array() {
+                    Some(a) => a.clone(),
+                    None => return reject(&pc, "Repair tier models must be a JSON array of connection/model refs — nothing was saved."),
+                },
+                Err(e) => return reject(&pc, &format!("Repair tier models are not valid JSON ({e}) \u{2014} nothing was saved.")),
+            };
+            let conns: std::collections::HashSet<String> = doc
+                .pointer("/duskrouter/connections")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut normalized: Vec<String> = Vec::new();
+            for item in &arr {
+                let Some(s) = item.as_str() else {
+                    return reject(&pc, "Repair tier entries must be connection/model strings — nothing was saved.");
+                };
+                let t = s.trim();
+                if crate::repair::is_bare_group_key(t) {
+                    // Bare grouped key: served by any live group member.
+                    normalized.push(t.to_string());
+                    continue;
+                }
+                let Some(parsed_ref) = crate::audio::AudioRef::parse(t) else {
+                    return reject(&pc, &format!("Repair tier entry {s:?} is not a connection/model ref \u{2014} nothing was saved."));
+                };
+                if !conns.contains(&parsed_ref.conn) {
+                    return reject(&pc, &format!("Repair tier connection {:?} is not configured \u{2014} nothing was saved.", parsed_ref.conn));
+                }
+                normalized.push(parsed_ref.display());
+            }
+            tier.models = normalized;
+        }
+        "add_tier" => {
+            let name = pc.field("repair_new_tier_name").trim().to_string();
+            if name.is_empty() {
+                return reject(&pc, "Give the new tier a name \u{2014} nothing was saved.");
+            }
+            if profile.tiers.iter().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+                return reject(&pc, "A repair tier with that name already exists \u{2014} nothing was saved.");
+            }
+            profile.tiers.push(crate::repair::RepairTier { name, models: Vec::new() });
+        }
+        "remove_tier" => {
+            let tier_name = pc.field("repair_tier_name").trim().to_string();
+            let before = profile.tiers.len();
+            profile.tiers.retain(|t| !t.name.eq_ignore_ascii_case(&tier_name));
+            if profile.tiers.len() == before {
+                return reject(&pc, "Repair tier not found \u{2014} nothing was saved.");
+            }
+            if profile.tiers.is_empty() {
+                return reject(&pc, "Keep at least one repair tier \u{2014} nothing was saved.");
+            }
+        }
+        "save_options" => {
+            profile.allow_thinking_only = pc.field("allow_thinking_only").trim() == "true";
+            let parse_num = |field: &str, current: usize| -> Result<usize, Response> {
+                let raw = pc.field(field);
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    return Ok(current);
+                }
+                raw.parse::<usize>()
+                    .map_err(|_| reject(&pc, &format!("{field} must be a whole number \u{2014} nothing was saved.")))
+            };
+            profile.tie_margin_p90 = match parse_num("tie_margin_p90", profile.tie_margin_p90) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            profile.simple_max_words = match parse_num("simple_max_words", profile.simple_max_words) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+        }
+        _ => return reject(&pc, "Unknown repair action \u{2014} nothing was saved."),
+    }
+    if doc.get("duskrouter").and_then(Value::as_object).is_none() {
+        doc["duskrouter"] = json!({});
+    }
+    doc["duskrouter"]["repair"] = profile.to_json();
+    if let Err(e) = crate::config_store::validate_repair_profile(&doc) {
+        return reject(&pc, &e);
+    }
+    match backend.save_config(doc.clone()).await {
+        Ok(_) => {
+            if wants_autosave(&pc) {
+                autosave_ok_rev("Saved", &gui_config_revision(&doc))
+            } else {
+                Redirect::to("/gui/routers?tab=audio&msg=Saved").into_response()
+            }
+        }
+        Err(e) => audio_chains_reject(&pc, e.status(), &e.message),
+    }
+}
+
+/// POST /gui/routers/repair-quality-test: run ONE round of the
+/// embedded gold set against one repair model, record its score and
+/// TTFT/TTLT, then redirect back to the audio tab with the result.
+async fn routers_repair_quality_test_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    let model_ref = pc.field("repair_model").trim().to_string();
+    if model_ref.is_empty() {
+        return gui_error(StatusCode::UNPROCESSABLE_ENTITY, "Choose a repair model to test.");
+    }
+    let msg = match backend.repair_quality_test(model_ref.clone()).await {
+        Ok(v) => {
+            let score = v.get("score").and_then(Value::as_u64).unwrap_or(0);
+            let band = v.get("band").and_then(Value::as_str).unwrap_or("");
+            let cases = v.get("cases").and_then(Value::as_u64).unwrap_or(0);
+            let ttft = v.get("ttft_ms").and_then(Value::as_u64).unwrap_or(0);
+            let ttlt = v.get("ttlt_ms").and_then(Value::as_u64).unwrap_or(0);
+            format!("Repair quality {model_ref}: {score}/100 ({band}, {cases} cases, TTFT {ttft} ms, TTLT {ttlt} ms)")
+        }
+        Err(e) => format!("Repair quality test failed for {model_ref}: {e}"),
+    };
+    Redirect::to(&format!("/gui/routers?tab=audio&msg={}", url_encode(&msg))).into_response()
 }
 
 fn judge_pick_reject(pc: &PostCtx, status: StatusCode, msg: &str) -> Response {
@@ -16032,6 +16235,55 @@ async fn build_routers_audio(
         for r in own_refs { push(r.clone(), &mut out); }
         out
     };
+    // Repair pickers offer text chat models: catalog rows that are
+    // not audio-kind and not embeddings, plus configured tier refs.
+    // Bare grouped keys with >=2 live members (same chat-row filters)
+    // are also offered, so a grouped model can be picked without
+    // choosing a provider.
+    let grouped_bare_keys: Vec<String> = {
+        let mut by_conn: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in &raw_cat {
+            let conn = vstr(row, "conn");
+            let model = vstr(row, "model");
+            if conn.is_empty() || model.is_empty() { continue; }
+            if !vstr(row, "audioKind").is_empty() { continue; }
+            if row.get("supportsAudio").and_then(Value::as_bool) == Some(true) { continue; }
+            let api = vstr(row, "api");
+            if api.to_ascii_lowercase().contains("embedding") { continue; }
+            if api.eq_ignore_ascii_case("systemone") { continue; }
+            by_conn.entry(conn).or_default().push(model);
+        }
+        crate::grouping::grouped_catalog_rows(config, &by_conn)
+            .into_iter()
+            .filter(|r| {
+                r.get("groupMembers").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0) >= 2
+            })
+            .map(|r| vstr(&r, "model"))
+            .filter(|m| !m.is_empty())
+            .collect()
+    };
+    let repair_options = |own_refs: &[String]| -> Vec<JudgePickOptionView> {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out: Vec<JudgePickOptionView> = Vec::new();
+        let mut push = |r: String, out: &mut Vec<JudgePickOptionView>| {
+            let r = r.trim().to_string();
+            if r.is_empty() || !seen.insert(r.clone()) { return; }
+            out.push(JudgePickOptionView { value: r.clone(), label: r, selected: false, provider: String::new(), zdr_private: false });
+        };
+        for row in &raw_cat {
+            let conn = vstr(row, "conn");
+            let model = vstr(row, "model");
+            if conn.is_empty() || model.is_empty() { continue; }
+            if !vstr(row, "audioKind").is_empty() { continue; }
+            if row.get("supportsAudio").and_then(Value::as_bool) == Some(true) { continue; }
+            if vstr(row, "api").to_ascii_lowercase().contains("embedding") { continue; }
+            push(format!("{conn}/{model}"), &mut out);
+        }
+        for k in &grouped_bare_keys { push(k.clone(), &mut out); }
+        for r in own_refs { push(r.clone(), &mut out); }
+        out
+    };
     let make_card = |prefix: &str, mode: &str, title: &str, refs: &[String], options: Vec<JudgePickOptionView>| -> AudioChainCardView {
         let n = refs.len();
         let rows: Vec<AudioChainRowView> = refs
@@ -16042,7 +16294,8 @@ async fn build_routers_audio(
                 AudioChainRowView {
                     ref_str: r.clone(),
                     label: r.clone(),
-                    unavailable: !conns.contains(conn),
+                    // Bare grouped keys have no single connection to miss.
+                    unavailable: !conn.is_empty() && !conns.contains(conn),
                     up_disabled: i == 0,
                     down_disabled: i + 1 >= n,
                 }
@@ -16074,7 +16327,12 @@ async fn build_routers_audio(
     };
     let make_named_card = |key: &str, mode: &str, refs: &[String]| -> AudioChainCardView {
         let prefix = format!("{}-{}-audio", mode, key.replace('-', "_"));
-        let mut card = make_card(&prefix, mode, key, refs, audio_kind_options(mode, refs));
+        let options = if mode == "repair" {
+            repair_options(refs)
+        } else {
+            audio_kind_options(mode, refs)
+        };
+        let mut card = make_card(&prefix, mode, key, refs, options);
         card.router_key = key.to_string();
         card
     };
@@ -16110,6 +16368,58 @@ async fn build_routers_audio(
     };
     let transcription_card = make_card("transcription-audio", "transcription", "Transcription", &transcription_refs, audio_kind_options("transcription", &transcription_refs));
     let speech_card = make_card("speech-audio", "speech", "Speech", &speech_refs, audio_kind_options("speech", &speech_refs));
+    // Transcription-repair tiers (profile-derived view).
+    let repair_profile = crate::repair::parse_profile(config);
+    let repair_tiers: Vec<RepairTierView> = repair_profile
+        .tiers
+        .iter()
+        .enumerate()
+        .map(|(idx, tier)| {
+            let slug = tier
+                .name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>();
+            let prefix = format!("repair-tier-{slug}-{idx}");
+            let n = tier.models.len();
+            let rows: Vec<RepairModelRowView> = tier
+                .models
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let conn = r.split_once('/').map(|(c, _)| c).unwrap_or("");
+                    RepairModelRowView {
+                        ref_str: r.clone(),
+                        label: r.clone(),
+                        // Bare grouped keys have no single connection to miss.
+                        unavailable: !conn.is_empty() && !conns.contains(conn),
+                        up_disabled: i == 0,
+                        down_disabled: i + 1 >= n,
+                        quality_label: crate::repair::stats_label(r),
+                    }
+                })
+                .collect();
+            RepairTierView {
+                name: tier.name.clone(),
+                form_id: format!("{prefix}-form"),
+                card_id: format!("{prefix}-card"),
+                list_id: format!("{prefix}-list"),
+                hidden_id: format!("{prefix}-chain-json"),
+                add_id: format!("{prefix}-add"),
+                add_btn_id: format!("{prefix}-add-btn"),
+                status_id: format!("{prefix}-status"),
+                options: repair_options(&tier.models),
+                chain_json: serde_json::to_string(&Value::Array(
+                    tier.models.iter().map(|r| Value::String(r.clone())).collect(),
+                ))
+                .unwrap_or_else(|_| "[]".to_string()),
+                empty: tier.models.is_empty(),
+                config_revision: gui_config_revision(config),
+                rows,
+            }
+        })
+        .collect();
     let rev = gui_config_revision(config);
     RoutersAudioTemplate {
         shell,
@@ -16130,8 +16440,21 @@ async fn build_routers_audio(
             kind: "speech".to_string(),
             label: "Add speech router".to_string(),
             placeholder: "Name for new speech router".to_string(),
-            config_revision: rev,
+            config_revision: rev.clone(),
         },
+        repair_tiers,
+        repair_config_revision: rev.clone(),
+        repair_allow_thinking_only: repair_profile.allow_thinking_only,
+        repair_tie_margin_p90: repair_profile.tie_margin_p90,
+        repair_simple_max_words: repair_profile.simple_max_words,
+        router_new_repair: RouterNewView {
+            action: "/gui/routers/router-new".to_string(),
+            kind: "repair".to_string(),
+            label: "Add repair router".to_string(),
+            placeholder: "Name for new repair router".to_string(),
+            config_revision: rev.clone(),
+        },
+        named_repair_cards: named_cards_of("repair"),
     }
 }
 
@@ -20266,6 +20589,8 @@ pub fn gui_router_with_backend(backend: Arc<dyn GuiBackend>) -> Router {
         .route("/gui/routers", get(routers_get))
         .route("/gui/routers/save", post(routers_save_post))
         .route("/gui/routers/audio-chains", post(routers_audio_chains_post))
+        .route("/gui/routers/repair", post(routers_repair_post))
+        .route("/gui/routers/repair-quality-test", post(routers_repair_quality_test_post))
         .route("/gui/routers/router-new", post(routers_named_new_post))
         .route("/gui/routers/router-set-judge", post(routers_set_judge_post))
         .route("/gui/routers/decision-chains", post(routers_decision_chains_post))
@@ -22423,15 +22748,19 @@ async fn decision_tab_renders_active_judge_and_questions() {
                 json!({"conn": "openrouter", "model": "acme/whisper-1", "eligible": true, "supportsAudio": true, "api": "chat-completions", "audioKind": "transcription"}),
                 json!({"conn": "openai", "model": "tts-1", "eligible": true, "supportsAudio": true, "api": "chat-completions", "audioKind": "speech"}),
                 json!({"conn": "local", "model": "embeddinggemma-2", "eligible": true, "supportsAudio": false, "api": "embeddings"}),
+                json!({"conn": "goa1", "model": "glm-5.3-flash", "eligible": true, "supportsAudio": false, "api": "chat-completions"}),
+                json!({"conn": "goa2", "model": "glm-5.3-flash", "eligible": true, "supportsAudio": false, "api": "chat-completions"}),
             ];
         }
         {
             let mut cfg = fake.config.lock().unwrap().clone();
             cfg["duskrouter"]["keepMeSibling"] = json!("keep-sibling-value");
             cfg["duskrouter"]["connections"]["elevenlabs"] = json!({"type": "elevenlabs", "name": "elevenlabs"});
+            cfg["duskrouter"]["grouping"] = json!({"includeProviders": ["goa1", "goa2"]});
             cfg["duskrouter"]["audio"] = json!({
                 "transcription": ["openrouter/microsoft/mai-transcribe-2.5", "elevenlabs/scribe_v3"],
                 "speech": ["local/dictation-local-cohere"],
+                "repair": ["local/dictation-local-cohere", "elevenlabs/scribe_v3"],
             });
             *fake.config.lock().unwrap() = cfg;
         }
@@ -22471,8 +22800,18 @@ async fn decision_tab_renders_active_judge_and_questions() {
         // (non-audio) catalog row is not.
         assert!(!body.contains("value=\"openrouter/openai/gpt-audio\""),
             "supportsAudio alone must not offer a row (no audioKind)");
-        assert!(!body.contains("value=\"openrouter/openai/plain-chat\""), "picker omits non-audio catalog row");
+        // Plain chat rows are repair candidates only: offered in the
+        // repair section, never in the transcription/speech pickers.
+        let repair_start = body.find("id=\"repair-audio-card\"").expect("repair card section");
+        assert!(!body[..repair_start].contains("value=\"openrouter/openai/plain-chat\""),
+            "audio pickers omit non-audio catalog row");
+        assert!(body[repair_start..].contains("value=\"openrouter/openai/plain-chat\""),
+            "repair picker offers plain chat catalog row");
+        assert!(body[repair_start..].contains("value=\"glm-5.3-flash\""),
+            "repair picker offers bare grouped key (any provider)");
         assert!(!body.contains("value=\"local/embeddinggemma-2\""), "picker omits embedding catalog row");
+        assert!(body.contains("Transcription repair"), "repair section title");
+        assert!(body.contains("Run repair quality test"), "per-model quality test buttons");
         let t_start = body.find("id=\"transcription-audio-card\"").expect("transcription card");
         let s_start = body.find("id=\"speech-audio-card\"").expect("speech card");
         let whole = &body[t_start..];
@@ -22579,6 +22918,18 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(r.status().as_u16(), 200, "empty save: {}", r.text().await.unwrap_or_default());
         let saved = fake.saved.lock().unwrap().clone().expect("saved empty");
         assert_eq!(saved.pointer("/duskrouter/audio/transcription").cloned(), Some(json!([])), "empty chain saves []");
+        sync_config(&fake);
+        // Repair chain accepts a bare grouped key (any provider serves).
+        let chain4 = url_encode("[\"glm-5.3-flash\"]");
+        let r = post(format!("_csrf=&audio_mode=repair&audio_chain={chain4}")).await;
+        assert_eq!(r.status().as_u16(), 200, "repair bare grouped save: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved repair chain");
+        assert_eq!(
+            saved.pointer("/duskrouter/audio/repair").cloned(),
+            Some(json!(["glm-5.3-flash"])),
+            "bare grouped key persisted in repair chain"
+        );
+        sync_config(&fake);
         // Non-autosave redirect.
         let resp = client
             .post(format!("{base}/gui/routers/audio-chains"))

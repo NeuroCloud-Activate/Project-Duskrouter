@@ -1,0 +1,74 @@
+[
+  {
+    "id": "R06",
+    "family": "known_bad",
+    "heard": "it's the best locally hosted tea s dot",
+    "reference": "It's the best locally hosted TTS."
+  },
+  {
+    "id": "R16",
+    "family": "numbers",
+    "heard": "They open at 10 a.m. tomorrow morning. So we'll probably want to be there around then so we can get access to parking.",
+    "reference": "They open at 10 a.m. tomorrow morning. So we'll probably want to be there around then so we can get access to parking."
+  },
+  {
+    "id": "R17",
+    "family": "numbers",
+    "heard": "No, they open at 10 o'clock, so they just open the doors to the maid venue",
+    "reference": "No, they open at 10 o'clock, so they just open the doors to the main venue."
+  },
+  {
+    "id": "R18",
+    "family": "numbers",
+    "heard": "Let's change this, remove GPT-5.6 saw from this implementer slash researcher auto router and put GPT 5.6 Luna at max reasoning",
+    "reference": "Let's change this: remove GPT-5.6 Sol from this implementer/researcher auto-router and put GPT 5.6 Luna at max reasoning."
+  },
+  {
+    "id": "R19",
+    "family": "numbers",
+    "heard": "This is a test to see if you're working. Reply with stop, go 321.",
+    "reference": "This is a test to see if you're working. Reply with stop, go 321."
+  },
+  {
+    "id": "R32",
+    "family": "short",
+    "heard": "Validation in obsidian.",
+    "reference": "Validation in Obsidian."
+  },
+  {
+    "id": "R33",
+    "family": "short",
+    "heard": "Yes, you can drop.63",
+    "reference": "Yes, you can drop .63."
+  },
+  {
+    "id": "R39",
+    "family": "technical",
+    "heard": "Develop the plan of maximum subagent utilization across implementation, task review, re-review, explorer and recovery. Sorry, researcher agent profiles so that progress can be quickly and with high throughput",
+    "reference": "Develop the plan of maximum subagent utilization across implementation, task review, re-review, explorer, and researcher agent profiles so that progress can be made quickly and with high throughput."
+  },
+  {
+    "id": "R40",
+    "family": "technical",
+    "heard": "Router system",
+    "reference": "Router system."
+  },
+  {
+    "id": "R42",
+    "family": "technical",
+    "heard": "Let's figure out what is needed in order to do a final validation to get an updated plug-in on GitHub by doing a commit and updated release",
+    "reference": "Let's figure out what is needed in order to do a final validation to get an updated plug-in on GitHub by doing a commit and updated release."
+  },
+  {
+    "id": "R43",
+    "family": "technical",
+    "heard": "Also, the hook should not interfere at all with the classification mechanisms that's being used by the auto routers.",
+    "reference": "Also, the hook should not interfere at all with the classification mechanisms that are being used by the auto routers."
+  },
+  {
+    "id": "R50",
+    "family": "technical",
+    "heard": "Because LiteLLM restarted then?",
+    "reference": "Because LiteLLM restarted then?"
+  }
+]
