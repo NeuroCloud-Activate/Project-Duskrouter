@@ -103,6 +103,7 @@ Notes:
 - The `custom` connection above is keyless (local endpoint) — leave its API key blank.
 - ElevenLabs is a first-class connection type: add it in the GUI (Connections → Add, type **ElevenLabs (audio)**) or via `POST /api/providers` with `"type": "elevenlabs"`. Its key is sent as `xi-api-key` (never Bearer) and stored in the same secrets store as other providers. Model discovery lists its TTS models plus `scribe_v3` (not listed upstream) in the provider catalog; all are audio-only and never appear in `/v1/models` or router pickers.
 - For ElevenLabs speech, `voice` is the ElevenLabs voice ID; formats mp3|opus|pcm|wav.
+- The callable transcription name (`duskrouter.audio.transcriptionName`, or the tail of the first `duskrouter.audio.transcription` entry) is advertised in `/v1/models` as an `api: "audio"` row with `audioKind: "transcription"` and audio-input/transcription-output capabilities (`supportsAudio: true`) — this is the chain's callable name only; per above, ElevenLabs *catalog* models still never appear in `/v1/models` or router pickers.
 
 ## Honest limitations (Approach A)
 

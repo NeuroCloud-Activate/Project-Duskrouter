@@ -1275,3 +1275,181 @@ async fn gui_repair_save_options_ttft_poll_interval_and_reject_over_max() {
     );
     handle.abort();
 }
+
+// ---------------------------------------------------------------------------
+// Custom callable names (transcriptionName / repairName)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn repair_name_validation_and_callable_name() {
+    let doc = |name: Value, extra: Value| {
+        let mut audio = json!({"repair": ["local/fast-repair"], "repairName": name});
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                audio[k] = v.clone();
+            }
+        }
+        json!({"duskrouter": {"audio": audio}})
+    };
+    // Valid custom name accepted; absent/null accepted.
+    assert!(duskrouter_server::config_store::validate_repair_profile(&doc(json!("dictation-cleanup"), json!({}))).is_ok());
+    assert!(duskrouter_server::config_store::validate_repair_profile(&doc(Value::Null, json!({}))).is_ok());
+    let no_name = json!({"duskrouter": {"audio": {"repair": ["local/fast-repair"]}}});
+    assert!(duskrouter_server::config_store::validate_repair_profile(&no_name).is_ok());
+    // Rejected: slash, whitespace, empty/blank, reserved, non-string.
+    for bad in [json!("x/y"), json!("a b"), json!(""), json!("   "), json!("auto"), json!("judge"), json!(7)] {
+        let err = duskrouter_server::config_store::validate_repair_profile(&doc(bad.clone(), json!({})))
+            .expect_err("bad repairName rejected");
+        assert!(err.contains("repairName"), "names field: {err} (bad={bad})");
+    }
+    // Rejected: case-insensitive collision with a duskrouter.routers key.
+    let colliding = json!({"duskrouter": {
+        "audio": {"repair": ["local/fast-repair"], "repairName": "Dictation-Cleanup"},
+        "routers": {"dictation-cleanup": {"kind": "repair", "chain": ["local/fast-repair"]}}
+    }});
+    let err = duskrouter_server::config_store::validate_repair_profile(&colliding).expect_err("router-key collision rejected");
+    assert!(err.contains("repairName"), "names field: {err}");
+    // Rejected: case-insensitive collision with transcriptionName.
+    let cross = doc(json!("DICTATION-LOCAL"), json!({"transcriptionName": "dictation-local"}));
+    let err = duskrouter_server::config_store::validate_repair_profile(&cross).expect_err("transcriptionName collision rejected");
+    assert!(err.contains("repairName"), "names field: {err}");
+    // repair_callable_name: trimmed explicit override, else empty.
+    assert_eq!(
+        duskrouter_server::repair::repair_callable_name(&doc(json!("  dictation-cleanup  "), json!({}))),
+        "dictation-cleanup"
+    );
+    assert_eq!(duskrouter_server::repair::repair_callable_name(&no_name), "");
+    assert_eq!(duskrouter_server::repair::repair_callable_name(&doc(json!("   "), json!({}))), "");
+}
+
+#[test]
+fn callable_model_objects_explicit_names_only_deduped() {
+    let both = json!({"duskrouter": {"audio": {
+        "transcription": ["local/whisper-x"],
+        "transcriptionName": "dictation-local",
+        "repairName": "dictation-cleanup"
+    }}});
+    let objs = duskrouter_server::audio::callable_model_objects(&both);
+    assert_eq!(objs.len(), 2, "both custom names advertised: {objs:?}");
+    let by_id: BTreeMap<&str, &Value> = objs.iter().map(|o| (o["id"].as_str().unwrap(), o)).collect();
+    let tr = by_id["dictation-local"];
+    assert_eq!(tr["object"], json!("model"));
+    assert_eq!(tr["owned_by"], json!("duskrouter"));
+    assert_eq!(tr["provider"], json!("duskrouter"));
+    // Transcription row shape is owned by the sibling audio strand
+    // (api "audio" + audioKind/capabilities); repair keeps text/repair.
+    assert_eq!(tr["api"], json!("audio"));
+    assert_eq!(tr["audioKind"], json!("transcription"));
+    assert_eq!(tr["capabilities"]["supportsAudio"], json!(true));
+    assert!(tr["created"].as_i64().is_some());
+    let rp = by_id["dictation-cleanup"];
+    assert_eq!(rp["api"], json!("text/repair"));
+    assert_eq!(rp["owned_by"], json!("duskrouter"));
+    assert_eq!(rp["provider"], json!("duskrouter"));
+    // No explicit override -> the sibling-owned transcription row
+    // advertises the derived callable name (first-ref tail) only.
+    let fallback_only = json!({"duskrouter": {"audio": {"transcription": ["local/whisper-x"]}}});
+    let fallback_objs = duskrouter_server::audio::callable_model_objects(&fallback_only);
+    assert_eq!(fallback_objs.len(), 1, "derived transcription callable advertised: {fallback_objs:?}");
+    assert_eq!(fallback_objs[0]["id"], json!("whisper-x"));
+    assert_eq!(fallback_objs[0]["api"], json!("audio"));
+    // Case-insensitive duplicate ids collapse to one object.
+    let dup = json!({"duskrouter": {"audio": {"transcriptionName": "Same-Name", "repairName": "same-name"}}});
+    let objs = duskrouter_server::audio::callable_model_objects(&dup);
+    assert_eq!(objs.len(), 1, "duplicate ids deduped: {objs:?}");
+}
+
+fn live_state_key(config: Value, key_id: &str, allowed: Vec<String>) -> duskrouter_server::AppState {
+    let state = duskrouter_server::AppState::new();
+    let mut rt = duskrouter_server::proxy::ProxyRuntime::default();
+    rt.upstream_keys = Some(Arc::new(duskrouter_server::upstream::StaticUpstreamKeys(
+        BTreeMap::from([
+            ("local".to_string(), UP_KEY.to_string()),
+            ("cloud".to_string(), UP_KEY.to_string()),
+        ]),
+    )));
+    state.set_proxy_runtime(rt);
+    state
+        .with_config_value(config)
+        .with_api_keys(vec![duskrouter_server::proxy::KeyEntry {
+            key: "sk-dkr-callable-test".into(),
+            grant: duskrouter_server::pipeline::KeyGrant {
+                key_id: Some(key_id.into()),
+                can_chat: true,
+                allowed_models: allowed,
+            },
+        }])
+        .with_csrf_token("csrf-repair")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_callable_names_advertised_and_repair_resolves() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Cleaned via custom name.")))
+        .mount(&local)
+        .await;
+    let cloud = MockServer::start().await;
+    let mut cfg = repair_config(&local.uri(), &cloud.uri());
+    cfg["duskrouter"]["audio"] = json!({
+        "transcription": ["local/whisper-x"],
+        "transcriptionName": "dictation-local",
+        "repairName": "dictation-cleanup"
+    });
+    let (base, handle) = spawn(live_state(cfg.clone())).await;
+    let client = reqwest::Client::new();
+
+    // /v1/models advertises both custom names with endpoint api fields.
+    let resp = client.get(format!("{base}/v1/models")).bearer_auth(CLIENT_KEY).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let list: Value = resp.json().await.unwrap();
+    let data = list["data"].as_array().expect("models list");
+    let find = |id: &str| data.iter().find(|o| o["id"] == json!(id)).cloned();
+    let tr = find("dictation-local").expect("transcription callable listed");
+    assert_eq!(tr["api"], json!("audio"));
+    assert_eq!(tr["provider"], json!("duskrouter"));
+    let rp = find("dictation-cleanup").expect("repair callable listed");
+    assert_eq!(rp["api"], json!("text/repair"));
+    assert_eq!(rp["provider"], json!("duskrouter"));
+
+    // Single-model lookup agrees.
+    for (id, api) in [("dictation-local", "audio"), ("dictation-cleanup", "text/repair")] {
+        let resp = client.get(format!("{base}/v1/models/{id}")).bearer_auth(CLIENT_KEY).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "lookup {id}");
+        let obj: Value = resp.json().await.unwrap();
+        assert_eq!(obj["id"], json!(id));
+        assert_eq!(obj["api"], json!(api));
+    }
+
+    // Repair resolves the custom name (case-insensitive, prefix allowed)
+    // to the profile tiers (simple tier here).
+    for model in ["dictation-cleanup", "Dictation-Cleanup", "duskrouter/dictation-cleanup"] {
+        let resp = client
+            .post(format!("{base}/v1/text/repair"))
+            .bearer_auth(CLIENT_KEY)
+            .json(&json!({"text": "book the room tomorrow", "model": model}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "repair via {model}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["model"], json!("local/fast-repair"), "custom name resolves to profile tiers: {body}");
+    }
+    handle.abort();
+
+    // Restricted key: only the ticked callable name is listed/lookupable.
+    let state = live_state_key(cfg, "k-restricted", vec!["dictation-cleanup".to_string()]);
+    let (base, handle) = spawn(state).await;
+    let resp = client.get(format!("{base}/v1/models")).bearer_auth("sk-dkr-callable-test").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let list: Value = resp.json().await.unwrap();
+    let ids: Vec<&str> = list["data"].as_array().unwrap().iter().filter_map(|o| o["id"].as_str()).collect();
+    assert!(ids.contains(&"dictation-cleanup"), "ticked callable listed: {ids:?}");
+    assert!(!ids.contains(&"dictation-local"), "unticked callable hidden: {ids:?}");
+    let resp = client.get(format!("{base}/v1/models/dictation-local")).bearer_auth("sk-dkr-callable-test").send().await.unwrap();
+    assert_eq!(resp.status(), 404, "unticked callable lookup 404s (list/lookup parity)");
+    let resp = client.get(format!("{base}/v1/models/dictation-cleanup")).bearer_auth("sk-dkr-callable-test").send().await.unwrap();
+    assert_eq!(resp.status(), 200, "ticked callable lookup succeeds");
+    handle.abort();
+}

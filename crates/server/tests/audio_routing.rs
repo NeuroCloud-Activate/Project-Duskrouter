@@ -902,3 +902,298 @@ async fn cross_host_redirect_not_followed() {
     assert_eq!(other.received_requests().await.unwrap().len(), 0, "cross-host redirect never followed");
     handle.abort();
 }
+
+/// Callable transcription name is advertised in /v1/models as an
+/// `api: "audio"` row (once), and GET /v1/models/{id} agrees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcription_callable_advertised_in_models() {
+    let local = MockServer::start().await;
+    let el = MockServer::start().await;
+    let or = MockServer::start().await;
+    let mut cfg = audio_config_tagged(&local.uri(), &el.uri(), &or.uri(), "adv-a");
+    cfg["duskrouter"]["audio"]["transcriptionName"] = json!("Transcription-AdvTest");
+    let (base, handle) = spawn(live_state(cfg, test_keys())).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let rows: Vec<&Value> = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter(|o| o.get("api").and_then(Value::as_str) == Some("audio"))
+        .filter(|o| o.get("id").and_then(Value::as_str) == Some("Transcription-AdvTest"))
+        .collect();
+    assert_eq!(rows.len(), 1, "audio row advertised exactly once: {body}");
+    let row = rows[0];
+    assert_eq!(row["api"], "audio");
+    assert_eq!(row["audioKind"], "transcription");
+    assert_eq!(row["capabilities"]["inputModalities"], json!(["audio"]));
+    assert_eq!(row["capabilities"]["outputModalities"], json!(["transcription"]));
+    assert_eq!(
+        row["capabilities"]["modalities"],
+        json!({"input": ["audio"], "output": ["transcription"]})
+    );
+    assert_eq!(row["capabilities"]["supportsAudio"], true);
+    assert_eq!(row["capabilities"]["audioKind"], "transcription");
+
+    let resp = client
+        .get(format!("{base}/v1/models/Transcription-AdvTest"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let obj: Value = resp.json().await.unwrap();
+    assert_eq!(obj["id"], "Transcription-AdvTest");
+    assert_eq!(obj["api"], "audio");
+    assert_eq!(obj["audioKind"], "transcription");
+    assert_eq!(obj["capabilities"]["inputModalities"], json!(["audio"]));
+    assert_eq!(obj["capabilities"]["outputModalities"], json!(["transcription"]));
+    assert_eq!(
+        obj["capabilities"]["modalities"],
+        json!({"input": ["audio"], "output": ["transcription"]})
+    );
+    assert_eq!(obj["capabilities"]["supportsAudio"], true);
+    assert_eq!(obj["capabilities"]["audioKind"], "transcription");
+    handle.abort();
+}
+
+/// Every transcription candidate 404s -> 404 model_unavailable
+/// (not 503 all_models_unavailable).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcription_all_404_reports_model_unavailable() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&local)
+        .await;
+    let el = MockServer::start().await;
+    let _g2 = Mock::given(method("POST"))
+        .and(path("/speech-to-text"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&el)
+        .await;
+    let or = MockServer::start().await;
+    let _g3 = Mock::given(method("POST"))
+        .and(path("/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&or)
+        .await;
+    let mut cfg = audio_config_tagged(&local.uri(), &el.uri(), &or.uri(), "adv-b");
+    cfg["duskrouter"]["audio"]["transcriptionName"] = json!("Transcription-AdvTestB");
+    let (base, handle) = spawn(live_state(cfg, test_keys())).await;
+
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"fakewav".to_vec())
+                .file_name("clip.wav")
+                .mime_str("audio/wav")
+                .unwrap(),
+        )
+        .text("model", "Transcription-AdvTestB");
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .bearer_auth(CLIENT_KEY)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "all-404 transcription must report 404");
+    assert_eq!(
+        resp.headers().get("x-should-retry").unwrap(),
+        "false",
+        "all-404 transcription must carry x-should-retry: false"
+    );
+    assert!(
+        resp.headers().get("retry-after").is_none(),
+        "all-404 transcription must not carry retry-after"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "model_unavailable", "body: {body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error", "body: {body}");
+    assert_eq!(body["error"]["message"], "model unavailable", "body: {body}");
+    handle.abort();
+}
+
+/// Callable name colliding with the default judge row: list keeps
+/// exactly one row carrying the full audio modalities, and lookup
+/// returns the same fields (list == lookup).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcription_callable_collision_keeps_modalities_in_list_and_lookup() {
+    let local = MockServer::start().await;
+    let el = MockServer::start().await;
+    let or = MockServer::start().await;
+    let mut cfg = audio_config_tagged(&local.uri(), &el.uri(), &or.uri(), "collide");
+    cfg["duskrouter"]["audio"]["transcriptionName"] = json!("torchcast-decision-4b-v1.3");
+    let (base, handle) = spawn(live_state(cfg, test_keys())).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let rows: Vec<&Value> = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter(|o| o.get("id").and_then(Value::as_str) == Some("torchcast-decision-4b-v1.3"))
+        .collect();
+    assert_eq!(rows.len(), 1, "colliding id listed exactly once: {body}");
+    let row = rows[0];
+    assert_eq!(row["api"], "audio");
+    assert_eq!(row["audioKind"], "transcription");
+    assert_eq!(row["capabilities"]["inputModalities"], json!(["audio"]));
+    assert_eq!(row["capabilities"]["outputModalities"], json!(["transcription"]));
+    assert_eq!(
+        row["capabilities"]["modalities"],
+        json!({"input": ["audio"], "output": ["transcription"]})
+    );
+    assert_eq!(row["capabilities"]["supportsAudio"], true);
+    assert_eq!(row["capabilities"]["audioKind"], "transcription");
+
+    let resp = client
+        .get(format!("{base}/v1/models/torchcast-decision-4b-v1.3"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let obj: Value = resp.json().await.unwrap();
+    assert_eq!(obj["id"], "torchcast-decision-4b-v1.3");
+    assert_eq!(obj["api"], "audio", "lookup: {obj}");
+    assert_eq!(obj["audioKind"], "transcription", "lookup: {obj}");
+    assert_eq!(obj["capabilities"]["inputModalities"], json!(["audio"]));
+    assert_eq!(obj["capabilities"]["outputModalities"], json!(["transcription"]));
+    assert_eq!(
+        obj["capabilities"]["modalities"],
+        json!({"input": ["audio"], "output": ["transcription"]})
+    );
+    assert_eq!(obj["capabilities"]["supportsAudio"], true);
+    assert_eq!(obj["capabilities"]["audioKind"], "transcription");
+    handle.abort();
+}
+
+/// Restricted-key callable guard is case-insensitive like the final
+/// lookup: a case-variant of a hidden callable must 404 (not 200),
+/// while a ticked callable's case-variant still resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_key_callable_case_variant_hidden() {
+    let local = MockServer::start().await;
+    let el = MockServer::start().await;
+    let or = MockServer::start().await;
+    let mut cfg = audio_config_tagged(&local.uri(), &el.uri(), &or.uri(), "case-test");
+    cfg["duskrouter"]["audio"]["transcriptionName"] = json!("Transcription-CaseTest");
+    cfg["duskrouter"]["audio"]["repairName"] = json!("Repair-CaseTest");
+
+    let restricted_state = |allowed: Vec<String>, key: &str| {
+        let state = duskrouter_server::AppState::new();
+        let mut rt = duskrouter_server::proxy::ProxyRuntime::default();
+        rt.upstream_keys = Some(test_keys());
+        state.set_proxy_runtime(rt);
+        state
+            .with_config_value(cfg.clone())
+            .with_api_keys(vec![duskrouter_server::proxy::KeyEntry {
+                key: key.into(),
+                grant: duskrouter_server::pipeline::KeyGrant {
+                    key_id: Some("k-case".into()),
+                    can_chat: true,
+                    allowed_models: allowed,
+                },
+            }])
+            .with_csrf_token("csrf-audio")
+    };
+
+    let restricted_key = "sk-dkr-case-restricted";
+    let (base, handle) = spawn(restricted_state(
+        vec!["Repair-CaseTest".into()],
+        restricted_key,
+    ))
+    .await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(restricted_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let list: Value = resp.json().await.unwrap();
+    let ids: Vec<&str> = list["data"]
+        .as_array()
+        .expect("models list")
+        .iter()
+        .filter_map(|o| o.get("id").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !ids.iter().any(|id| id.eq_ignore_ascii_case("Transcription-CaseTest")),
+        "hidden transcription callable must not be listed: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id.eq_ignore_ascii_case("Repair-CaseTest")),
+        "ticked repair callable must be listed: {ids:?}"
+    );
+
+    // Case-variant of the hidden callable -> 404 model_not_found.
+    let resp = client
+        .get(format!("{base}/v1/models/TRANSCRIPTION-CASETEST"))
+        .bearer_auth(restricted_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "hidden callable case-variant must 404");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "model_not_found", "body: {body}");
+
+    // Case-variant of the ticked callable -> 200.
+    let resp = client
+        .get(format!("{base}/v1/models/REPAIR-CASETEST"))
+        .bearer_auth(restricted_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "ticked callable case-variant must resolve");
+    let _ = resp.text().await;
+
+    // Exact-case hidden callable -> 404 (existing guard still works).
+    let resp = client
+        .get(format!("{base}/v1/models/Transcription-CaseTest"))
+        .bearer_auth(restricted_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "hidden callable exact-case must 404");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "model_not_found", "body: {body}");
+    handle.abort();
+
+    // Ticked transcription callable: case-variant lookup -> 200.
+    let ticked_key = "sk-dkr-case-ticked";
+    let (base2, handle2) = spawn(restricted_state(
+        vec!["Transcription-CaseTest".into()],
+        ticked_key,
+    ))
+    .await;
+    let resp = client
+        .get(format!("{base2}/v1/models/TRANSCRIPTION-CASETEST"))
+        .bearer_auth(ticked_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "ticked transcription case-variant must resolve");
+    let _ = resp.text().await;
+    handle2.abort();
+}

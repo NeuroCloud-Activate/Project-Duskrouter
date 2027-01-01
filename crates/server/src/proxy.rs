@@ -6447,6 +6447,23 @@ pub async fn get_models(
         }
         data.push(std::mem::take(&mut obj));
     }
+    // Custom callable names (transcriptionName / repairName): stamped
+    // with their endpoint `api` so clients can discover and search
+    // them; an id already listed (picker/direct/judge) is replaced by
+    // the callable object instead of duplicated.
+    for mut obj in crate::audio::callable_model_objects(&config) {
+        if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
+            if let Some(existing) = data.iter_mut().find(|o| {
+                o.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|existing_id| existing_id.eq_ignore_ascii_case(&id))
+            }) {
+                *existing = std::mem::take(&mut obj);
+                continue;
+            }
+        }
+        data.push(std::mem::take(&mut obj));
+    }
     let data = filter_models_for_key(&grant, &config, data);
     (StatusCode::OK, Json(json!({"object": "list", "data": data}))).into_response()
 }
@@ -6508,6 +6525,21 @@ pub async fn get_model_by_id(
                     "model not found",
                 );
             }
+            // Custom callable names obey the same listing filter for
+            // parity with `get_models` (never 200 for a hidden id).
+            let callable_objects = crate::audio::callable_model_objects(&config);
+            let callable_kept = filter_models_for_key(&grant, &config, callable_objects.clone());
+            let callable_known = callable_objects
+                .into_iter()
+                .any(|o| o.get("id").and_then(Value::as_str).is_some_and(|id| id.eq_ignore_ascii_case(&decoded)));
+            if callable_known && !callable_kept.iter().any(|o| o.get("id").and_then(Value::as_str).is_some_and(|id| id.eq_ignore_ascii_case(&decoded))) {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "model_not_found",
+                    "model not found",
+                );
+            }
             // A picker id the key may not use must also 404 (not fall
             // through to the 200 below).
             if crate::pipeline::is_picker_model_id(&config, &decoded) {
@@ -6549,7 +6581,16 @@ pub async fn get_model_by_id(
             );
         }
     }
-    if is_picker_model_id(&config, &decoded) {
+    if let Some(obj) = crate::audio::callable_model_objects(&config)
+        .into_iter()
+        .find(|o| {
+            o.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|existing_id| existing_id.eq_ignore_ascii_case(&decoded))
+        })
+    {
+        (StatusCode::OK, Json(obj)).into_response()
+    } else if is_picker_model_id(&config, &decoded) {
         (StatusCode::OK, Json(picker_model_object(&state, &decoded, &config))).into_response()
     } else if let Some(obj) = direct_model_objects(&state, &config, &picker_model_ids(&config))
         .into_iter()

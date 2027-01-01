@@ -5789,6 +5789,12 @@ pub struct RoutersAudioTemplate {
     pub repair_tie_margin_p90: usize,
     pub repair_simple_max_words: usize,
     pub repair_ttft_poll_interval_secs: u64,
+    /// Custom callable name for the repair profile
+    /// (`duskrouter.audio.repairName`); empty when unset.
+    pub repair_callable_name: String,
+    /// Explicit override for the name input (empty when unset, so
+    /// the placeholder stays available as the hint).
+    pub repair_callable_name_input: String,
     pub router_new_repair: RouterNewView,
     pub named_repair_cards: Vec<AudioChainCardView>,
 }
@@ -15457,6 +15463,31 @@ async fn routers_repair_post(backend: State<Shared>, req: Request<Body>) -> Resp
                 );
             }
             profile.ttft_poll_interval_secs = ttft_poll as u64;
+            // Optional custom callable name for the profile: present
+            // field only (older posts preserve the saved name); blank
+            // removes the key, non-blank must validate (incl. the
+            // transcriptionName collision) before anything is saved.
+            if form_get(&pc.pairs, "repair_name").is_some() {
+                let name = pc.field("repair_name").trim().to_string();
+                if name.is_empty() {
+                    if let Some(audio) = doc
+                        .pointer_mut("/duskrouter/audio")
+                        .and_then(Value::as_object_mut)
+                    {
+                        audio.remove("repairName");
+                    }
+                } else if !crate::config_store::valid_repair_callable_name(&doc, &name) {
+                    return reject(&pc, "Repair callable name is not valid \u{2014} nothing was saved.");
+                } else {
+                    if doc.get("duskrouter").and_then(Value::as_object).is_none() {
+                        doc["duskrouter"] = json!({});
+                    }
+                    if doc["duskrouter"].get("audio").and_then(Value::as_object).is_none() {
+                        doc["duskrouter"]["audio"] = json!({});
+                    }
+                    doc["duskrouter"]["audio"]["repairName"] = json!(name);
+                }
+            }
         }
         _ => return reject(&pc, "Unknown repair action \u{2014} nothing was saved."),
     }
@@ -15933,6 +15964,58 @@ fn apply_quality_note(rows: &mut [ModelListView], qrows: &[crate::quality::Quali
     }
 }
 
+/// Synthetic Models-row for a custom callable name (transcription /
+/// repair alias): no catalog identity, usage, or price — the row
+/// exists so the name is searchable and names its endpoint.
+fn callable_model_row(name: &str, caps: &str, note: &str) -> ModelListView {
+    ModelListView {
+        model: name.to_string(),
+        row_key: format!("callable:{}", name.to_ascii_lowercase()),
+        providers_label: "DuskRouter".to_string(),
+        has_aa: false,
+        has_tb: false,
+        aa_label: "-".to_string(),
+        tb_label: "-".to_string(),
+        price_label: String::new(),
+        list_label: "\u{2014}".to_string(),
+        list_short_label: "\u{2014}".to_string(),
+        list_sort: None,
+        list_sort_label: "-1".to_string(),
+        model_short: name.to_string(),
+        has_price: false,
+        aa_sort: -1.0,
+        tb_sort: -1.0,
+        omni_label: String::new(),
+        hall_label: String::new(),
+        swe_label: String::new(),
+        omni_sort: None,
+        hall_sort: None,
+        swe_sort: None,
+        ctx_label: String::new(),
+        caps_label: caps.to_string(),
+        calls_label: String::new(),
+        tokens_label: String::new(),
+        quality_note: note.to_string(),
+        actual_label: "\u{2014}".to_string(),
+        actual_est_mark: false,
+        actual_partial: false,
+        usage_details: Vec::new(),
+        has_usage_details: false,
+        last_used_label: "\u{2014}".to_string(),
+        ctx_sort: None,
+        calls_sort: None,
+        actual_sort: None,
+        avg7_label: "\u{2014}".to_string(),
+        avg7_sort: None,
+        last_used_sort: None,
+        advertised: true,
+        members: Vec::new(),
+        free_first: false,
+        cooling: false,
+        cooldown_detail: String::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_models(
     backend: &Shared,
@@ -15958,6 +16041,42 @@ async fn build_models(
     let summary = backend.analytics_summary("all").await;
     let audio_refs = audio_chain_refs(&config);
     let mut model_rows = build_model_list_full(&raw_cat, &providers, &conn_names, q, &sort, &dir_string, Some(&summary), &audio_refs, conn_filter, true, Some(&config));
+    // Custom callable names (transcriptionName / repairName) are not
+    // catalog rows: append one synthetic row each so the Models
+    // search (`q`, applied inside `build_model_list_full`) finds
+    // them. The conn filter matches only "duskrouter" for these.
+    {
+        let ql = q.trim().to_ascii_lowercase();
+        let conn_ok = conn_filter.trim().is_empty()
+            || conn_filter.trim().eq_ignore_ascii_case("duskrouter");
+        if conn_ok {
+            for obj in crate::audio::callable_model_objects(&config) {
+                let Some(name) = obj.get("id").and_then(Value::as_str) else { continue };
+                if !ql.is_empty() && !name.to_ascii_lowercase().contains(&ql) {
+                    continue;
+                }
+                if model_rows.iter().any(|r| r.model.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                let api = obj.get("api").and_then(Value::as_str).unwrap_or("");
+                let (caps, note) = if api == "text/repair" {
+                    ("repair", "POST /v1/text/repair")
+                } else {
+                    ("audio", "POST /v1/audio/transcriptions")
+                };
+                model_rows.push(callable_model_row(name, caps, note));
+            }
+            if sort.as_str() == "name" {
+                model_rows.sort_by(|a, b| {
+                    cmp_blanks_last_str(
+                        &a.model.to_ascii_lowercase(),
+                        &b.model.to_ascii_lowercase(),
+                        desc,
+                    )
+                });
+            }
+        }
+    }
     // Slice D (#6): last-7-days average actual price per 1M tokens.
     // Joined after the list sort above, so an avg7 sort re-orders now
     // that the values exist (blanks last, name tiebreak).
@@ -16508,6 +16627,8 @@ async fn build_routers_audio(
         repair_tie_margin_p90: repair_profile.tie_margin_p90,
         repair_simple_max_words: repair_profile.simple_max_words,
         repair_ttft_poll_interval_secs: repair_profile.ttft_poll_interval_secs,
+        repair_callable_name: crate::repair::repair_callable_name(config),
+        repair_callable_name_input: crate::repair::repair_callable_name(config),
         router_new_repair: RouterNewView {
             action: "/gui/routers/router-new".to_string(),
             kind: "repair".to_string(),
@@ -23091,6 +23212,119 @@ async fn decision_tab_renders_active_judge_and_questions() {
         let saved = fake.saved.lock().unwrap().clone().expect("saved chain-only");
         assert_eq!(saved.pointer("/duskrouter/audio/transcriptionName"), Some(&json!("dictation-local")), "override preserved on chain-only POST: {saved}");
         assert_eq!(saved.pointer("/duskrouter/audio/transcription"), Some(&json!(["openrouter/microsoft/mai-transcribe-2.5", "elevenlabs/scribe_v3"])), "chain saved: {saved}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_card_shows_custom_callable_name() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["audio"]["repairName"] = json!("dictation-cleanup");
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Call this repair router as <code>dictation-cleanup</code> in repair requests."), "custom repair callable name shown");
+        assert!(body.contains("name=\"repair_name\""), "repair_name input present");
+        assert!(body.contains("value=\"dictation-cleanup\""), "input carries custom value");
+        assert!(body.contains("Leave blank to use the profile tiers."), "repair name hint shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_name_save_clear_and_reject() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["audio"]["transcriptionName"] = json!("dictation-local");
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let sync_config = |fake: &std::sync::Arc<DecisionFakeBackend>| {
+            if let Some(saved) = fake.saved.lock().unwrap().clone() {
+                *fake.config.lock().unwrap() = saved;
+            }
+        };
+        let post = |body: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .post(format!("{base}/gui/routers/repair"))
+                    .header("x-autosave", "1")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let opts = "simple_max_words=12&tie_margin_p90=5&ttft_poll_interval_secs=300";
+        // Set custom name: key saved under duskrouter.audio.repairName.
+        let r = post(format!("_csrf=&repair_action=save_options&{opts}&repair_name=dictation-cleanup")).await;
+        assert_eq!(r.status().as_u16(), 200, "save repair name: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved repair name");
+        assert_eq!(saved.pointer("/duskrouter/audio/repairName"), Some(&json!("dictation-cleanup")), "name persisted: {saved}");
+        assert_eq!(saved.pointer("/duskrouter/repair/ttftPollIntervalSecs"), Some(&json!(300)), "ttft option preserved: {saved}");
+        sync_config(&fake);
+        // Omitting repair_name (older posts) preserves the custom name.
+        *fake.saved.lock().unwrap() = None;
+        let r = post(format!("_csrf=&repair_action=save_options&{opts}")).await;
+        assert_eq!(r.status().as_u16(), 200, "save options without repair_name: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved options only");
+        assert_eq!(saved.pointer("/duskrouter/audio/repairName"), Some(&json!("dictation-cleanup")), "name preserved when field absent: {saved}");
+        sync_config(&fake);
+        // Blank clears the key.
+        *fake.saved.lock().unwrap() = None;
+        let r = post(format!("_csrf=&repair_action=save_options&{opts}&repair_name=")).await;
+        assert_eq!(r.status().as_u16(), 200, "clear repair name: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved clear");
+        assert_eq!(saved.pointer("/duskrouter/audio/repairName"), None, "name key removed: {saved}");
+        sync_config(&fake);
+        // Invalid name rejected 422, nothing written.
+        *fake.saved.lock().unwrap() = None;
+        let bad = url_encode("bad/name");
+        let r = post(format!("_csrf=&repair_action=save_options&{opts}&repair_name={bad}")).await;
+        assert_eq!(r.status().as_u16(), 422, "bad repair name rejected: {}", r.text().await.unwrap_or_default());
+        assert!(fake.saved.lock().unwrap().is_none(), "bad name writes nothing");
+        // Collision with transcriptionName rejected 422, nothing written.
+        let r = post(format!("_csrf=&repair_action=save_options&{opts}&repair_name=Dictation-Local")).await;
+        assert_eq!(r.status().as_u16(), 422, "transcriptionName collision rejected: {}", r.text().await.unwrap_or_default());
+        assert!(fake.saved.lock().unwrap().is_none(), "colliding name writes nothing");
+        assert_eq!(fake.config.lock().unwrap().pointer("/duskrouter/audio/repairName"), None, "config unchanged after rejects");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gui_models_search_finds_custom_callable_names() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["audio"]["transcriptionName"] = json!("dictation-local");
+            cfg["duskrouter"]["audio"]["repairName"] = json!("dictation-cleanup");
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        // q matches the repair callable name (case-insensitively).
+        let resp = client.get(format!("{base}/gui/models?q=Dictation-Clean")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "models page renders");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("dictation-cleanup"), "repair callable searchable by q");
+        assert!(body.contains(">repair<") || body.contains("repair"), "repair caps label shown");
+        assert!(!body.contains("dictation-local"), "transcription callable filtered out by q");
+        // conn=duskrouter keeps callable rows; another conn drops them.
+        let resp = client.get(format!("{base}/gui/models?q=dictation&conn=duskrouter")).send().await.unwrap();
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("dictation-cleanup") && body.contains("dictation-local"), "both callables under conn=duskrouter");
+        let resp = client.get(format!("{base}/gui/models?q=dictation&conn=openrouter")).send().await.unwrap();
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("dictation-cleanup"), "callables dropped under foreign conn filter");
+        let resp = client.get(format!("{base}/gui/models?q=nomatchzz9")).send().await.unwrap();
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("dictation-cleanup"), "callables dropped when q does not match");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -31305,6 +31539,17 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(css.contains("table td { display: block; width: 100%; box-sizing: border-box; }"), "stacked phone cells include padding in width (no 2px overflow)");
         let tpl = include_str!("../templates/savings.html");
         assert!(!tpl.contains("savings-compact"), "by-provider table uses the stacking phone layout");
+    }
+
+    #[test]
+    fn users_table_stacks_as_cards_on_phones() {
+        let tpl = include_str!("../templates/users.html");
+        for label in ["User", "Profile", "Keys", "Created (ET)", "Actions"] {
+            assert!(tpl.contains(&format!("data-label=\"{label}\"")), "users cell label {label}");
+        }
+        let css = include_str!("../assets/enhance.css");
+        assert!(css.contains(".users-table-wrap .users-table thead { display: none; }"), "users header hidden when stacked");
+        assert!(css.contains(".users-table-wrap .users-table .inline-form { flex-direction: column;"), "action forms stack full width (no overlap)");
     }
 
     #[test]

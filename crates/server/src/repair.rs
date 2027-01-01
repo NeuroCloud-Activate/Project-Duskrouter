@@ -279,6 +279,20 @@ fn expand_grouped_refs(
     out
 }
 
+/// Custom callable name for the repair profile: trimmed
+/// `duskrouter.audio.repairName` override when non-empty, else `""`
+/// (no alias — requests fall through to the profile tiers). Unlike
+/// the transcription chain there is no derived default, so `""`
+/// never names a single tier model.
+pub fn repair_callable_name(config: &Value) -> String {
+    config
+        .pointer("/duskrouter/audio/repairName")
+        .and_then(Value::as_str)
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_default()
+}
+
 /// Tier list for one request: a pinned `conn/model` or named repair
 /// router wins (single simple tier); otherwise the profile tiers.
 fn resolve_tiers(config: &Value, requested: &str) -> (RepairProfile, Vec<RepairTier>) {
@@ -303,6 +317,14 @@ fn resolve_tiers(config: &Value, requested: &str) -> (RepairProfile, Vec<RepairT
                 models,
             }],
         );
+    }
+    // Custom callable name for the profile itself (after pinned and
+    // named-router checks): resolves to the profile tiers, same as
+    // any other unrecognized name below.
+    let callable = repair_callable_name(config);
+    if !callable.is_empty() && name.eq_ignore_ascii_case(&callable) {
+        let tiers = profile.tiers.clone();
+        return (profile, tiers);
     }
     let tiers = profile.tiers.clone();
     (profile, tiers)

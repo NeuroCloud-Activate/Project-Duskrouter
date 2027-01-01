@@ -26,11 +26,11 @@
   <tbody>
   {% for u in users %}
     <tr>
-      <td>{{ u.username }}</td>
-      <td>{{ u.profile }}</td>
-      <td>{{ u.key_count }}</td>
-      <td>{{ u.created }}</td>
-      <td>
+      <td data-label="User">{{ u.username }}</td>
+      <td data-label="Profile">{{ u.profile }}</td>
+      <td data-label="Keys">{{ u.key_count }}</td>
+      <td data-label="Created (ET)">{{ u.created }}</td>
+      <td data-label="Actions">
         <form method="post" action="/gui/users/profile" class="inline-form">
           <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
           <input type="hidden" name="username" value="{{ u.username }}">

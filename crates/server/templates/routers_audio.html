@@ -112,6 +112,7 @@
 <section class="card" id="repair-audio-card">
 <h2>Transcription repair</h2>
 <p class="muted">Dictation cleanup (text in, cleaned text out) for <code>POST /v1/text/repair</code>. Short, plain text uses the simple tier; self-corrections, number-heavy or long text uses the complex tier. Thinking is forced off unless a model can only think. A local model whose lanes are all busy is skipped to the next tier.</p>
+{% if repair_callable_name != "" %}<p class="muted audio-callable">Call this repair router as <code>{{ repair_callable_name }}</code> in repair requests.</p>{% endif %}
 {% for tier in repair_tiers %}
 <section class="card" id="{{ tier.card_id }}">
 <h2>{{ tier.name }} tier</h2>
@@ -157,6 +158,7 @@
 <input type="hidden" name="config_revision" value="{{ repair_config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="repair_action" value="save_options">
+<p><label>Callable model name <input name="repair_name" type="text" value="{{ repair_callable_name_input }}" placeholder="{{ repair_callable_name }}"></label> <span class="muted">Leave blank to use the profile tiers.</span></p>
 <p><label><input type="checkbox" name="allow_thinking_only" value="true"{% if repair_allow_thinking_only %} checked{% endif %}> Allow models that can only think</label></p>
 <p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <label>Cloud TTFT poll (seconds) <input name="ttft_poll_interval_secs" type="number" min="0" max="3600" value="{{ repair_ttft_poll_interval_secs }}"></label></p>
 <p><span class="muted">Polls cloud repair models so each quality band picks the fastest available; 0 disables.</span> <button type="submit" class="btn-primary">Save repair options</button></p>

@@ -258,6 +258,26 @@ pub(crate) fn valid_audio_callable_name(config: &Value, name: &str) -> bool {
     }
 }
 
+/// Whether `name` may serve as the repair profile's custom callable
+/// name (`duskrouter.audio.repairName`): the `valid_audio_callable_name`
+/// rules plus no case-insensitive collision with the explicit
+/// `transcriptionName` override (two aliases must never resolve to
+/// different endpoints).
+pub(crate) fn valid_repair_callable_name(config: &Value, name: &str) -> bool {
+    if !valid_audio_callable_name(config, name) {
+        return false;
+    }
+    let trimmed = name.trim();
+    match config
+        .pointer("/duskrouter/audio/transcriptionName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some(existing) if !existing.is_empty() => !existing.eq_ignore_ascii_case(trimmed),
+        _ => true,
+    }
+}
+
 /// Repair refs accept `conn/model` **or** a bare grouped key
 /// (no `/`), which resolves to live group members at request time.
 fn repair_ref_ok(s: &str) -> bool {
@@ -275,6 +295,20 @@ fn repair_ref_ok(s: &str) -> bool {
 /// 0..=3600 (0 disables cloud TTFT polling), `screening` an object of
 /// non-negative integers (`tieMarginP90`, `simpleMaxWords`).
 pub fn validate_repair_profile(doc: &Value) -> Result<(), String> {
+    // Optional custom callable name for the repair profile: absent/
+    // null is fine; present (even empty) must be valid, so the GUI
+    // clears by removing the key (mirrors transcriptionName).
+    if let Some(raw) = doc.pointer("/duskrouter/audio/repairName") {
+        if !raw.is_null()
+            && !raw
+                .as_str()
+                .is_some_and(|s| valid_repair_callable_name(doc, s))
+        {
+            return Err(format!(
+                "duskrouter.audio.repairName: must be a non-empty callable name with no '/' or whitespace, not reserved and not a named router key, got {raw}"
+            ));
+        }
+    }
     if let Some(chain) = doc.pointer("/duskrouter/audio/repair").filter(|v| !v.is_null()) {
         let Some(arr) = chain.as_array() else {
             return Err(format!("duskrouter.audio.repair: must be array of strings, got {chain}"));
@@ -3186,15 +3220,35 @@ fn validate_duskrouter_inner(
                     }
                 }
             }
-            // Optional custom callable name for the legacy
-            // transcription chain: absent/null is fine; present (even
-            // empty) must be a valid name, so GUI clears by removing
-            // the key.
-            if let Some(raw) = audio.get("transcriptionName") {
+            // Optional custom callable names: absent/null is fine;
+            // present (even empty) must be valid, so the GUI clears
+            // by removing the key. Repair name first so a
+            // transcriptionName/repairName collision is reported
+            // against repairName.
+            if let Some(raw) = audio.get("repairName") {
                 if !raw.is_null()
                     && !raw
                         .as_str()
-                        .is_some_and(|s| valid_audio_callable_name(merged, s))
+                        .is_some_and(|s| valid_repair_callable_name(merged, s))
+                {
+                    return Err(format!(
+                        "duskrouter.audio.repairName: must be a non-empty callable name with no '/' or whitespace, not reserved and not a named router key, got {raw}"
+                    ));
+                }
+            }
+            if let Some(raw) = audio.get("transcriptionName") {
+                if !raw.is_null()
+                    && !raw.as_str().is_some_and(|s| {
+                        valid_audio_callable_name(merged, s)
+                            && !audio
+                                .get("repairName")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .is_some_and(|existing| {
+                                    !existing.is_empty()
+                                        && existing.eq_ignore_ascii_case(s.trim())
+                                })
+                    })
                 {
                     return Err(format!(
                         "duskrouter.audio.transcriptionName: must be a non-empty callable name with no '/' or whitespace, not reserved and not a named router key, got {raw}"
@@ -6424,6 +6478,64 @@ mod tests {
         assert!(!valid_audio_callable_name(&base, "auto"));
         assert!(!valid_audio_callable_name(&colliding, "dictate-lab"));
         assert!(!valid_audio_callable_name(&colliding, "DICTATE-LAB"));
+    }
+
+    #[test]
+    fn audio_repair_name_validation() {
+        fn doc(name: Value) -> Value {
+            json!({
+                "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                    "audio": {"repair": ["custom-gw/fast-repair"],
+                              "repairName": name}}
+            })
+        }
+        fn check(d: &Value) -> Result<(), String> {
+            validate_duskrouter(&build_runtime(&d.to_string()).unwrap())
+        }
+        assert!(check(&doc(json!("dictation-cleanup"))).is_ok(), "{:?}", check(&doc(json!("dictation-cleanup"))));
+        let no_name = json!({
+            "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                "audio": {"repair": ["custom-gw/fast-repair"]}}
+        });
+        assert!(check(&no_name).is_ok());
+        assert!(check(&doc(Value::Null)).is_ok());
+        for bad in [
+            json!("x/y"),
+            json!("a b"),
+            json!(""),
+            json!("   "),
+            json!("auto"),
+            json!("judge"),
+            json!(7),
+        ] {
+            let err = check(&doc(bad.clone())).expect_err("bad repairName rejected");
+            assert!(err.contains("repairName"), "names field: {err} (bad={bad})");
+        }
+        // Router-key collision (case-insensitive) rejected.
+        let colliding = json!({
+            "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                "audio": {"repair": ["custom-gw/fast-repair"],
+                          "repairName": "Dictation-Cleanup"},
+                "routers": {"dictation-cleanup": {"kind": "repair",
+                    "chain": ["custom-gw/fast-repair"]}}}
+        });
+        let err = check(&colliding).expect_err("router-key collision rejected");
+        assert!(err.contains("repairName"), "names field: {err}");
+        // transcriptionName collision (case-insensitive) rejected.
+        let cross = json!({
+            "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                "audio": {"repair": ["custom-gw/fast-repair"],
+                          "transcriptionName": "dictation-local",
+                          "repairName": "DICTATION-LOCAL"}}
+        });
+        let err = check(&cross).expect_err("transcriptionName collision rejected");
+        assert!(err.contains("repairName"), "names field: {err}");
+        // The shared repair predicate agrees.
+        let base = doc(json!("dictation-cleanup"));
+        assert!(valid_repair_callable_name(&base, "dictation-cleanup"));
+        assert!(!valid_repair_callable_name(&cross, "dictation-local"));
+        assert!(!valid_repair_callable_name(&base, "x/y"));
+        assert!(!valid_repair_callable_name(&base, "auto"));
     }
 
     #[test]

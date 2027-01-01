@@ -166,6 +166,65 @@ pub(crate) fn transcription_callable_name(config: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// `/v1/models` row for the callable transcription name (mirrors
+/// `systemone::judge_model_objects`): `None` when
+/// `transcription_callable_name` is empty. Audio-only — it advertises
+/// audio input / transcription output modalities and never claims
+/// text/chat capability; chat routing is unchanged (the name is not
+/// a picker/direct model).
+pub(crate) fn transcription_model_object(config: &Value) -> Option<Value> {
+    let id = transcription_callable_name(config);
+    if id.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "id": id,
+        "object": "model",
+        "created": crate::upstream::now_ms() / 1000,
+        "owned_by": "duskrouter",
+        "provider": "duskrouter",
+        "api": "audio",
+        "audioKind": "transcription",
+        "capabilities": {
+            "inputModalities": ["audio"],
+            "outputModalities": ["transcription"],
+            "modalities": {"input": ["audio"], "output": ["transcription"]},
+            "supportsAudio": true,
+            "audioKind": "transcription",
+        },
+    }))
+}
+
+/// Model objects advertising the custom callable names in
+/// `GET /v1/models` (mirrors `systemone::judge_model_objects`): the
+/// transcription callable name (`transcription_model_object`, api
+/// `"audio"`) and the explicit `repairName` override (api
+/// `"text/repair"`), deduped case-insensitively. Pure over config;
+/// no chain/catalog lookup.
+pub fn callable_model_objects(config: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(obj) = transcription_model_object(config) {
+        if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) {
+            if seen.insert(id.to_ascii_lowercase()) {
+                out.push(obj);
+            }
+        }
+    }
+    let repair_id = crate::repair::repair_callable_name(config);
+    if !repair_id.is_empty() && seen.insert(repair_id.to_ascii_lowercase()) {
+        out.push(json!({
+            "id": repair_id,
+            "object": "model",
+            "created": crate::upstream::now_ms() / 1000,
+            "owned_by": "duskrouter",
+            "api": "text/repair",
+            "provider": "duskrouter",
+        }));
+    }
+    out
+}
+
 pub(crate) fn connection_exists(config: &Value, conn: &str) -> bool {
     config
         .pointer("/duskrouter/connections")
@@ -373,6 +432,24 @@ pub(crate) fn apply_auth(headers: &mut HeaderMap, is_eleven: bool, key: &Option<
 }
 
 fn exhausted_response(errors: &[UpstreamError]) -> Response {
+    // Every candidate 404'd (model unavailable upstream): report that
+    // real cause instead of collapsing into the generic exhausted
+    // 503. Fixed message only — never echo upstream bodies.
+    if !errors.is_empty()
+        && errors
+            .iter()
+            .all(|e| e.class == ErrorClass::ModelUnavailable && e.status == Some(404))
+    {
+        let mut resp = error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_unavailable",
+            "model unavailable",
+        );
+        resp.headers_mut()
+            .insert("x-should-retry", HeaderValue::from_static("false"));
+        return resp;
+    }
     let err = crate::proxy::exhaustion_response(errors, false, false);
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
     let mut resp = error_response(status, err.ty, err.code, &err.message);
@@ -1346,6 +1423,28 @@ mod tests {
         AUDIO_REST.clear(&ka);
         AUDIO_REST.clear(&kb);
         AUDIO_REST.clear(&kc);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resting_model_unavailable_exhaustion_is_503_with_retry_after() {
+        let errors = vec![
+            UpstreamError::new(
+                ErrorClass::ModelUnavailable,
+                "candidate resting after recent failure",
+            ),
+            UpstreamError::new(
+                ErrorClass::ModelUnavailable,
+                "candidate resting after recent failure",
+            ),
+        ];
+        let resp = exhausted_response(&errors);
+        assert_eq!(resp.status(), 503, "resting-only exhaustion must be 503");
+        assert!(
+            resp.headers().get("retry-after").is_some(),
+            "retry-after header expected"
+        );
+        let body: Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(body["error"]["code"], "all_models_unavailable", "body: {body}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
