@@ -1946,6 +1946,9 @@ async fn call_api_route(
         ("POST", _) if path.starts_with("/api/keys/") && path.ends_with("/revoke") => {
             crate::api::revoke_key(st, req).await
         }
+        ("POST", _) if path.starts_with("/api/keys/") && path.ends_with("/rotate") => {
+            crate::api::rotate_virtual_key(st, req).await
+        }
         ("PUT", _) if path.starts_with("/api/keys/") => crate::api::update_key(st, req).await,
         ("POST", "/api/profiles") => crate::api::create_profile(st, req).await,
         ("PUT", _) if path.starts_with("/api/profiles/") => crate::api::update_profile(st, req).await,
@@ -19649,6 +19652,82 @@ async fn keys_revoke_post(backend: State<Shared>, req: Request<Body>) -> Respons
     }
 }
 
+async fn keys_rotate_post(backend: State<Shared>, req: Request<Body>) -> Response {
+    let pc = post_ctx(&backend, req).await;
+    let return_to = validated_return_to(pc.field("return_to")).to_string();
+    if pc.auth.auth_enabled && (!pc.auth.authed || !pc.csrf_valid()) {
+        return gui_error(StatusCode::FORBIDDEN, "This form has expired — reload the page and try again.");
+    }
+    if !backend.session_is_admin(&pc.auth.session_id).await {
+        return gui_error(StatusCode::FORBIDDEN, "Admin access required.");
+    }
+    let id = pc.field("key_id").to_string();
+    if id.is_empty() {
+        return gui_error(StatusCode::BAD_REQUEST, "key id required");
+    }
+    // Show the key's name in the new-key box, not its hashed id; fall
+    // back to the id when the lookup fails or the key is already gone.
+    let display_name = match backend.forward_api(Method::GET, "/api/keys", None, json!({}), pc.cookie.as_deref(), &pc.auth.csrf).await {
+        Ok((status, v)) if (200..300).contains(&status) => v
+            .get("keys")
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|r| vstr(r, "id") == id))
+            .map(|r| vstr(r, "name"))
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| id.clone()),
+        _ => id.clone(),
+    };
+    match backend.forward_api(Method::POST, &format!("/api/keys/{id}/rotate"), None, json!({}), pc.cookie.as_deref(), &pc.auth.csrf).await {
+        Ok((status, v)) if (200..300).contains(&status) => {
+            let plaintext = v.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+            if plaintext.is_empty() {
+                let st = SettingsState { key_error: "Rotation succeeded but returned no key value — copy the key from its menu on the API keys page.".to_string(), return_to: return_to.clone(), ..Default::default() };
+                return if return_to == "/gui/api-keys" {
+                    let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
+                    render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+                } else {
+                    let tpl = build_settings(&backend, &pc.headers, st, false).await;
+                    render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+                };
+            }
+            let new_id = vstr(&v, "id");
+            let new_id = if new_id.is_empty() { id.clone() } else { new_id };
+            let st = SettingsState {
+                new_key: Some((new_id, display_name, plaintext)),
+                return_to: return_to.clone(),
+                ..Default::default()
+            };
+            no_store(if return_to == "/gui/api-keys" {
+                let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
+                render_html(&tpl, StatusCode::OK)
+            } else {
+                let tpl = build_settings(&backend, &pc.headers, st, false).await;
+                render_html(&tpl, StatusCode::OK)
+            })
+        }
+        Ok((status, v)) => {
+            let st = SettingsState { key_error: api_error_message(&v, status), return_to: return_to.clone(), ..Default::default() };
+            if return_to == "/gui/api-keys" {
+                let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
+                render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+            } else {
+                let tpl = build_settings(&backend, &pc.headers, st, false).await;
+                render_html(&tpl, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST))
+            }
+        }
+        Err(e) => {
+            let st = SettingsState { key_error: e.message.clone(), return_to: return_to.clone(), ..Default::default() };
+            if return_to == "/gui/api-keys" {
+                let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
+                render_html(&tpl, e.status())
+            } else {
+                let tpl = build_settings(&backend, &pc.headers, st, false).await;
+                render_html(&tpl, e.status())
+            }
+        }
+    }
+}
+
 /// One row on the admin Users page (never carries a password hash).
 #[derive(Clone)]
 pub struct UserRowView {
@@ -20229,6 +20308,7 @@ pub fn gui_router_with_backend(backend: Arc<dyn GuiBackend>) -> Router {
         .route("/gui/keys", post(keys_create_post))
         .route("/gui/keys/models", post(keys_models_post))
         .route("/gui/keys/revoke", post(keys_revoke_post))
+        .route("/gui/keys/rotate", post(keys_rotate_post))
         .route("/gui/profiles/save", post(profiles_save_post))
         .route("/gui/profiles/delete", post(profiles_delete_post))
         .route("/gui/backup/export", post(backup_export_post))
@@ -30781,6 +30861,63 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(!html.contains(&format!("Confirm deleting key {key_id} below")), "confirm banner must not show the hashed id");
     }
 
+    #[tokio::test]
+    async fn keys_rotate_post_shows_fresh_key_and_revokes_old() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let form_token = create_form_token(&client, &base, &cookie).await;
+        let resp = client
+            .post(format!("{base}/gui/keys"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&form_token={form_token}&name=RotateMe&profile=Chat&return_to=%2Fgui%2Fapi-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "create key for rotate test");
+        let html = resp.text().await.unwrap();
+        let key_id = html
+            .split("name=\"key_id\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(str::to_string)
+            .expect("created key row carries its key_id");
+        let old_body = html
+            .split("sk-dkr-")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').next())
+            .unwrap_or("")
+            .to_string();
+        assert!(!old_body.is_empty(), "extracted old key body");
+        let old_plain = format!("sk-dkr-{old_body}");
+        let resp = client
+            .post(format!("{base}/gui/keys/rotate"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&key_id={key_id}&return_to=%2Fgui%2Fapi-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "rotate renders the new-key box");
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("new-key-box"), "new-key box present after rotate");
+        assert!(html.contains("Key for RotateMe"), "new-key box shows the key name");
+        let new_rest = html.split("id=\"new-key-value\"").nth(1).expect("new-key textarea present");
+        let new_body = new_rest
+            .split("sk-dkr-")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').next())
+            .unwrap_or("")
+            .to_string();
+        assert!(!new_body.is_empty(), "extracted rotated key body");
+        let new_plain = format!("sk-dkr-{new_body}");
+        assert_ne!(new_plain, old_plain, "rotation returns a fresh value");
+        assert!(!html.contains(&old_plain), "old value revoked everywhere on the page");
+    }
+
     #[test]
     fn api_keys_density_css_is_condensed() {
         let app_css = include_str!("../assets/app.css");
@@ -32272,6 +32409,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             ("/gui/keys", format!("_csrf={ucsrf}&name=hacked-key&profile=Chat")),
             ("/gui/keys/models", format!("_csrf={ucsrf}&key_id=x&allowed_models=a")),
             ("/gui/keys/revoke", format!("_csrf={ucsrf}&key_id=x&confirm=1")),
+            ("/gui/keys/rotate", format!("_csrf={ucsrf}&key_id=x")),
         ] {
             let r = client.post(format!("{base}{path}"))
                 .header("cookie", &ucookie)
