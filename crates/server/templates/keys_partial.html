@@ -6,6 +6,9 @@
 </details>
 {% else %}
 <section class="card">
+{% if show_keys_table && show_create_form && is_admin %}
+<p class="keys-create-action"><a class="btn-primary" href="/gui/api-keys/new" title="Create a new API key — shown once">Create API key</a></p>
+{% endif %}
 {% endif %}
   {% if has_key_error %}<p class="field-error" role="alert">{{ key_error }}</p>{% endif %}
   {% if has_new_key %}

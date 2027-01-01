@@ -5060,10 +5060,11 @@ function formatNumThreshold(n) {
         var d = (r && r.data) || {};
         if (out) {
           var answered = r.status < 400 && d.active === true;
-          var parts = [d.isActive ? "Active" : "Not active"];
+          var parts = [answered ? "Active" : "Not active"];
           if (answered) {
             if (d.ms != null) parts.push(d.ms + " ms");
             if (d.tier) parts.push(String(d.tier));
+            if (d.isActive) parts.push("current judge");
           } else {
             parts.push(d.error ? String(d.error) : "No response");
           }

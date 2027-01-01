@@ -1,3 +1,16 @@
+<style>
+/* Decisions page only: table buttons match row text size and line up vertically. */
+#grid-decision td, #grid-decision th { vertical-align: middle; }
+#grid-decision td button, #grid-decision td .btn-secondary, #grid-decision td .btn-icon,
+.judge-test-btn.btn-secondary {
+  box-sizing: border-box; height: auto; min-height: 0; max-height: none;
+  padding: 0.15em 0.55em; font-size: inherit; line-height: 1.3;
+  display: inline-flex; align-items: center; vertical-align: middle;
+}
+@media (pointer: coarse) { .judge-test-btn { min-height: var(--touch-min); } }
+.judge-test-slot { display: inline-flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.judge-test-slot .judge-test-result, .judge-fallback-row .judge-test-result { display: inline; }
+</style>
 <section class="card" id="router-new-card">
 <h2>Decision routers</h2>
 <p class="muted">Each decision router below is callable by its name shown in code. One router at a time can be the active judge; the rest stay callable on their own.</p>
@@ -40,8 +53,8 @@
 {% endfor %}
 <section class="card judge-pick-card" id="judge-pick-card">
 <h2>Judge</h2>
-<p class="judge-status{% if decision_status_label == "" %} judge-status--error{% elif decision_status_label == "Reachable" %} judge-status--ok{% endif %}">{% if decision_status_label != "" %}{{ decision_status_label }} — {% endif %}{{ decision_status_detail }}</p>
-<p class="muted"><strong>{{ decision_active_name }}</strong> via {{ decision_active_provider }} — <code>{{ decision_active_model }}</code> · {{ decision_active_endpoint }}</p>
+<p class="judge-status{% if decision_status_class == "error" %} judge-status--error{% elif decision_status_class == "ok" %} judge-status--ok{% endif %}">{% if decision_status_label != "" %}{{ decision_status_label }} — {% endif %}{{ decision_status_detail }}</p>
+<p class="muted judge-primary-line"><strong>{{ decision_active_name }}</strong> via {{ decision_active_provider }} — <code>{{ decision_active_model }}</code> · {{ decision_active_endpoint }} <span class="judge-test-slot"><button type="button" class="btn-secondary judge-test-btn" data-judge-test data-provider="{{ decision_active_test_provider }}" data-model="{{ decision_active_model }}" aria-label="Test the active judge {{ decision_active_model }}">Test</button> <span class="judge-test-result" data-judge-test-result role="status"></span></span></p>
 <form method="post" action="/gui/models/judge-pick" id="judge-pick-form" data-autosave data-config-revision="{{ decision_config_revision }}">
 <input type="hidden" name="config_revision" value="{{ decision_config_revision }}">
 <p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
@@ -55,6 +68,7 @@
 </label>
 </div>
 <p><input type="hidden" name="judge_zdr_only" value="0"><label class="check-label"><input type="checkbox" name="judge_zdr_only" value="1" data-zdr-only aria-label="ZDR/private only"{% if judge_zdr_only %} checked{% endif %}> ZDR/private only</label></p>
+<p class="muted">ZDR is a filter for which models are listed; it does not change the models inside an auto-router you have already chosen.</p>
 <p class="judge-endpoint-line muted">Endpoint host: {{ judge_endpoint_host }}</p>
 <details class="row-card judge-presets" id="judge-presets-card">
 <summary>Judge wait and jobs</summary>
@@ -95,7 +109,7 @@
 <input type="hidden" name="judge_fallbacks" id="judge-fallbacks-json" value='{{ judge_fallbacks_json }}'>
 <ol class="judge-fallback-list" id="judge-fallback-list">
 {% if judge_fallback_rows.len() == 0 %}<li class="muted judge-fallback-empty">No fallback judges configured.</li>{% endif %}
-{% for f in judge_fallback_rows %}<li class="judge-fallback-row" data-fallback-provider="{{ f.provider }}" data-fallback-model="{{ f.model }}"><span class="judge-fallback-num">{{ loop.index }}.</span> <span class="judge-fallback-label">{{ f.label }}</span> <span class="judge-fallback-model">{{ f.provider }} — {{ f.model }}</span>{% if f.unavailable %} <span class="muted judge-fallback-unavailable">not available until its connection is configured</span>{% endif %} <button type="button" class="btn-icon" data-fallback-move="up" aria-label="Move fallback {{ f.label }} up"{% if f.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-fallback-move="down" aria-label="Move fallback {{ f.label }} down"{% if f.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-fallback-remove aria-label="Remove fallback {{ f.label }}">×</button></li>{% endfor %}
+{% for f in judge_fallback_rows %}<li class="judge-fallback-row" data-fallback-provider="{{ f.provider }}" data-fallback-model="{{ f.model }}"><span class="judge-fallback-num">{{ loop.index }}.</span> <span class="judge-fallback-label">{{ f.label }}</span> <span class="judge-fallback-model">{{ f.provider }} — {{ f.model }}</span>{% if f.unavailable %} <span class="muted judge-fallback-unavailable">not available until its connection is configured</span>{% endif %} <button type="button" class="btn-icon" data-fallback-move="up" aria-label="Move fallback {{ f.label }} up"{% if f.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-fallback-move="down" aria-label="Move fallback {{ f.label }} down"{% if f.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-fallback-remove aria-label="Remove fallback {{ f.label }}">×</button> <button type="button" class="btn-secondary judge-test-btn" data-judge-test data-provider="{{ f.provider }}" data-model="{{ f.model }}" aria-label="Test fallback {{ f.label }}">Test</button> <span class="judge-test-result" data-judge-test-result role="status"></span></li>{% endfor %}
 </ol>
 <p><label>fallback <select id="judge-fallback-add" class="model-select" aria-label="Add judge fallback"><option value="">Choose a judge model…</option>{% for o in judge_fallback_options %}<option value="{{ o.value }}"{% if o.zdr_private %} data-zdr-private="1"{% endif %}>{{ o.label }}</option>{% endfor %}</select></label> <button type="button" class="btn-secondary" id="judge-fallback-add-btn">Add fallback</button></p>
 <p><label>Judge fallback (when judge fails or times out)
@@ -157,7 +171,7 @@
 <tbody>
 {% for r in decision_rows %}
 <tr{% if r.is_active %} class="decision-active-row"{% endif %}>
-<td data-sort="{{ r.model_id }}" title="{{ r.model_id }}"><span class="decision-model-cell"><code>{{ r.model_id }}</code>{% if r.is_active %}<span class="tag-free decision-status-badge">Active</span>{% else %}<span class="decision-status-badge decision-status-off">Not active</span>{% endif %}{% if r.display_name != r.model_id %} <span class="muted">{{ r.display_name }}</span>{% endif %}</span> <button type="button" class="btn-secondary judge-test-btn" data-judge-test data-provider="{{ r.provider_id }}" data-model="{{ r.model_id }}" aria-label="Test judge model {{ r.model_id }}">Test</button> <span class="judge-test-result" data-judge-test-result role="status"></span></td>
+<td data-sort="{{ r.model_id }}" title="{{ r.model_id }}"><span class="decision-model-cell"><code>{{ r.model_id }}</code>{% if r.is_active %}<span class="tag-free decision-status-badge">Active</span>{% else %}<span class="decision-status-badge decision-status-off">Not active</span>{% endif %}{% if r.display_name != r.model_id %} <span class="muted">{{ r.display_name }}</span>{% endif %}</span></td>
 <td>{{ r.provider_label }}</td>
 <td>{{ r.connected_label }}</td>
 <td{% if r.price_label != "—" %} data-sort="{{ r.price_label }}"{% endif %}>{{ r.price_label }}</td>

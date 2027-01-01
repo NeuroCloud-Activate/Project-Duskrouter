@@ -10,16 +10,16 @@
 </div>
 
 {% if tab_agents_active %}
+<h2 class="router-section-title" id="router-picker-label">Router</h2>
 <div class="router-picker-row">
-<label class="muted" for="router-picker">Router</label>
-<select id="router-picker" aria-label="Select router">
+<select id="router-picker" aria-label="Select router" aria-labelledby="router-picker-label">
 {% for t in router_tabs %}<option value="{{ t.href }}"{% if t.selected %} selected{% endif %}>{{ t.name }}{% if t.is_seed %} (starter seed){% endif %}</option>{% endfor %}
 </select>
 </div>
 <noscript><p class="muted">Open router: {% for t in router_tabs %}<a href="{{ t.href }}">{{ t.name }}</a>{% if !loop.last %} · {% endif %}{% endfor %}</p></noscript>
 
 <details class="disclosure" data-row-open="new-router">
-  <summary>New router</summary>
+  <summary class="btn-secondary" title="Create a new named router">New router</summary>
   <form method="post" action="/gui/routers/new" class="inline-form" id="new-router-form">
     <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
     <label>New router name <input name="name" type="text" placeholder="Deep-Work" required></label>
@@ -71,6 +71,7 @@
   <section class="router-section" aria-label="Router tiers">
   <h2 class="router-section-title">Tiers</h2>
   <p><label class="check-label"><input type="checkbox" name="zdr_only" value="1" data-zdr-only aria-label="ZDR/private only"{% if zdr_only %} checked{% endif %}> ZDR/private only</label></p>
+  <p class="muted">ZDR is a filter for which models are listed; it does not change the models inside an auto-router you have already chosen.</p>
   {% for card in tier_cards %}
   <details class="row-card" data-tier="{{ card.tier_key }}" data-row-open="tier:{{ card.tier_key }}"{% if card.force_open %} open data-force-open{% endif %}>
     <summary class="row-summary"><span class="tier-chip tier-{{ card.css }}"><span class="tier-bars" aria-hidden="true"><span class="bar{% if card.css == "simple" || card.css == "medium" || card.css == "complex" || card.css == "reasoning" %} on{% endif %}"></span><span class="bar{% if card.css == "medium" || card.css == "complex" || card.css == "reasoning" %} on{% endif %}"></span><span class="bar{% if card.css == "complex" || card.css == "reasoning" %} on{% endif %}"></span><span class="bar{% if card.css == "reasoning" %} on{% endif %}"></span></span>{{ card.title }}</span><span class="tier-model-list muted">{{ card.model_list }}</span><span class="muted">{{ card.count_label }}</span></summary>

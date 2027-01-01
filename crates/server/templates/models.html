@@ -23,6 +23,16 @@
 {% if model_rows.len() == 0 %}
 <p class="muted">No models match your search.</p>
 {% else %}
+<style>
+/* Issue 6 (Slice D): Models table — centered cells, compact rows,
+   sane model column. Scoped to #grid-models; shared grid CSS and the
+   expanded detail row are untouched. */
+table#grid-models th, table#grid-models td { text-align: center; vertical-align: middle; padding: 1px 6px; line-height: 1.3; }
+table#grid-models td:first-child, table#grid-models th:first-child { text-align: center; }
+#grid-models tbody tr:not(.grid-detail-row) td:first-child, #grid-models thead th:first-child { min-width: 10rem; max-width: 18rem; }
+table#grid-models tbody tr:not(.grid-detail-row) td:first-child code { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#grid-models .row-menu-btn { min-width: 24px; min-height: 24px; padding: 0 2px; }
+</style>
 <div class="grid-wrap" data-grid-scroll tabindex="0">
 <table class="grid" id="grid-models" data-grid>
 <thead><tr>
@@ -36,6 +46,7 @@
 <th data-type="num" data-filter="min">Calls</th>
 <th data-type="num" data-filter="max">API list /1M</th>
 <th data-type="num" data-filter="max">Actual cost</th>
+<th data-type="num" data-filter="max">Avg actual /1M (7d)</th>
 <th data-detail data-type="tags" data-filter="tags">Providers</th>
 <th data-detail data-type="tags" data-filter="tags">Modalities</th>
 <th data-detail data-type="num" data-filter="min">Tokens</th>
@@ -55,6 +66,7 @@
 <td>{% if m.calls_label != "" %}{{ m.calls_label }}{% else %}—{% endif %}</td>
 <td{% if m.list_label != "—" %} data-sort="{{ m.list_sort_label }}"{% endif %}>{% if m.list_label != "—" %}{{ m.list_short_label }}{% else %}—{% endif %}</td>
 <td>{{ m.actual_label }}{% if m.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td>
+<td{% if m.avg7_sort.is_some() %} data-sort="{{ m.avg7_sort.unwrap_or(0.0) }}"{% endif %}>{{ m.avg7_label }}</td>
 <td>{{ m.providers_label }}</td>
 <td>{{ m.caps_label }}</td>
 <td>{% if m.tokens_label != "" %}{{ m.tokens_label }}{% else %}-{% endif %}</td>
@@ -76,6 +88,6 @@
 <li>AA-Omni (AA-Omniscience v1.1: accuracy) and AA-Halluc (hallucination rate, derived as 100 minus the non-hallucination rate published per model) — <a href="https://artificialanalysis.ai/evaluations/omniscience" target="_blank" rel="noopener">AA-Omniscience</a>; data as of {{ scores_as_of }}.</li>
 <li>DeepSWE (pass@1) — <a href="https://deepswe.datacurve.ai/artifacts/v1.1/leaderboard-live.json" target="_blank" rel="noopener">deepswe.datacurve.ai</a>; published subset only, blank means not published.</li>
 </ul>
-<p class="muted">API list /1M is the lowest price across your providers, sorted by input price. Actual cost is the plan-share figure; <span class="est-mark">est.</span> marks estimates. Unknown is shown as —, never $0.</p>
+<p class="muted">API list /1M is the lowest price across your providers, sorted by input price. Actual cost is the plan-share figure; Avg actual /1M (7d) is the average actual cost per 1M tokens over the last 7 days (+ when part of a model&#8217;s usage has no known actual cost); <span class="est-mark">est.</span> marks estimates. Unknown is shown as —, never $0.</p>
 </details>
 {% endblock %}

@@ -6,7 +6,7 @@
 {% for p in providers %}
 {% if !p.is_claude_token %}
 <details class="row-card provider-card provider-details" data-conn="{{ p.id }}" id="provider-{{ p.id }}"{% if p.force_open %} data-force-open="1"{% endif %}{% if p.is_open %} open{% endif %}>
-<summary class="row-summary provider-summary"><span class="row-title"><span class="provider-name">{{ p.display_name }}</span>{% if p.badge_label != "" %}<span class="pill">{{ p.badge_label }}</span>{% endif %}{% if !p.enabled %}<span class="pill">Disabled</span>{% endif %}</span><span class="row-status">{% if !p.enabled %}Disabled · {% endif %}{{ p.ready_label }}{% if p.summary_usage_label != "" %} · {{ p.summary_usage_label }}{% endif %}</span></summary>
+<summary class="row-summary provider-summary"><span class="row-title"><span class="provider-name">{{ p.display_name }}</span><span class="collapse-dots" aria-hidden="true">⋮</span>{% if p.badge_label != "" %}<span class="pill">{{ p.badge_label }}</span>{% endif %}{% if !p.enabled %}<span class="pill">Disabled</span>{% endif %}</span><span class="row-status">{% if !p.enabled %}Disabled · {% endif %}{{ p.ready_label }}{% if p.summary_usage_label != "" %} · {{ p.summary_usage_label }}{% endif %}</span></summary>
   <div class="provider-body" id="provider-body-{{ p.id }}">
   {% if p.is_acp_antigravity %}<p class="bridge-status">{{ p.acp_status }}</p>
   {% if p.acp_ready %}
@@ -47,7 +47,7 @@
   </form>
   <span class="test-result" data-test-result role="status" hidden></span>
   <details class="disclosure replace-key"{% if show_test_result && test_conn_id == p.id %} open{% endif %}>
-    <summary>Replace key</summary>
+    <summary class="btn-secondary" title="Replace this provider's key"><span>Replace key</span><span class="collapse-dots" aria-hidden="true">⋮</span></summary>
     <form method="post" action="/gui/providers/test" class="inline-form">
       <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
       <input type="hidden" name="id" value="{{ p.id }}">
@@ -60,7 +60,7 @@
   </details>
   {% endif %}
   <details class="disclosure" open>
-    <summary>Settings</summary>
+    <summary class="btn-secondary" title="Open provider settings"><span>Settings</span><span class="collapse-dots" aria-hidden="true">⋮</span></summary>
     <form method="post" action="/gui/providers/update" class="provider-settings-form" data-autosave data-autosave-delayed="true" data-config-revision="{{ config_revision_field }}" id="provider-settings-{{ p.id }}">
       <input type="hidden" name="config_revision" value="{{ config_revision_field }}">
       <p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
@@ -110,7 +110,7 @@
 {% endfor %}
 
 <details class="row-card" id="provider-settings">
-<summary class="row-summary"><span class="row-title">Provider settings</span><span class="row-status">{% if long_lived_prompt_cache %}long cache on{% else %}long cache off{% endif %}</span></summary>
+<summary class="row-summary"><span class="row-title">Provider settings<span class="collapse-dots" aria-hidden="true">⋮</span></span><span class="row-status">{% if long_lived_prompt_cache %}long cache on{% else %}long cache off{% endif %}</span></summary>
 <div class="row-body">
 <h2>Sharing and prompt cache</h2>
 <p class="muted"><strong>Load sharing</strong>: {% if dw_sharing_on %}on{% else %}off{% endif %} &mdash; {{ dw_checked_count }} of {{ dw_provider_count }} providers auto-grouped. Sharing applies to every provider checked under Auto-group on the <a href="/gui/dynamic-weighting">Dynamic Weighting</a> page, not just OpenCode Go.</p>

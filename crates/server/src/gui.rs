@@ -3123,7 +3123,30 @@ fn stored_router_number(doc: &Value, key: &str, json_key: &str, default: f64) ->
 /// blank/custom sentinels. `allow_blank` adds the blank sentinel.
 pub fn picker_options(rows: &[Value], current: &str, allow_blank: bool) -> Vec<ModelOptionView> {
     let cur_owned = normalize_picker_current(current.trim(), rows);
-    let cur = cur_owned.as_str();
+    picker_options_with_current(rows, &cur_owned, allow_blank)
+}
+
+/// Per-cell picker options for one tier. Distinct stored refs that normalize
+/// to the same picker key (e.g. `hy4.1-flash` / `hy4-flash` alias, or two
+/// providers of one grouped model) keep their raw base so a save never
+/// collapses them into duplicate model refs. A lone cell still normalizes.
+pub fn tier_cell_model_options(rows: &[Value], ref_bases: &[String]) -> Vec<Vec<ModelOptionView>> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for base in ref_bases {
+        *counts.entry(normalize_picker_current(base, rows)).or_insert(0) += 1;
+    }
+    ref_bases
+        .iter()
+        .map(|base| {
+            let norm = normalize_picker_current(base, rows);
+            let current = if counts.get(&norm).copied().unwrap_or(0) > 1 { base.as_str() } else { norm.as_str() };
+            picker_options_with_current(rows, current, false)
+        })
+        .collect()
+}
+
+fn picker_options_with_current(rows: &[Value], current: &str, allow_blank: bool) -> Vec<ModelOptionView> {
+    let cur = current.trim();
     let mut out: Vec<ModelOptionView> = Vec::new();
     let mut add = |value: &str, label: &str, kind: &str, zdr_private: bool| {
         if out.iter().any(|o| o.value == value) { return; }
@@ -3818,6 +3841,11 @@ pub struct ModelListView {
     pub ctx_sort: Option<i64>,
     pub calls_sort: Option<i64>,
     pub actual_sort: Option<f64>,
+    /// Slice D (#6): average actual price per 1M tokens over the
+    /// last 7 days ("—" / None when no priced usage in that window),
+    /// attached by `attach_models_avg7`.
+    pub avg7_label: String,
+    pub avg7_sort: Option<f64>,
     pub last_used_sort: Option<i64>,
     /// Menu state for the per-model ⋮ Advertise toggle: explicit
     /// `advertisedModels[row_key]` override wins, else every
@@ -4074,6 +4102,7 @@ pub const MODEL_SORT_COLUMNS: &[(&str, &str)] = &[
     ("caps", "Modalities"),
     ("calls", "Calls"),
     ("actual", "Actual cost"),
+    ("avg7", "Avg actual /1M (7d)"),
 ];
 
 /// Row identity for a catalog/synthetic member in `build_model_list_full`:
@@ -4106,6 +4135,57 @@ fn attach_usage_details(
         if let Some(v) = by_row_key.remove(&row.row_key) {
             row.has_usage_details = !v.is_empty();
             row.usage_details = v;
+        }
+    }
+}
+
+/// Slice D (#6): average actual price per 1M tokens over the last
+/// 7 days for each row, joined from the 7d analytics summary on the
+/// exact member (group member, or the row's own member when
+/// ungrouped) — the same join `build_model_list_full` uses for
+/// Calls/Actual. Unknown (no priced usage in the window) stays "—",
+/// never $0; a member with calls but no known actual cost marks the
+/// figure partial ("+"), mirroring the Actual cost column.
+fn attach_models_avg7(rows: &mut [ModelListView], summary7: &Value) {
+    let Some(by_model) = summary7.get("by_model").and_then(Value::as_array) else { return; };
+    for row in rows.iter_mut() {
+        let member_set: std::collections::HashSet<(String, String)> = row
+            .members
+            .iter()
+            .filter(|m| m.in_group)
+            .filter_map(|m| {
+                let (c, mo) = m.label.split_once('/')?;
+                let c = c.trim().to_ascii_lowercase();
+                let mo = mo.trim().to_string();
+                if c.is_empty() || mo.is_empty() { None } else { Some((c, mo)) }
+            })
+            .collect();
+        if member_set.is_empty() { continue; }
+        let mut actual: Option<f64> = None;
+        let mut tokens: i64 = 0;
+        let mut partial = false;
+        for b in by_model {
+            let k = vstr(b, "key");
+            let Some((uconn, umodel)) = k.split_once('/') else { continue; };
+            let pair = (uconn.trim().to_ascii_lowercase(), umodel.trim().to_string());
+            if pair.0.is_empty() || pair.1.is_empty() || !member_set.contains(&pair) { continue; }
+            match b.get("actual_usd").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+                Some(a) => {
+                    actual = Some(actual.unwrap_or(0.0) + a);
+                    tokens += b.get("tokens_in").and_then(Value::as_i64).unwrap_or(0)
+                        + b.get("tokens_out").and_then(Value::as_i64).unwrap_or(0);
+                }
+                None => {
+                    if b.get("requests").and_then(Value::as_i64).unwrap_or(0) > 0 { partial = true; }
+                }
+            }
+        }
+        if let (Some(a), true) = (actual, tokens > 0) {
+            let per1m = a / tokens as f64 * 1_000_000.0;
+            if per1m.is_finite() && per1m >= 0.0 {
+                row.avg7_sort = Some(per1m);
+                row.avg7_label = if partial { format!("{}+", money2_opt(Some(per1m))) } else { money2_opt(Some(per1m)) };
+            }
         }
     }
 }
@@ -4416,6 +4496,8 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
             ctx_sort: v.get("contextWindow").and_then(Value::as_i64).filter(|n| *n > 0),
             calls_sort: None,
             actual_sort: None,
+            avg7_label: "—".to_string(),
+            avg7_sort: None,
             last_used_sort: None,
             advertised: true,
             ctx_label: ctx_fmt(v.get("contextWindow").and_then(Value::as_i64)),
@@ -4485,6 +4567,8 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
                             ctx_sort: None,
                     calls_sort: None,
                     actual_sort: None,
+                    avg7_label: "—".to_string(),
+                    avg7_sort: None,
                     last_used_sort: None,
                     advertised: true,
                     ctx_label: String::new(),
@@ -4678,6 +4762,7 @@ pub fn build_model_list_full(raw: &[Value], providers: &[Value], conn_names: &BT
         "ctx" => out.sort_by(|a, b| cmp_blanks_last_f64(a.ctx_sort.map(|n| n as f64), b.ctx_sort.map(|n| n as f64), desc).then_with(|| by_name(a, b))),
         "calls" => out.sort_by(|a, b| cmp_blanks_last_f64(a.calls_sort.map(|n| n as f64), b.calls_sort.map(|n| n as f64), desc).then_with(|| by_name(a, b))),
         "actual" => out.sort_by(|a, b| cmp_blanks_last_f64(a.actual_sort, b.actual_sort, desc).then_with(|| by_name(a, b))),
+        "avg7" => out.sort_by(|a, b| cmp_blanks_last_f64(a.avg7_sort, b.avg7_sort, desc).then_with(|| by_name(a, b))),
         "lastused" => out.sort_by(|a, b| cmp_blanks_last_f64(a.last_used_sort.map(|n| n as f64), b.last_used_sort.map(|n| n as f64), desc).then_with(|| by_name(a, b))),
         _ => out.sort_by(|a, b| cmp_blanks_last_f64(if a.has_aa { Some(a.aa_sort) } else { None }, if b.has_aa { Some(b.aa_sort) } else { None }, desc).then_with(|| by_name(a, b))),
     }
@@ -5334,7 +5419,13 @@ pub struct RoutersDecisionsTemplate {
     pub decision_active_name: String,
     pub decision_active_provider: String,
     pub decision_active_endpoint: String,
+    /// Token the judge-test route expects for the active judge
+    /// ("openrouter" or "local-judge").
+    pub decision_active_test_provider: String,
     pub decision_status_label: String,
+    /// `ok` / `error` / empty — explicit so the card never styles
+    /// unknown, disabled or unconfigured judge state as an error.
+    pub decision_status_class: String,
     pub decision_status_detail: String,
     pub decision_rows: Vec<DecisionRowView>,
     pub decision_fetched_note: String,
@@ -11262,6 +11353,32 @@ fn apply_preview_op(draft: &mut DraftState, op: &str) -> bool {
 }
 
 #[cfg(test)]
+mod lan_url_env_tests {
+    use super::*;
+
+    #[test]
+    fn server_lan_base_url_honors_duskrouter_lan_url_env() {
+        let prev = std::env::var(LAN_URL_ENV).ok();
+        unsafe { std::env::set_var(LAN_URL_ENV, " http://192.168.1.63:4141/ ") };
+        let cfg = json!({"duskrouter": {"port": 4141, "lanUrl": "http://10.0.0.9:4141"}});
+        let got = server_lan_base_url(&cfg);
+        match prev {
+            Some(v) => unsafe { std::env::set_var(LAN_URL_ENV, v) },
+            None => unsafe { std::env::remove_var(LAN_URL_ENV) },
+        }
+        assert_eq!(got, "http://192.168.1.63:4141");
+        assert_eq!(
+            mcp_snippet_json(&got).pointer("/mcpServers/duskrouter/url").and_then(Value::as_str),
+            Some("http://192.168.1.63:4141/mcp")
+        );
+        assert_eq!(
+            opencode_snippet_json(&cfg, &got).pointer("/providers/duskrouter/options/baseURL").and_then(Value::as_str),
+            Some("http://192.168.1.63:4141/v1")
+        );
+    }
+}
+
+#[cfg(test)]
 mod gui_enabled_ctx_tests {
     use super::*;
 
@@ -11990,12 +12107,19 @@ async fn build_routers(
         &config, &catalog_rows, &allowances, &conn_names, &preview_router, &preview_actuals,
     ));
     for card in &mut tpl.tier_cards {
+        let bases: Vec<String> = card
+            .lines
+            .iter()
+            .flat_map(|line| line.cells.iter())
+            .map(|cell| cell.ref_str.split('#').next().unwrap_or(&cell.ref_str).to_string())
+            .collect();
+        let mut cell_options = tier_cell_model_options(&picker_rows, &bases).into_iter();
         for line in &mut card.lines {
             line.blank_options = picker_options(&picker_rows, "", false);
             line.blank_effort_options = effort_options("", &[]);
             for cell in &mut line.cells {
                 let base = cell.ref_str.split('#').next().unwrap_or(&cell.ref_str);
-                cell.model_options = picker_options(&picker_rows, &normalize_picker_current(base, &picker_rows), false);
+                cell.model_options = cell_options.next().unwrap_or_default();
                 let variants = effort_variants.get(base).cloned().unwrap_or_default();
                 cell.effort_options = effort_options(&cell.effort, &variants);
             }
@@ -12247,8 +12371,11 @@ fn build_router_save_doc_with_catalog(config: &Value, key: &str, pc: &PostCtx, r
                     }
                 }
                 if cell.provider.is_empty() && !cell.model.is_empty() {
-                    let key_known = crate::grouping::grouped_key_set(config, &save_by_conn).contains(&cell.model)
-                        || crate::grouping::grouped_members(config, &save_by_conn, &cell.model).is_some_and(|m| !m.is_empty());
+                    // Match on the normalized key so a bare alias of a known
+                    // grouped model (hy4.1-flash -> hy4-flash) stays valid.
+                    let norm = crate::config_store::normalized_model_key(&cell.model);
+                    let key_known = crate::grouping::grouped_key_set(config, &save_by_conn).contains(&norm)
+                        || crate::grouping::grouped_members(config, &save_by_conn, &norm).is_some_and(|m| !m.is_empty());
                     if !key_known {
                         return Err(format!(
                             "line.{tier}: model ref {:?} needs a provider (expected provider/model[#variant])",
@@ -15274,6 +15401,14 @@ async fn build_models(
     let summary = backend.analytics_summary("all").await;
     let audio_refs = audio_chain_refs(&config);
     let mut model_rows = build_model_list_full(&raw_cat, &providers, &conn_names, q, &sort, &dir_string, Some(&summary), &audio_refs, conn_filter, true, Some(&config));
+    // Slice D (#6): last-7-days average actual price per 1M tokens.
+    // Joined after the list sort above, so an avg7 sort re-orders now
+    // that the values exist (blanks last, name tiebreak).
+    let summary7 = backend.analytics_summary("7d").await;
+    attach_models_avg7(&mut model_rows, &summary7);
+    if sort.as_str() == "avg7" {
+        model_rows.sort_by(|a, b| cmp_blanks_last_f64(a.avg7_sort, b.avg7_sort, desc).then_with(|| a.model.to_ascii_lowercase().cmp(&b.model.to_ascii_lowercase())));
+    }
     {
         let details = backend.usage_details().await;
         let (_detail_groups, detail_group_of) = model_list_groups(Some(&config), &raw_cat, &providers, conn_filter);
@@ -15484,6 +15619,54 @@ mod lane_models_tests {
         assert!(!m2.in_group, "unticked folded copy is marked not grouped");
         assert!(r2.members.iter().find(|m| m.label == "opencode-go/deepseek-v4.1-flash").unwrap().in_group);
         assert!(!r2.free_first, "unticked free copy does not claim Free first");
+    }
+
+    #[test]
+    fn models_avg7_attach_averages_actual_per_1m_over_last_7_days() {
+        // Slice D (#6): the 7-day average actual price joins on the
+        // exact member (grouped rows sum their in-group members),
+        // never another org/model sharing the tail; unknown in the
+        // window stays "—" and a member with calls but no known
+        // actual cost marks the figure partial ("+").
+        let providers = providers_two();
+        let conn_names = conn_names_map(&providers);
+        let raw = vec![
+            json!({"conn": "100millionseek", "model": "deepseek-v4.1-flash-free", "eligible": true,
+                   "inputPerM": 0.0, "outputPerM": 0.0}),
+            json!({"conn": "opencode-go", "model": "deepseek-v4.1-flash", "eligible": true,
+                   "inputPerM": 0.15, "outputPerM": 0.60}),
+            json!({"conn": "opencode-go", "model": "quiet-model", "eligible": true,
+                   "inputPerM": 1.0, "outputPerM": 2.0}),
+        ];
+        let doc = json!({"duskrouter": {"connections": {
+            "100millionseek": {"type": "custom"},
+            "opencode-go": {"type": "opencode-go", "plan": "go"},
+        }, "dynamicWeighting": {"autoGroupProviders": ["100millionseek", "opencode-go"]}}});
+        let mut rows = build_model_list_full(&raw, &providers, &conn_names, "", "name", "asc", None, &[], "", true, Some(&doc));
+        assert_eq!(rows.len(), 2, "free + paid copies fold into one grouped row, quiet-model stays its own");
+        let sum7 = json!({"by_model": [
+            // Go member: $0.60 over 200k tokens in the last 7 days.
+            {"key": "opencode-go/deepseek-v4.1-flash", "requests": 4,
+             "tokens_in": 150000, "tokens_out": 50000, "actual_usd": 0.60},
+            // Free member called in 7d but no known actual cost.
+            {"key": "100millionseek/deepseek-v4.1-flash-free", "requests": 1,
+             "tokens_in": 1000, "tokens_out": 0},
+            // Same tail on an unrelated model must never join this row.
+            {"key": "100millionseek/deepseek-v4.1-flash-free-other", "requests": 9,
+             "tokens_in": 900000, "tokens_out": 0, "actual_usd": 9.0},
+            // quiet-model has calls in 7d but no known actual cost.
+            {"key": "opencode-go/quiet-model", "requests": 2,
+             "tokens_in": 1000, "tokens_out": 500},
+        ]});
+        attach_models_avg7(&mut rows, &sum7);
+        let grouped = rows.iter().find(|r| r.model == "deepseek-v4.1-flash").expect("grouped row");
+        // Known member alone: 0.60 / 200k tokens * 1M = $3.00, partial
+        // because the free member was called with no known actual.
+        assert_eq!(grouped.avg7_sort, Some(3.0), "avg actual per 1M (7d): {:?}", grouped.avg7_sort);
+        assert_eq!(grouped.avg7_label, "$3.00+", "avg7 partial label: {}", grouped.avg7_label);
+        let quiet = rows.iter().find(|r| r.model == "quiet-model").expect("quiet row");
+        assert_eq!(quiet.avg7_sort, None, "no known actual in 7d stays blank");
+        assert_eq!(quiet.avg7_label, "—", "unknown avg7 never reads $0: {}", quiet.avg7_label);
     }
 }
 
@@ -15703,29 +15886,47 @@ async fn build_routers_decisions(
             let p95 = status.get("p95Ms").and_then(Value::as_f64);
             let last_err = status.get("lastError").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let fallback_prefix = judge_fallback_status_prefix(&status);
-            let (status_label, status_detail) = match reachable {
-                Some(true) => {
-                    let mut d = String::new();
-                    if let Some(m) = median.filter(|x| x.is_finite()) {
-                        d.push_str(&format!("median {m:.0} ms"));
+            let jev_enabled = config
+                .pointer("/duskrouter/jevEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let judge_configured = !data.active.model.trim().is_empty()
+                && !data.active.endpoint_url.trim().is_empty();
+            let (status_label, status_detail) = if !jev_enabled {
+                (
+                    "Judge disabled".to_string(),
+                    "The judge is turned off; routing uses the fallback tier.".to_string(),
+                )
+            } else if !judge_configured {
+                (
+                    "Not configured".to_string(),
+                    "Pick a judge model below to turn the judge on.".to_string(),
+                )
+            } else {
+                match reachable {
+                    Some(true) => {
+                        let mut d = String::new();
+                        if let Some(m) = median.filter(|x| x.is_finite()) {
+                            d.push_str(&format!("median {m:.0} ms"));
+                        }
+                        if let Some(p) = p95.filter(|x| x.is_finite()) {
+                            if !d.is_empty() { d.push_str(" · "); }
+                            d.push_str(&format!("p95 {p:.0} ms"));
+                        }
+                        if d.is_empty() { d = "responding".to_string(); }
+                        if !fallback_prefix.is_empty() && d != "responding" {
+                            d = format!("{fallback_prefix} \u{00b7} {d}");
+                        } else if !fallback_prefix.is_empty() && d == "responding" {
+                            d = fallback_prefix.clone();
+                        }
+                        ("Reachable".to_string(), d)
                     }
-                    if let Some(p) = p95.filter(|x| x.is_finite()) {
-                        if !d.is_empty() { d.push_str(" · "); }
-                        d.push_str(&format!("p95 {p:.0} ms"));
+                    Some(false) => {
+                        let d = if last_err.is_empty() { "The judge is not responding.".to_string() } else { format!("The judge is not responding. Last error: {last_err}") };
+                        ("Unreachable".to_string(), d)
                     }
-                    if d.is_empty() { d = "responding".to_string(); }
-                    if !fallback_prefix.is_empty() && d != "responding" {
-                        d = format!("{fallback_prefix} \u{00b7} {d}");
-                    } else if !fallback_prefix.is_empty() && d == "responding" {
-                        d = fallback_prefix.clone();
-                    }
-                    ("Reachable".to_string(), d)
+                    None => ("Status unknown".to_string(), "No judge timing measurements yet. Test a model below to check it.".to_string()),
                 }
-                Some(false) => {
-                    let d = if last_err.is_empty() { "The judge is not responding.".to_string() } else { format!("The judge is not responding. Last error: {last_err}") };
-                    (String::new(), d)
-                }
-                None => ("Status unknown".to_string(), "No judge timing measurements yet.".to_string()),
             };
             // Host:port only on the page (never full URL/path/query/userinfo):
             // prefer the status host, else derive host:port from the configured
@@ -15947,6 +16148,16 @@ async fn build_routers_decisions(
     // Slice N2 named decision-router cards: key order; chain refs
     // grouped-only (bare grouped key or conn/model from the same
     // decision catalog the judge picker reads).
+    let decision_status_class = match decision_status_label.as_str() {
+        "Reachable" => "ok",
+        "Unreachable" => "error",
+        _ => "",
+    }.to_string();
+    let decision_active_test_provider = if decision_active_provider == "OpenRouter" {
+        "openrouter"
+    } else {
+        "local-judge"
+    }.to_string();
     let decision_chain_options = |own_refs: &[String]| -> Vec<JudgePickOptionView> {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out: Vec<JudgePickOptionView> = Vec::new();
@@ -16050,7 +16261,9 @@ async fn build_routers_decisions(
         decision_active_name,
         decision_active_provider,
         decision_active_endpoint,
+        decision_active_test_provider,
         decision_status_label,
+        decision_status_class,
         decision_status_detail,
         decision_rows,
         decision_fetched_note,
@@ -17308,8 +17521,14 @@ fn activity_range_bounds(range: &str, from: &str, to: &str, now_ms: i64) -> (Opt
     };
     let mut from_ms = span.map(|s| now_ms - s);
     let mut to_ms: Option<i64> = None;
-    if let Some(f) = parse_activity_instant_ms(from, false) { from_ms = Some(f); }
-    if let Some(t) = parse_activity_instant_ms(to, true) { to_ms = Some(t); }
+    let parsed_from = parse_activity_instant_ms(from, false);
+    if let Some(f) = parsed_from { from_ms = Some(f); }
+    if let Some(t) = parse_activity_instant_ms(to, true) {
+        to_ms = Some(t);
+        // A "to" date older than the relative preset would make from > to
+        // (silently empty); drop the relative start so history up to it shows.
+        if parsed_from.is_none() && from_ms.is_some_and(|f| f > t) { from_ms = None; }
+    }
     (from_ms, to_ms, norm.to_string())
 }
 
@@ -20221,6 +20440,104 @@ mod tests {
         let r1 = state.config_value()["auto"]["routers"]["r1"].clone();
         assert_eq!(r1["shareGroups"]["SIMPLE"], json!([["prov/m#max", "otherman/m#max"]]),
             "grouped line written as share group: {r1}");
+    }
+
+    // Issue 8: distinct stored refs that normalize to one grouped picker key
+    // (here the hy4.1-flash -> hy4-flash alias) must not collapse to the same
+    // submitted value; deleting another model in the tier must still save.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_a_model_with_alias_refs_in_tier_saves() {
+        let mut fake = decision_fake("http://127.0.0.1:9/v1/systemone");
+        {
+            let arc = std::sync::Arc::get_mut(&mut fake).expect("fresh fake");
+            arc.catalog_rows = vec![
+                json!({"conn": "opencode-go", "model": "muse-ember-1.1", "eligible": true, "api": "chat-completions"}),
+                json!({"conn": "opencode-go", "model": "hy4.1-flash", "eligible": true, "api": "chat-completions"}),
+                json!({"conn": "opencode-go", "model": "kimi-k3.2-flash", "eligible": true, "api": "chat-completions"}),
+                json!({"conn": "opencode", "model": "muse-ember-1.1", "eligible": true, "api": "chat-completions"}),
+                json!({"conn": "opencode", "model": "hy4-flash", "eligible": true, "api": "chat-completions"}),
+                json!({"conn": "opendesign", "model": "muse-ember-1.1", "eligible": true, "api": "chat-completions"}),
+            ];
+            arc.providers = vec![
+                json!({"id": "opencode-go", "name": "OpenCode Go", "type": "opencode-go", "configured": true}),
+                json!({"id": "opencode", "name": "OpenCode Zen", "type": "opencode-go", "configured": true}),
+                json!({"id": "opendesign", "name": "OpenDesign", "type": "opendesign", "configured": true}),
+            ];
+        }
+        *fake.config.lock().unwrap() = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": {
+                    "opencode-go": {"type": "opencode-go"},
+                    "opencode": {"type": "opencode-go"},
+                    "opendesign": {"type": "opendesign", "plan": "od-go"}
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": ["opencode-go", "opencode", "opendesign"]}
+            },
+            "auto": {"mode": "shadow", "routers": {"r1": {
+                "name": "R1", "mode": "shadow",
+                "tiers": {
+                    "SIMPLE": ["muse-ember-1.1", "hy4-flash#max", "hy4.1-flash#max", "kimi-k3.2-flash"],
+                    "MEDIUM": ["muse-ember-1.1"]
+                }
+            }}}
+        });
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?router=r1")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "routers page renders");
+        let html = resp.text().await.unwrap();
+        let selected = |row: usize| -> String {
+            let needle = format!("name=\"line.SIMPLE.{row}\"");
+            let at = html.find(&needle).unwrap_or_else(|| panic!("line.SIMPLE.{row} select rendered"));
+            let seg = &html[at..];
+            let end = seg.find("</select>").expect("select end");
+            let opts = &seg[..end];
+            let mut cursor = 0;
+            while let Some(pos) = opts[cursor..].find("<option") {
+                let start = cursor + pos;
+                let tag_end = start + opts[start..].find('>').unwrap() + 1;
+                let tag = &opts[start..tag_end];
+                if tag.contains(" selected") {
+                    let vstart = tag.find("value=\"").expect("value attr") + 7;
+                    let vend = tag[vstart..].find('"').unwrap() + vstart;
+                    return tag[vstart..vend].to_string();
+                }
+                cursor = tag_end;
+            }
+            panic!("no selected option for line.SIMPLE.{row}");
+        };
+        let vals: Vec<String> = (0..4).map(selected).collect();
+        assert_eq!(vals[1], "hy4-flash", "stored hy4-flash ref renders: {vals:?}");
+        assert_eq!(vals[2], "hy4.1-flash", "alias hy4.1-flash must not collapse onto hy4-flash: {vals:?}");
+
+        // Delete the kimi line (row 3): the rest of the tier posts its rendered
+        // values. Before the fix rows 1+2 both posted hy4-flash#max and the
+        // save failed with `duplicate model ref "hy4-flash#max" in one tier`.
+        let enc = |s: &str| url_encode(s);
+        let rev = gui_config_revision(&fake.config.lock().unwrap().clone());
+        let mut body = format!(
+            "_csrf=&router_key=r1&mode=shadow&rule=choice&name=R1&conn_form_present=1&config_revision={rev}&op=remove:SIMPLE:3"
+        );
+        for (i, v) in vals.iter().enumerate().take(3) {
+            body.push_str(&format!("&line.SIMPLE.{i}={}", enc(v)));
+        }
+        body.push_str("&effort_SIMPLE_1_0=max&effort_SIMPLE_2_0=max");
+        let resp = client.post(format!("{base}/gui/routers/save"))
+            .header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send().await.unwrap();
+        let status = resp.status().as_u16();
+        let txt = resp.text().await.unwrap();
+        assert_eq!(status, 200, "delete must save without duplicate error: {txt}");
+        let saved = fake.saved.lock().unwrap().clone().expect("saved doc");
+        assert_eq!(
+            saved.pointer("/auto/routers/r1/tiers/SIMPLE").cloned(),
+            Some(json!(["muse-ember-1.1", "hy4-flash#max", "hy4.1-flash#max"])),
+            "deleted model gone, alias pair preserved: {saved}"
+        );
     }
 
     #[tokio::test]
@@ -26711,11 +27028,23 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(savings_all_time_note("7d", Some(ts)), "", "bounded ranges show no note");
         assert_eq!(savings_all_time_note("all", None), "", "no data start shows no note");
         // New slim format: no seconds, no YYYY- prefix; year only
-        // when not the current year.
-        let cur = savings_all_time_note("all", Some(1_798_300_000_000));
-        assert_eq!(cur, "Since Dec 26, 10:46 AM EST (oldest kept record)", "current-year note drops seconds/year: {cur}");
-        let old = savings_all_time_note("all", Some(1_749_904_000_000));
-        assert_eq!(old, "Since Jun 14 2025, 8:26 AM EDT (oldest kept record)", "past-year note keeps year: {old}");
+        // when not the current year. Date-relative so it never
+        // time-bombs at a year boundary.
+        let tz: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let now_year = chrono::Utc::now().with_timezone(&tz).format("%Y").to_string();
+        let now_ms = chrono::Utc::now().with_timezone(&tz).timestamp_millis();
+        let cur = savings_all_time_note("all", Some(now_ms));
+        assert!(!cur.contains(&now_year), "current-year note drops the year: {cur}");
+        let old_year = now_year.parse::<i32>().unwrap() - 2;
+        let old_ms = chrono::NaiveDate::from_ymd_opt(old_year, 6, 15)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(tz)
+            .unwrap()
+            .timestamp_millis();
+        let old = savings_all_time_note("all", Some(old_ms));
+        assert!(old.contains(&old_year.to_string()), "past-year note keeps the year: {old}");
     }
 
     #[test]
@@ -30361,7 +30690,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
     #[test]
     fn models_columns_are_grid_contract_with_deepswe() {
         let keys: Vec<&str> = MODEL_SORT_COLUMNS.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, vec!["name", "aa", "tb", "ctx", "omni", "hall", "swe", "caps", "calls", "actual"], "collapsed grid columns in order (caps is the detail column)");
+        assert_eq!(keys, vec!["name", "aa", "tb", "ctx", "omni", "hall", "swe", "caps", "calls", "actual", "avg7"], "collapsed grid columns in order (caps is the detail column)");
         assert!(keys.contains(&"swe"), "DeepSWE sort key present");
         let labels: Vec<&str> = MODEL_SORT_COLUMNS.iter().map(|(_, l)| *l).collect();
         assert!(labels.contains(&"AA-Omni") && labels.contains(&"AA-Halluc"), "renamed columns: {labels:?}");
@@ -30370,7 +30699,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(tpl.contains("id=\"grid-models\""), "grid id");
         assert!(tpl.contains("data-grid"), "grid marker");
         assert!(tpl.contains("class=\"grid-wrap\""), "grid wrap");
-        for needle in ["AA-Omni", "AA-Halluc", "DeepSWE", "API list", "Actual cost", "About these scores", "<noscript"] {
+        for needle in ["AA-Omni", "AA-Halluc", "DeepSWE", "API list", "Actual cost", "Avg actual", "About these scores", "<noscript"] {
             assert!(tpl.contains(needle), "models grid missing {needle}");
         }
         assert!(tpl.contains("DeepSWE"), "DeepSWE column on screen");
@@ -31653,7 +31982,11 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let (_dir, state) = authed_state();
         let store = state.auth_service().unwrap().store().clone();
         let now = crate::keys::now_ms();
-        for (id, ts) in [("range-recent", now - 3_600_000), ("range-old", now - 10 * 86_400_000)] {
+        for (id, ts) in [
+            ("range-recent", now - 3_600_000),
+            ("range-mid", now - 5 * 86_400_000),
+            ("range-old", now - 10 * 86_400_000),
+        ] {
             store.record_decision(crate::store::DecisionRow {
                 ts_ms: ts,
                 request_id: id.to_string(),
@@ -31674,9 +32007,19 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let html = client.get(format!("{base}/gui/activity"))
             .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
         assert!(html.contains("range-recent-model"), "last 24h includes recent row");
+        assert!(!html.contains("range-mid-model"), "default 24h excludes 5-day-old row");
         assert!(!html.contains("range-old-model"), "default 24h excludes 10-day-old row");
         assert!(html.contains("range=24h") && html.contains("export.csv?tier="), "range threaded into links");
         assert!(html.contains("Last 24 hours") && html.contains("All history"), "range options rendered");
+        let week = client.get(format!("{base}/gui/activity?range=7d"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(week.contains("range-mid-model") && !week.contains("range-old-model"), "7d filters to the last week");
+        let old_from = (now - 11 * 86_400_000).to_string();
+        let old_to = (now - 9 * 86_400_000).to_string();
+        let ranged = client.get(format!("{base}/gui/activity?range=24h&from={old_from}&to={old_to}"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(ranged.contains("range-old-model") && !ranged.contains("range-mid-model") && !ranged.contains("range-recent-model"),
+            "explicit from/to override the preset and filter server-side");
         let all = client.get(format!("{base}/gui/activity?range=all"))
             .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
         assert!(all.contains("range-old-model"), "range=all restores older rows");
@@ -31687,9 +32030,27 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let bounds = activity_range_bounds("7d", "", "", now);
         assert_eq!(bounds.2, "7d");
         assert_eq!(bounds.0, Some(now - 7 * 86_400_000));
+        let (df, dt, dn) = activity_range_bounds("", "", "", now);
+        assert_eq!((df, dt, dn.as_str()), (Some(now - 86_400_000), None, "24h"), "empty range defaults to last 24h");
+        let (bf, _, bn) = activity_range_bounds("bogus", "", "", now);
+        assert_eq!((bf, bn.as_str()), (Some(now - 86_400_000), "24h"), "unknown range falls back to 24h");
+        let (m30, m30t, n30) = activity_range_bounds("30D", "", "", now);
+        assert_eq!((m30, m30t, n30.as_str()), (Some(now - 30 * 86_400_000), None, "30d"));
+        let (af, at, an) = activity_range_bounds("all", "", "", now);
+        assert_eq!((af, at, an.as_str()), (None, None, "all"));
+        let old_to = (now - 10 * 86_400_000).to_string();
+        let (tf, tt, _) = activity_range_bounds("24h", "", &old_to, now);
+        assert_eq!((tf, tt), (None, Some(now - 10 * 86_400_000)), "to-only older than preset keeps history up to it");
+        let near_to = (now - 2 * 86_400_000).to_string();
+        assert_eq!(activity_range_bounds("7d", "", &near_to, now).0, Some(now - 7 * 86_400_000),
+            "to-only inside the preset keeps the preset start");
         let from = parse_activity_instant_ms("2026-01-02", false).unwrap();
         let to = parse_activity_instant_ms("2026-01-02", true).unwrap();
         assert_eq!(to - from, 86_400_000 - 1, "date bounds cover one ET day");
+        let ef = (now - 8 * 86_400_000).to_string();
+        let et = (now - 6 * 86_400_000).to_string();
+        let (ff, ft, _) = activity_range_bounds("7d", &ef, &et, now);
+        assert_eq!((ff, ft), (Some(now - 8 * 86_400_000), Some(now - 6 * 86_400_000)), "explicit from/to override the preset");
         assert_eq!(activity_range_bounds("bogus", "123", "", now).0, Some(123), "from overrides preset");
     }
 
@@ -31705,6 +32066,58 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(tpl.contains("Not active"), "per-model active status shown");
         let css = include_str!("../assets/enhance.css");
         assert!(css.contains(".decision-status-badge") && css.contains(".judge-test-result"), "badge and result styled");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_status_states_and_test_buttons_beside_primary_and_fallbacks() {
+        // Placement: Test buttons sit beside the active judge and each
+        // fallback row, never beside the decision model list table.
+        let tpl = include_str!("../templates/routers_decisions.html");
+        let grid_start = tpl.find("id=\"grid-decision\"").expect("decision grid present");
+        let grid_end = grid_start + tpl[grid_start..].find("</table>").expect("grid closes");
+        assert!(!tpl[grid_start..grid_end].contains("data-judge-test"), "no Test button beside the decision model list");
+        assert!(tpl.contains("judge-primary-line") && tpl.contains("data-judge-test data-provider=\"{{ decision_active_test_provider }}\""), "Test button beside the selected primary judge");
+        assert!(tpl.contains("data-judge-test data-provider=\"{{ f.provider }}\" data-model=\"{{ f.model }}\""), "Test button beside each decision model fallback");
+
+        let fake = decision_fake("http://127.0.0.1:9/v1/systemone");
+        fake.config.lock().unwrap()["duskrouter"]["jevFallbacks"] = json!([
+            {"provider": "openrouter", "model": "fb-model", "name": "Fallback A"}
+        ]);
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+
+        // Unknown (never measured) is neutral info, not an error.
+        let body = client.get(format!("{base}/gui/routers?tab=decisions")).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("class=\"judge-status\">Status unknown — No judge timing measurements yet."), "unknown judge status is neutral info");
+        assert!(!body.contains("judge-status--error"), "no spurious error for unmeasured judge");
+        assert!(body.contains("data-judge-test data-provider=\"local-judge\" data-model=\"fixture-active-model\""), "active judge Test button carries the active model");
+        assert!(body.contains("data-judge-test data-provider=\"openrouter\" data-model=\"fb-model\""), "fallback Test button carries the fallback model");
+
+        // Reachable -> ok styling.
+        *fake.jev_status_value.lock().unwrap() = json!({"reachable": true, "medianMs": 42.0, "p95Ms": 90.0, "failedOver": false});
+        let body = client.get(format!("{base}/gui/routers?tab=decisions")).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("judge-status judge-status--ok\">Reachable — median 42 ms · p95 90 ms"), "reachable judge is ok-styled");
+
+        // Measured failure -> error styling with plain wording.
+        *fake.jev_status_value.lock().unwrap() = json!({"reachable": false, "lastError": "timeout"});
+        let body = client.get(format!("{base}/gui/routers?tab=decisions")).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("judge-status judge-status--error\">Unreachable — The judge is not responding. Last error: timeout"), "unreachable judge is error-styled");
+
+        // Judge turned off: neutral disabled info, no error.
+        fake.config.lock().unwrap()["duskrouter"]["jevEnabled"] = json!(false);
+        let body = client.get(format!("{base}/gui/routers?tab=decisions")).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("class=\"judge-status\">Judge disabled —"), "disabled judge is neutral");
+        assert!(!body.contains("judge-status--error"), "disabled judge never error-styled");
+
+        // Judge model not configured: neutral info, no error.
+        {
+            let mut cfg = fake.config.lock().unwrap();
+            cfg["duskrouter"]["jevEnabled"] = json!(true);
+            cfg["duskrouter"]["jevModel"] = json!("");
+        }
+        let body = client.get(format!("{base}/gui/routers?tab=decisions")).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("class=\"judge-status\">Not configured —"), "unconfigured judge is neutral");
+        assert!(!body.contains("judge-status--error"), "unconfigured judge never error-styled");
     }
 
     #[test]
@@ -31904,6 +32317,33 @@ mod review_fix_tests {
         assert!(!opts.iter().any(|o| o.value == "opencode-go/muse-ember-1.1#max"), "qualified current must never be an option value: {opts:?}");
         assert!(opts.iter().all(|o| !o.value.contains('/') || o.value.starts_with("__")), "no provider-qualified option values: {opts:?}");
         assert!(!opts.iter().any(|o| o.kind == "custom" && o.selected), "__custom__ never preselected: {opts:?}");
+    }
+
+    // Issue 8: distinct refs that normalize to one picker key stay distinct
+    // in the tier editor (alias pair and two providers of one grouped model),
+    // so a save never collapses them into duplicate model refs.
+    #[test]
+    fn tier_picker_keeps_colliding_refs_distinct() {
+        let rows = vec![json!({"ref": "hy4-flash"}), json!({"ref": "muse-ember-1.1"})];
+        let selected = |opts: &[ModelOptionView]| -> String {
+            opts.iter().find(|o| o.selected).map(|o| o.value.clone()).unwrap_or_default()
+        };
+        let bases: Vec<String> = ["qwen4", "hy4-flash", "hy4.1-flash", "muse-ember-1.1"].iter().map(|s| s.to_string()).collect();
+        let opts = tier_cell_model_options(&rows, &bases);
+        assert_eq!(selected(&opts[0]), "qwen4");
+        assert_eq!(selected(&opts[1]), "hy4-flash");
+        assert_eq!(selected(&opts[2]), "hy4.1-flash", "alias keeps its stored ref when it would collide");
+        assert_eq!(selected(&opts[3]), "muse-ember-1.1");
+
+        // Two providers of one grouped model keep distinct stored refs.
+        let prov: Vec<String> = ["opencode-go/muse-ember-1.1", "opencode/muse-ember-1.1"].iter().map(|s| s.to_string()).collect();
+        let opts2 = tier_cell_model_options(&rows, &prov);
+        assert_eq!(selected(&opts2[0]), "opencode-go/muse-ember-1.1");
+        assert_eq!(selected(&opts2[1]), "opencode/muse-ember-1.1");
+
+        // Alone, a qualified ref still normalizes to the grouped bare key.
+        let single = tier_cell_model_options(&rows, &["opencode-go/muse-ember-1.1".to_string()]);
+        assert_eq!(selected(&single[0]), "muse-ember-1.1");
     }
 
     // (b) Bare grouped-key save: known bare key saves verbatim;

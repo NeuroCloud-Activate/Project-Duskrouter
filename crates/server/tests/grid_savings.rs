@@ -370,12 +370,27 @@ fn savings_auto_saved_dash_when_no_paired_and_headline_words() {
 
 #[test]
 fn savings_all_time_note_plain_date_only_for_all() {
-    let t: i64 = 1_798_300_000_000;
-    let note = duskrouter_server::gui::savings_all_time_note("all", Some(t));
+    // Date-relative: never time-bombs at a year boundary.
+    let tz: chrono_tz::Tz = "America/New_York".parse().unwrap();
+    let now_ms = chrono::Utc::now().with_timezone(&tz).timestamp_millis();
+    let note = duskrouter_server::gui::savings_all_time_note("all", Some(now_ms));
     assert!(note.starts_with("Since "), "short start words: {note}");
     assert!(note.ends_with("(oldest kept record)"), "oldest-kept caveat: {note}");
-    assert_eq!(note, "Since Dec 26, 10:46 AM EST (oldest kept record)", "no seconds, year only if not current: {note}");
-    assert!(duskrouter_server::gui::savings_all_time_note("7d", Some(t)).is_empty(), "bounded ranges no note");
+    // No seconds: the clock carries exactly one colon (h:mm AM/PM).
+    assert_eq!(note.matches(':').count(), 1, "no seconds in the clock: {note}");
+    let now_year = chrono::Utc::now().with_timezone(&tz).format("%Y").to_string();
+    assert!(!note.contains(&now_year), "current-year note drops the year: {note}");
+    let old_year = now_year.parse::<i32>().unwrap() - 2;
+    let old_ms = chrono::NaiveDate::from_ymd_opt(old_year, 6, 15)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(tz)
+        .unwrap()
+        .timestamp_millis();
+    let old = duskrouter_server::gui::savings_all_time_note("all", Some(old_ms));
+    assert!(old.contains(&old_year.to_string()), "past-year note keeps the year: {old}");
+    assert!(duskrouter_server::gui::savings_all_time_note("7d", Some(now_ms)).is_empty(), "bounded ranges no note");
     assert!(duskrouter_server::gui::savings_all_time_note("all", None).is_empty(), "no rows no fake date");
 }
 

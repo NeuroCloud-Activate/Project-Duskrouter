@@ -18,6 +18,18 @@
 <style>{{ shell.theme_css|safe }}</style>
 <link rel="stylesheet" href="/assets/app.css?v={{ shell.assets_v }}">
 <link rel="stylesheet" href="/assets/enhance.css?v={{ shell.assets_v }}">
+<style>
+/* Shared button-style <summary> toggles: reuse .btn-* colors on disclosures. */
+summary.btn-primary, summary.btn-secondary, summary.btn-danger, summary.btn-quiet { list-style: none; cursor: pointer; }
+summary.btn-primary::-webkit-details-marker, summary.btn-secondary::-webkit-details-marker, summary.btn-danger::-webkit-details-marker, summary.btn-quiet::-webkit-details-marker { display: none; }
+summary.btn-primary { color: var(--btn-primary-text); }
+summary.btn-secondary { color: var(--btn-secondary-text); }
+summary.btn-danger { color: var(--btn-danger-text); }
+summary.btn-quiet { color: var(--btn-quiet-text); }
+/* Collapsed-section cue: show the three vertical dots only while closed. */
+.collapse-dots { display: none; margin-left: 0.35em; }
+details:not([open]) > summary .collapse-dots { display: inline; }
+</style>
 </head>
 <body class="{{ shell.frame_class }}">
 <div class="{{ shell.shell_class }}">

@@ -424,7 +424,8 @@ fn row_for(
         // bare model-id match would mark the same id on every provider.
         is_active: model_id == active_model && provider == active_provider,
         connection_id,
-        zdr_private: matches!(provider, "local-judge" | "opencode-zen" | "openrouter"),
+        // OpenCode Go is ZDR by its privacy policy, like Zen and the local judge.
+        zdr_private: matches!(provider, "local-judge" | "opencode-zen" | "opencode-go" | "openrouter"),
     }
 }
 

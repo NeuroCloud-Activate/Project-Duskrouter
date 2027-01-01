@@ -3079,6 +3079,7 @@ fn go_steps(text: Option<&Value>) -> Vec<Value> {
 }
 
 /// ZDR/private derivation (I6), fail-closed. True when ANY of:
+/// OpenCode Go connection (Go models are ZDR per its privacy policy),
 /// explicit upstream marker (`zdr` bool, `privacy.supports_zdr`,
 /// `data_retention=="none"`, tag `zdr`/`private`), CommandCode
 /// effective forceZdr, OpenRouter forced ZDR (privacy floor,
@@ -3087,6 +3088,11 @@ fn go_steps(text: Option<&Value>) -> Vec<Value> {
 pub fn zdr_private_for_entry(conn: &ConnectionConfig, entry: &Value, tags: &[String]) -> bool {
     if matches!(conn.kind, ConnectionKind::Anthropic | ConnectionKind::OpenAi) {
         return false;
+    }
+    // OpenCode Go's privacy policy makes Go-hosted models ZDR, so every
+    // model served by an `opencode-go` connection is private.
+    if conn.kind == ConnectionKind::OpenCodeGo {
+        return true;
     }
     if entry.get("zdr").and_then(Value::as_bool) == Some(true)
         || entry.pointer("/privacy/supports_zdr").and_then(Value::as_bool) == Some(true)
@@ -3124,6 +3130,11 @@ pub fn zdr_private_for_conn_doc(doc: &Value, conn_id: &str) -> bool {
     let kind = ConnectionKind::parse(entry.get("type").and_then(Value::as_str).unwrap_or(""));
     if matches!(kind, ConnectionKind::Anthropic | ConnectionKind::OpenAi) {
         return false;
+    }
+    // OpenCode Go models are ZDR per the Go privacy policy (shared Go
+    // classifier covers type, plan, and `opencode-go*` id prefixes).
+    if crate::connections::connection_entry_is_go(conn_id, entry) {
+        return true;
     }
     if entry.get("baseUrl").and_then(Value::as_str).is_some_and(crate::proxy::is_local_or_private_base_url) {
         return true;
@@ -4437,9 +4448,31 @@ mod tests {
         assert!(one(&mk(ConnectionKind::CommandCode, "https://api.commandcode.ai/v1"), json!({"id": "m"})));
         // OpenRouter forced ZDR by default (privacy floor).
         assert!(one(&mk(ConnectionKind::OpenRouter, "https://openrouter.ai/api/v1"), json!({"id": "m"})));
+        // OpenCode Go models are ZDR per the Go privacy policy, even on a
+        // public HTTPS base URL and without any upstream marker.
+        assert!(one(&mk(ConnectionKind::OpenCodeGo, "https://opencode.ai/inference/go"), json!({"id": "m"})));
         // Anthropic/OpenAI direct: never private.
         assert!(!one(&mk(ConnectionKind::Anthropic, "https://api.anthropic.com"), json!({"id": "m"})));
         assert!(!one(&mk(ConnectionKind::OpenAi, "https://api.openai.com/v1"), json!({"id": "m"})));
+    }
+
+    #[test]
+    fn zdr_private_conn_doc_marks_opencode_go_only() {
+        let doc = json!({
+            "duskrouter": {
+                "connections": {
+                    "opencode-go": {"type": "opencode-go"},
+                    "opencode-go-a1": {"type": "opencode-go"},
+                    "go-plan": {"plan": "go"},
+                    "public": {"type": "custom", "baseUrl": "https://api.example.com/v1"},
+                }
+            }
+        });
+        assert!(zdr_private_for_conn_doc(&doc, "opencode-go"));
+        assert!(zdr_private_for_conn_doc(&doc, "opencode-go-a1"));
+        assert!(zdr_private_for_conn_doc(&doc, "go-plan"));
+        assert!(!zdr_private_for_conn_doc(&doc, "public"), "non-Go remote stays fail-closed");
+        assert!(!zdr_private_for_conn_doc(&doc, "missing"));
     }
 
     #[test]
@@ -4680,6 +4713,7 @@ mod tests {
         assert_eq!(caps["apiSource"], json!("catalog"));
         assert_eq!(caps["eligible"], json!(true));
         assert_eq!(caps["monthlyUsage"]["go-plus"], json!(200.0));
+        assert_eq!(caps["zdrPrivate"], json!(true), "Go rows classify as ZDR");
         assert!(caps["multipliers"].is_array(), "multipliers kept: {caps}");
         // Candidate meta for B12's translator.
         let cand = svc.candidate("opencode-go", "muse-ember-1.1").unwrap();
