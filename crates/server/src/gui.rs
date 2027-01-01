@@ -11842,7 +11842,7 @@ async fn build_routers(
         .filter(|r| catalog_hidden_reason(r).is_none() && !is_catalog_ineligible(r) || assigned_all.contains(&vstr(r, "ref")))
         .cloned()
         .collect();
-    let picker_rows = picker_rows_grouped_only(&config, &picker_rows_by_conn(&picker_rows));
+    let picker_rows = picker_rows_grouped_plus_ungrouped(&config, &picker_rows);
 
     let mut tier_cards = Vec::new();
     for t in TIER_NAMES {
@@ -12172,8 +12172,9 @@ pub fn trial_prefill_value(has_opencode_go: bool, _unused: Option<&str>, connect
 
 /// Picker current-value matching is grouped-only (Task 2): a saved
 /// qualified ref (`conn/model[#variant]`) normalizes to its bare
-/// grouped key when that key is among the grouped rows; sentinels
-/// and unknown currents pass through untouched (never preselecting
+/// grouped key when that key is among the grouped rows (unless the
+/// qualified ref is itself a row — an unticked provider's individual
+/// row); sentinels and unknown currents pass through untouched (never preselecting
 /// `__custom__`).
 pub fn normalize_picker_current(current: &str, rows: &[Value]) -> String {
     let cur = current.trim();
@@ -12183,6 +12184,12 @@ pub fn normalize_picker_current(current: &str, rows: &[Value]) -> String {
     // Strip any `#variant` pin before normalizing (variants never
     // attach to bare grouped cells — Task 2).
     let base = cur.split('#').next().unwrap_or(cur);
+    // An exact row ref wins: an unticked provider's individual
+    // `conn/model` row must re-render selected, not collapse to a
+    // ticked provider's bare grouped key with the same normalized key.
+    if rows.iter().any(|r| vstr(r, "ref") == base) {
+        return base.to_string();
+    }
     let key = crate::config_store::normalized_model_key(base);
     if !key.is_empty() && rows.iter().any(|r| vstr(r, "ref") == key) {
         return key;
@@ -12196,6 +12203,50 @@ pub fn normalize_picker_current(current: &str, rows: &[Value]) -> String {
 /// enter the map (their catalog views carry `api`).
 pub fn picker_rows_grouped_only(doc: &Value, by_conn: &BTreeMap<String, Vec<String>>) -> Vec<Value> {
     crate::grouping::grouped_catalog_rows(doc, by_conn)
+}
+
+/// Routers-page picker rows: the grouped rows for groupable
+/// providers, plus one individual row (`ref` = `conn/model`) per
+/// model of a non-groupable connection (auto-group unticked) whose
+/// exact ref is not already a member of a grouped row.
+pub fn picker_rows_grouped_plus_ungrouped(doc: &Value, rows: &[Value]) -> Vec<Value> {
+    let mut out = picker_rows_grouped_only(doc, &picker_rows_by_conn(rows));
+    let g = crate::grouping::grouping_of(doc);
+    // Covered means the exact `conn/model` is a grouped row's member.
+    // A bare grouped key alone does not cover an unticked connection:
+    // non-groupable providers are never group members, so their model
+    // would otherwise be indistinguishable from the ticked row.
+    let covered: std::collections::HashSet<String> = out
+        .iter()
+        .flat_map(|r| {
+            r.get("groupMembers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect();
+    for r in rows {
+        if vstr(r, "api") == "systemone" || vstr(r, "api").eq_ignore_ascii_case("embeddings") {
+            continue;
+        }
+        let conn = vstr(r, "conn");
+        let model = vstr(r, "model");
+        if conn.is_empty() || model.is_empty() || crate::grouping::provider_groupable(doc, &g, &conn) {
+            continue;
+        }
+        let refr = format!("{conn}/{model}");
+        if covered.contains(&refr) || out.iter().any(|o| vstr(o, "ref") == refr) {
+            continue;
+        }
+        let mut appended = r.clone();
+        if let Some(o) = appended.as_object_mut() {
+            o.insert("ref".to_string(), Value::String(refr));
+            o.insert("grouped".to_string(), Value::Bool(false));
+            o.remove("groupMembers");
+        }
+        out.push(appended);
+    }
+    out
 }
 
 /// `conn -> models` map for the grouped helpers, dropping
@@ -32477,6 +32528,49 @@ mod review_fix_tests {
         let doc_q = build_router_save_doc_with_catalog(&config, "auto", &pc_q, &rows_base, &by_conn).expect("qualified known baseline must save");
         let text_q = serde_json::to_string(&doc_q).unwrap();
         assert!(text_q.contains("\"baselineModel\":\"opencode-go/muse-ember-1.1\""), "qualified baseline stored verbatim: {text_q}");
+    }
+
+    // Unticked-provider picker rows (Routers page): a provider whose
+    // auto-group box is unticked keeps each model individually
+    // selectable (`conn/model`), even when a ticked provider serves
+    // the same normalized key; the ticked grouped row stays bare.
+    #[test]
+    fn routers_picker_includes_unticked_provider_models_individually() {
+        let doc = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": {
+                    "ticked-one": {"type": "opencode-go"},
+                    "100millionseek": {"type": "openrouter"},
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": ["ticked-one"]},
+            },
+            "auto": {"mode": "shadow", "tiers": {"SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": []}}
+        });
+        let catalog = vec![
+            json!({"conn": "ticked-one", "model": "shared-model", "ref": "ticked-one/shared-model"}),
+            json!({"conn": "100millionseek", "model": "shared-model", "ref": "100millionseek/shared-model"}),
+            json!({"conn": "100millionseek", "model": "seek-only", "ref": "100millionseek/seek-only"}),
+        ];
+        let rows = picker_rows_grouped_plus_ungrouped(&doc, &catalog);
+        assert!(rows.iter().any(|r| vstr(r, "ref") == "shared-model"), "ticked grouped bare row still exists: {rows:?}");
+        assert!(rows.iter().any(|r| vstr(r, "ref") == "100millionseek/shared-model"), "unticked shared-key model is its own row: {rows:?}");
+        assert!(rows.iter().any(|r| vstr(r, "ref") == "100millionseek/seek-only"), "unticked unique model is its own row: {rows:?}");
+
+        // Picker: unticked ref is offered and re-renders selected
+        // (does not collapse onto the ticked bare grouped key).
+        let opts = picker_options(&rows, "100millionseek/shared-model", false);
+        assert!(opts.iter().any(|o| o.value == "100millionseek/shared-model" && o.selected), "unticked ref selected: {opts:?}");
+        assert!(opts.iter().any(|o| o.value == "shared-model"), "bare grouped key still offered: {opts:?}");
+
+        // Save: the qualified unticked ref saves verbatim.
+        let by_conn = picker_rows_by_conn(&catalog);
+        let pc = pc_for(pairs(&[("router_key", "auto"), ("mode", "shadow"), ("rule", "choice")]));
+        let mut tier_rows: BTreeMap<String, Vec<DraftRow>> = BTreeMap::new();
+        tier_rows.insert("SIMPLE".to_string(), vec![DraftRow { cells: vec![LineCell::parsed("100millionseek/shared-model").unwrap()], ..Default::default() }]);
+        let saved = build_router_save_doc_with_catalog(&doc, "auto", &pc, &tier_rows, &by_conn).expect("unticked qualified ref must save");
+        assert!(saved.pointer("/auto/tiers/SIMPLE").unwrap().as_array().unwrap().iter().any(|v| v.as_str() == Some("100millionseek/shared-model")), "saved verbatim: {saved}");
     }
 
     // (e) Routers page explanation copy (Task 4 owns the template;
