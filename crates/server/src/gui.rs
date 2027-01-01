@@ -462,14 +462,14 @@ pub fn dedup_display_names(names: &[(String, String)]) -> BTreeMap<String, Strin
     out
 }
 
-/// Providers-row badge: empty when the kind badge only repeats the
-/// display name root ("OpenCode Go plan" beside "OpenCode Go 1").
+/// Providers-row badge: empty only when the display name already
+/// contains the full badge text (e.g. a provider literally named
+/// "OpenCode Go plan …"). Checking just the kind root ("OpenCode Go")
+/// suppressed the pill on "OpenCode Go A3" while "OpenCode-Go A1"
+/// (hyphen) still showed it — inconsistent across same-plan accounts.
 pub fn provider_badge_label(display_name: &str, kind_label: &str) -> String {
-    let root = kind_label.strip_suffix(" plan").unwrap_or(kind_label).trim();
-    if kind_label.trim().is_empty()
-        || (!root.is_empty()
-            && display_name.to_ascii_lowercase().contains(&root.to_ascii_lowercase()))
-    {
+    let kl = kind_label.trim();
+    if kl.is_empty() || display_name.to_ascii_lowercase().contains(&kl.to_ascii_lowercase()) {
         String::new()
     } else {
         kind_label.to_string()
@@ -27823,7 +27823,8 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         // Single provider keeps plain name (no number).
         let one = dedup_display_names(&[("a".to_string(), "OpenCode Go".to_string())]);
         assert_eq!(one.get("a").map(String::as_str), Some("OpenCode Go"));
-        // Badge repeats display name root: hidden on Providers summary.
+        // Badge shows when it adds info the display name lacks ("plan");
+        // dropped only when the name already contains the full badge text.
         let providers = vec![
             json!({"id": "opencode-go", "name": "opencode-go", "type": "opencode-go", "baseUrl": "https://opencode.ai/inference/go", "configured": true, "keyHint": "…old1"}),
             json!({"id": "opencode", "name": "opencode", "type": "opencode-go", "baseUrl": "https://opencode.ai/inference/go", "configured": true, "keyHint": "…new2"}),
@@ -27831,7 +27832,10 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let cards = build_provider_cards(&providers, &BTreeMap::new(), None);
         let names: Vec<&str> = cards.iter().map(|c| c.display_name.as_str()).collect();
         assert!(names.contains(&"OpenCode Go 1") && names.contains(&"OpenCode Go 2"), "duplicate cards numbered: {names:?}");
-        assert!(cards.iter().all(|c| c.badge_label.is_empty()), "repeating badge dropped on cards");
+        let badges: Vec<String> = cards.iter().map(|c| c.badge_label.clone()).collect();
+        assert!(badges.iter().all(|b| b == "OpenCode Go plan"), "plan badge shows on numbered cards: {badges:?}");
+        assert_eq!(provider_badge_label("OpenCode Go A3", "OpenCode Go plan"), "OpenCode Go plan", "space-named account shows the plan badge");
+        assert_eq!(provider_badge_label("OpenCode Go plan A", "OpenCode Go plan"), "", "name already containing the badge drops it");
         // Closed-row name never truncated by CSS.
         let css = include_str!("../assets/enhance.css");
         assert!(!css.contains("text-overflow: ellipsis"), "provider name must not be ellipsised");

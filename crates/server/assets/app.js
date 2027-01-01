@@ -2355,20 +2355,20 @@ function autosaveRun(formArg, q, opts) {
       }
     }).catch(function () {
       q.running = false;
-      // A network-level rejection (tunnel/connection drop) often means the
-      // server already saved and only the response was lost. Re-run once
-      // before surfacing the error; a 409 from the retry is handled above.
-      if (!q._netRetried) {
-        q._netRetried = true;
-        setTimeout(function () { autosaveRun(form, q); }, 600);
-        return;
-      }
-      q._netRetried = false;
-      autosaveStatus(form, "Couldn't save: network — your last good settings are still live", true);
-      if (form.id === "router-form") showTierInlineError(form, "Couldn't save: network — your last good settings are still live", document.activeElement);
-      setDirty(true);
-      dropAfterFold(q);
-      if (q.pending) autosaveRun(form, q);
+      // The POST reached the server (it saved) but the response was lost
+      // (tunnel/connection drop). Adopt the server's current state and show
+      // Saved instead of re-POSTing a stale revision, which 409s and flashes
+      // Saving/Changed-elsewhere/Saved in a loop.
+      var live = document.getElementById(form.id) || form;
+      drReloadForm(live).then(function (fresh) {
+        if (fresh) { autosaveStatus(fresh, "Saved", false); setDirty(false); }
+      }).catch(function () {
+        autosaveStatus(form, "Couldn't save: network — your last good settings are still live", true);
+        if (form.id === "router-form") showTierInlineError(form, "Couldn't save: network — your last good settings are still live", document.activeElement);
+        setDirty(true);
+        dropAfterFold(q);
+        if (q.pending) autosaveRun(form, q);
+      });
     });
   }
 
