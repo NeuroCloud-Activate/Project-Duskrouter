@@ -164,6 +164,27 @@ fn screening_picks_simple_complex_tie_and_markers() {
 }
 
 #[test]
+fn screening_defaults_match_gold_v3_calibration() {
+    // Absent screening config -> GoldSet v3 anchored defaults.
+    let p = duskrouter_server::repair::parse_profile(&json!({}));
+    assert_eq!(p.simple_max_words, 12);
+    assert_eq!(p.tie_margin_p90, 5);
+    // Screen with derived simple/complex tiers (screening still absent,
+    // so the same defaults apply): the limit is 12 + 5 = 17 words.
+    let cfg = json!({"duskrouter": {"audio": {"repair": ["local/fast-repair", "cloud/big-repair"]}}});
+    let p = duskrouter_server::repair::parse_profile(&cfg);
+    assert_eq!(p.simple_max_words, 12);
+    assert_eq!(p.tie_margin_p90, 5);
+    let w17 = "one two three four five six seven eight nine ten eleven twelve \
+               thirteen fourteen fifteen sixteen seventeen";
+    assert_eq!(w17.split_whitespace().count(), 17);
+    assert_eq!(duskrouter_server::repair::screen_tier(w17, &p), "simple");
+    let w18 = format!("{w17} today");
+    assert_eq!(w18.split_whitespace().count(), 18);
+    assert_eq!(duskrouter_server::repair::screen_tier(&w18, &p), "complex");
+}
+
+#[test]
 fn repair_profile_validation() {
     let ok = json!({"duskrouter": {"repair": {
         "tiers": [{"name": "simple", "models": ["local/fast-repair"]}],
@@ -259,14 +280,35 @@ fn scorer_bands_and_severe_cap() {
 #[test]
 fn gold_set_is_embedded_and_sanitized() {
     let cases = duskrouter_server::repair::gold_cases();
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 24);
+    let mut ids = std::collections::HashSet::new();
+    let mut families = std::collections::HashSet::new();
+    let mut le17 = 0usize;
     for c in &cases {
         assert!(!c.heard.trim().is_empty() && !c.reference.trim().is_empty(), "case {} complete", c.id);
+        assert!(
+            c.id.len() == 4
+                && c.id.starts_with('S')
+                && c.id[1..].chars().all(|ch| ch.is_ascii_digit()),
+            "case id {} is S###",
+            c.id
+        );
+        assert!(ids.insert(c.id.clone()), "case {} id unique", c.id);
+        families.insert(c.family.clone());
+        if c.heard.split_whitespace().count() <= 17 {
+            le17 += 1;
+        }
         let hay = format!("{} {}", c.heard, c.reference).to_lowercase();
         for banned in ["clara", "amanda", "miranda", "maddie", "wiffen", "saunders"] {
             assert!(!hay.contains(banned), "case {} carries personal token {banned}", c.id);
         }
     }
+    assert!(
+        families.contains("confident") && families.contains("garbled"),
+        "both v3 categories present: {families:?}"
+    );
+    assert_eq!(le17, 12, "12 cases at <=17 words");
+    assert_eq!(cases.len() - le17, 12, "12 cases at >17 words");
 }
 
 // ---------------------------------------------------------------------------

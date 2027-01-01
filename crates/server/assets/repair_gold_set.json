@@ -1,74 +1,146 @@
 [
   {
-    "id": "R06",
-    "family": "known_bad",
-    "heard": "it's the best locally hosted tea s dot",
-    "reference": "It's the best locally hosted TTS."
+    "id": "S012",
+    "family": "confident",
+    "heard": "OpenCode has been restarted. Please recheck.",
+    "reference": "OpenCode has been restarted. Please recheck."
   },
   {
-    "id": "R16",
-    "family": "numbers",
-    "heard": "They open at 10 a.m. tomorrow morning. So we'll probably want to be there around then so we can get access to parking.",
-    "reference": "They open at 10 a.m. tomorrow morning. So we'll probably want to be there around then so we can get access to parking."
+    "id": "S052",
+    "family": "confident",
+    "heard": "I don't think that's a bad idea.",
+    "reference": "I don't think that's a bad idea."
   },
   {
-    "id": "R17",
-    "family": "numbers",
-    "heard": "No, they open at 10 o'clock, so they just open the doors to the maid venue",
-    "reference": "No, they open at 10 o'clock, so they just open the doors to the main venue."
+    "id": "S002",
+    "family": "confident",
+    "heard": "And what is dictation latency on this setup?",
+    "reference": "What is dictation latency on this setup?"
   },
   {
-    "id": "R18",
-    "family": "numbers",
-    "heard": "Let's change this, remove GPT-5.6 saw from this implementer slash researcher auto router and put GPT 5.6 Luna at max reasoning",
-    "reference": "Let's change this: remove GPT-5.6 Sol from this implementer/researcher auto-router and put GPT 5.6 Luna at max reasoning."
+    "id": "S093",
+    "family": "confident",
+    "heard": "At least it doesn't interfere with everybody coming to the party tomorrow.",
+    "reference": "At least it doesn't interfere with everybody coming to the party tomorrow."
   },
   {
-    "id": "R19",
-    "family": "numbers",
-    "heard": "This is a test to see if you're working. Reply with stop, go 321.",
-    "reference": "This is a test to see if you're working. Reply with stop, go 321."
+    "id": "S063",
+    "family": "garbled",
+    "heard": "Other than what it worked, no.",
+    "reference": "Other than what it worked, no."
   },
   {
-    "id": "R32",
-    "family": "short",
-    "heard": "Validation in obsidian.",
-    "reference": "Validation in Obsidian."
+    "id": "S084",
+    "family": "garbled",
+    "heard": "We can remove beam free since it's no longer an available model.",
+    "reference": "We can remove beam free since it's no longer an available model."
   },
   {
-    "id": "R33",
-    "family": "short",
-    "heard": "Yes, you can drop.63",
-    "reference": "Yes, you can drop .63."
+    "id": "S091",
+    "family": "confident",
+    "heard": "Yes, let's see if we can use this data to optimize our classification.",
+    "reference": "Yes, let's see if we can use this data to optimize our classification."
   },
   {
-    "id": "R39",
-    "family": "technical",
-    "heard": "Develop the plan of maximum subagent utilization across implementation, task review, re-review, explorer and recovery. Sorry, researcher agent profiles so that progress can be quickly and with high throughput",
-    "reference": "Develop the plan of maximum subagent utilization across implementation, task review, re-review, explorer, and researcher agent profiles so that progress can be made quickly and with high throughput."
+    "id": "S021",
+    "family": "confident",
+    "heard": "It still seems slow on my end, and it doesn't seem as if it's pre-warmed.",
+    "reference": "It still seems slow on my end, and it doesn't seem as if it's pre-warmed."
   },
   {
-    "id": "R40",
-    "family": "technical",
-    "heard": "Router system",
-    "reference": "Router system."
+    "id": "S061",
+    "family": "confident",
+    "heard": "It's one of those forehead thermometers, so it's not exactly accurate every time you do a reading.",
+    "reference": "It's one of those forehead thermometers, so it's not exactly accurate every time you do a reading."
   },
   {
-    "id": "R42",
-    "family": "technical",
-    "heard": "Let's figure out what is needed in order to do a final validation to get an updated plug-in on GitHub by doing a commit and updated release",
-    "reference": "Let's figure out what is needed in order to do a final validation to get an updated plug-in on GitHub by doing a commit and updated release."
+    "id": "S025",
+    "family": "garbled",
+    "heard": "Are there any comparisons on quality of the output between the of them?",
+    "reference": "Are there any comparisons on the quality of the output between them?"
   },
   {
-    "id": "R43",
-    "family": "technical",
-    "heard": "Also, the hook should not interfere at all with the classification mechanisms that's being used by the auto routers.",
-    "reference": "Also, the hook should not interfere at all with the classification mechanisms that are being used by the auto routers."
+    "id": "S034",
+    "family": "garbled",
+    "heard": "Because EWN addictation right after is still not caching with the same device and same application.",
+    "reference": "Because even a dictation right after is still not caching with the same device and same application."
   },
   {
-    "id": "R50",
-    "family": "technical",
-    "heard": "Because LiteLLM restarted then?",
-    "reference": "Because LiteLLM restarted then?"
+    "id": "S077",
+    "family": "garbled",
+    "heard": "This is a new test to figure out if the tension is working correctly. 123, ABC 123.",
+    "reference": "This is a new test to figure out if the tension is working correctly. 123, ABC 123."
+  },
+  {
+    "id": "S041",
+    "family": "confident",
+    "heard": "We're not really doing a lot of grading and benchmarking on changing the benchmark set as well. That's already preset and done.",
+    "reference": "We're not really doing a lot of grading and benchmarking on changing the benchmark set as well. That's already preset and done."
+  },
+  {
+    "id": "S030",
+    "family": "confident",
+    "heard": "I just got this error in another session. Can we review what model failed and remove it from the model selection router?",
+    "reference": "I just got this error in another session. Can we review what model failed and remove it from the model selection router?"
+  },
+  {
+    "id": "S074",
+    "family": "confident",
+    "heard": "Give me a table of the before and after changes for what we can expect for the ratio of what each complexity tier would take.",
+    "reference": "Give me a table of the before and after changes for what we can expect for the ratio of what each complexity tier would take."
+  },
+  {
+    "id": "S035",
+    "family": "garbled",
+    "heard": "Let's make sure we update the keepworm script so that it's refreshing and keeping cash the correct prompt.",
+    "reference": "Let's make sure we update the keep-warm script so that it's refreshing and keeping the correct prompt cached."
+  },
+  {
+    "id": "S015",
+    "family": "garbled",
+    "heard": "Oh, absolutely. The benefit of a of a second bedroom is is there. It's just it's still a lot of money. Can you afford it?",
+    "reference": "Oh, absolutely. The benefit of a second bedroom is there. It's just still a lot of money. Can you afford it?"
+  },
+  {
+    "id": "S053",
+    "family": "garbled",
+    "heard": "You didn't change your automatic transfer to my account. Do you mind if I transfer like a hundred bucks from 150 dollars from your account?",
+    "reference": "You didn't change your automatic transfer to my account. Do you mind if I transfer 150 dollars from your account?"
+  },
+  {
+    "id": "S072",
+    "family": "confident",
+    "heard": "Technically, but realistically, we kinda have to wait until Monday. Cause we need more reviewers. And we've asked five people additionally. We're running out of names.",
+    "reference": "Technically, but realistically, we kind of have to wait until Monday. Because we need more reviewers. We've asked 5 people additionally. We're running out of names."
+  },
+  {
+    "id": "S037",
+    "family": "confident",
+    "heard": "Can we create a new routine where the lights in the nursery turn on to 100% and the tower light in the nursery turns to soft white?",
+    "reference": "Can we create a new routine where the lights in the nursery turn on to 100% and the tower light in the nursery turns to soft white?"
+  },
+  {
+    "id": "S090",
+    "family": "confident",
+    "heard": "I suspect she actually picked it up at daycare before, because it takes a couple of days to start manifesting symptoms, and she really only started last night.",
+    "reference": "I suspect she actually picked it up at daycare before, because it takes a couple of days to start manifesting symptoms, and she really only started last night."
+  },
+  {
+    "id": "S055",
+    "family": "confident",
+    "heard": "I've created a new routine so that when we wake up in the morning, we can say nursery normal and it will turn on the lights in the nursery and turn them back to normal brightness.",
+    "reference": "I've created a new routine so that when we wake up in the morning, we can say \"nursery normal\" and it will turn on the lights in the nursery and turn them back to normal brightness."
+  },
+  {
+    "id": "S059",
+    "family": "garbled",
+    "heard": "What are the differences that would account for the quality differences that we've observed between the two uh model quants, considering they're both IQ3 underscore XSS?",
+    "reference": "What are the differences that would account for the quality differences that we've observed between the 2 model quants, considering they're both IQ3_XSS?"
+  },
+  {
+    "id": "S076",
+    "family": "garbled",
+    "heard": "This is my latest test. Let me know how it looks on the lock. In determining if it's caching correctly, it'll look like it peaks upon the times.",
+    "reference": "This is my latest test. Let me know how it looks on the log. In determining if it's caching correctly, it'll look like it peaks upon the times."
   }
 ]

@@ -105,6 +105,14 @@ fn ref_display(raw: &str) -> Option<String> {
 /// enforced at save time by `config_store::validate_repair_profile`).
 /// Absent `tiers` derives the default profile from the
 /// `duskrouter.audio.repair` chain.
+///
+/// Screening defaults (`simpleMaxWords=12`, `tieMarginP90=5`, so the
+/// simple-tier word limit is 17) are anchored to the frozen GoldSet v3
+/// corpus (100 cases, heard p25 = 12 words):
+/// the simple-tier qwen4 scores >= 60 in 98% of v3 cases below 17 words
+/// with no length cliff at any bucket. Note v3's `calibration.json`
+/// `tie_margin_p90=5` is in judge score *points* (floored), so the
+/// word-domain 5 here is a policy tie zone, not a direct point transfer.
 pub fn parse_profile(config: &Value) -> RepairProfile {
     let dr = config.get("duskrouter").cloned().unwrap_or(Value::Null);
     let allow_thinking_only = dr
