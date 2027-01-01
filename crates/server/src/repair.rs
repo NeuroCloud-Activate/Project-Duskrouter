@@ -13,8 +13,9 @@
 //! tie-broken by lowest recent TTFT, and skips local models whose
 //! lanes are all busy.
 //!
-//! shortcut: TTFT/quality stats are runtime-memory only and updated
-//! at selection/call time (no background poller); restart clears them.
+//! shortcut: TTFT/quality stats are runtime-memory only, updated at
+//! selection/call time and by the cloud TTFT poller (`ttftPollIntervalSecs`,
+//! updates TTFT periodically); restart clears them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -60,6 +61,7 @@ pub struct RepairProfile {
     pub allow_thinking_only: bool,
     pub tie_margin_p90: usize,
     pub simple_max_words: usize,
+    pub ttft_poll_interval_secs: u64,
 }
 
 impl RepairProfile {
@@ -73,6 +75,7 @@ impl RepairProfile {
         json!({
             "tiers": self.tiers.iter().map(|t| json!({"name": t.name, "models": t.models})).collect::<Vec<_>>(),
             "allowThinkingOnly": self.allow_thinking_only,
+            "ttftPollIntervalSecs": self.ttft_poll_interval_secs,
             "screening": {"tieMarginP90": self.tie_margin_p90, "simpleMaxWords": self.simple_max_words}
         })
     }
@@ -116,6 +119,10 @@ pub fn parse_profile(config: &Value) -> RepairProfile {
         .pointer("/repair/screening/simpleMaxWords")
         .and_then(Value::as_u64)
         .unwrap_or(12) as usize;
+    let ttft_poll_interval_secs = dr
+        .pointer("/repair/ttftPollIntervalSecs")
+        .and_then(Value::as_u64)
+        .unwrap_or(300);
 
     let tiers = match dr.pointer("/repair/tiers").and_then(Value::as_array) {
         Some(arr) => arr
@@ -164,6 +171,7 @@ pub fn parse_profile(config: &Value) -> RepairProfile {
         allow_thinking_only,
         tie_margin_p90,
         simple_max_words,
+        ttft_poll_interval_secs,
     }
 }
 
@@ -362,7 +370,13 @@ fn record_call(ref_str: &str, ttft_ms: u64, ttlt_ms: u64) {
     });
 }
 
-fn record_quality(ref_str: &str, quality: f64, ttft_ms: u64, ttlt_ms: u64) {
+pub fn record_ttft(ref_str: &str, ttft_ms: u64) {
+    with_stat(ref_str, |s| {
+        s.ttft_ms = Some(ttft_ms);
+    });
+}
+
+pub fn record_quality(ref_str: &str, quality: f64, ttft_ms: u64, ttlt_ms: u64) {
     with_stat(ref_str, |s| {
         s.quality = Some(quality);
         s.ttft_ms = Some(ttft_ms);
@@ -370,24 +384,44 @@ fn record_quality(ref_str: &str, quality: f64, ttft_ms: u64, ttlt_ms: u64) {
     });
 }
 
-/// Order one tier's models: best recorded quality first, then lowest
-/// recent TTFT, then configured order.
+/// Quality band for selection: 2 = correct (>=90), 1 = acceptable
+/// (>=60), 0 = below acceptable or unmeasured (both share bucket 0,
+/// so proven quality always beats unmeasured regardless of TTFT).
+fn quality_bucket(quality: Option<f64>) -> u8 {
+    match quality {
+        Some(q) if q >= 90.0 => 2,
+        Some(q) if q >= 60.0 => 1,
+        _ => 0,
+    }
+}
+
+/// Order one tier's models by quality band, then lowest recent TTFT,
+/// then best recorded quality, then configured order.
 fn order_by_stats(models: &[String]) -> Vec<String> {
     let mut indexed: Vec<(usize, String)> = models.iter().cloned().enumerate().collect();
     indexed.sort_by(|(ia, a), (ib, b)| {
-        // Quality/TTFT only break ties when both models have a
-        // measurement; otherwise configured order stands.
-        let q = match (recorded_quality(a), recorded_quality(b)) {
-            (Some(qa), Some(qb)) => qb.partial_cmp(&qa).unwrap_or(std::cmp::Ordering::Equal),
-            _ => std::cmp::Ordering::Equal,
+        let (qa, qb) = (recorded_quality(a), recorded_quality(b));
+        // Bucket first (descending): proven >=60 always beats unmeasured.
+        let bucket = quality_bucket(qb).cmp(&quality_bucket(qa));
+        // TTFT ascending within a bucket (unmeasured counts as slowest).
+        let ta = recorded_ttft_ms(a).unwrap_or(u64::MAX);
+        let tb = recorded_ttft_ms(b).unwrap_or(u64::MAX);
+        let ttft = ta.cmp(&tb);
+        // Then quality descending (unmeasured counts lowest).
+        let quality = match (qa, qb) {
+            (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
         };
-        let t = match (recorded_ttft_ms(a), recorded_ttft_ms(b)) {
-            (Some(ta), Some(tb)) => ta.cmp(&tb),
-            _ => std::cmp::Ordering::Equal,
-        };
-        q.then_with(|| t).then_with(|| ia.cmp(ib))
+        bucket.then(ttft).then(quality).then_with(|| ia.cmp(ib))
     });
     indexed.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Quality-band/TTFT ordering for one tier (see `order_by_stats`).
+pub fn order_by_quality_ttft(models: &[String]) -> Vec<String> {
+    order_by_stats(models)
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +777,195 @@ pub async fn call_repair_upstream(
     }
 }
 
+/// Cloud candidates worth polling for TTFT: every ref in the profile
+/// tiers plus every named `kind=repair` router chain, bare grouped
+/// keys expanded to live members, deduped; resting, thinking-only
+/// (unless allowed) and non-cloud refs (local/private base, or no
+/// HTTP base at all) are skipped. Local models keep TTFT from real
+/// calls only.
+pub fn collect_cloud_repair_refs(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+) -> Vec<AudioRef> {
+    let profile = parse_profile(config);
+    let mut raw: Vec<String> = profile
+        .tiers
+        .iter()
+        .flat_map(|t| t.models.iter().cloned())
+        .collect();
+    if let Some(routers) = config.pointer("/duskrouter/routers").and_then(Value::as_object) {
+        let keys: Vec<String> = routers.keys().cloned().collect();
+        for k in keys {
+            if let Some(chain) = named_repair_chain(config, &k) {
+                raw.extend(chain);
+            }
+        }
+    }
+    let expanded = expand_grouped_refs(config, runtime, &raw);
+    let mut out: Vec<AudioRef> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for ref_str in expanded {
+        let Some(cand) = AudioRef::parse(&ref_str) else { continue };
+        let disp = cand.display();
+        if !seen.insert(disp.clone()) {
+            continue;
+        }
+        if REPAIR_REST.is_resting(&rest_key(&disp)) {
+            continue;
+        }
+        if !profile.allow_thinking_only && is_thinking_only(runtime, &cand) {
+            continue;
+        }
+        let Some(base) = crate::audio::candidate_base(config, &cand, false) else {
+            continue;
+        };
+        if base.trim().is_empty() || crate::proxy::is_local_or_private_base_url(&base) {
+            continue;
+        }
+        out.push(cand);
+    }
+    out
+}
+
+/// Display strings (`conn/model`) of `collect_cloud_repair_refs` for
+/// callers outside the crate (AudioRef itself is crate-private).
+pub fn collect_cloud_repair_ref_strings(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+) -> Vec<String> {
+    collect_cloud_repair_refs(config, runtime)
+        .iter()
+        .map(|c| c.display())
+        .collect()
+}
+
+const TTFT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One streaming TTFT probe against one candidate: tiny prompt,
+/// measure until the first streamed chunk, then drop the stream.
+/// Records TTFT on success only; writes no decision/analytics rows
+/// and never marks the rest tracker.
+pub async fn probe_repair_ttft(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+    cand: &AudioRef,
+    send_no_thinking: bool,
+) -> Result<u64, UpstreamError> {
+    let Some(base) = crate::audio::candidate_base(config, cand, false) else {
+        return Err(UpstreamError::new(
+            ErrorClass::Connect,
+            format!("unknown connection `{}`", cand.conn),
+        ));
+    };
+    let url = upstream::chat_request_url(&base, upstream::Dialect::OpenAiChat);
+    let client = upstream::pinned_http_client_for_url(&url).await?;
+    let mut payload = json!({
+        "model": cand.model,
+        "stream": true,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "Reply with exactly: ok"}]
+    });
+    if send_no_thinking {
+        payload["reasoning_effort"] = json!("none");
+    }
+    let mut headers = HeaderMap::new();
+    crate::audio::apply_auth(&mut headers, false, &crate::audio::upstream_key(runtime, cand));
+    let attempt = async {
+        let started = Instant::now();
+        let resp = client
+            .post(&url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                let class = if e.is_timeout() {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Connect
+                };
+                UpstreamError::new(class, "upstream connect failed")
+            })?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let class = match status {
+                401 | 403 => ErrorClass::Auth,
+                404 => ErrorClass::ModelUnavailable,
+                408 => ErrorClass::Timeout,
+                429 => ErrorClass::RateLimited,
+                400..=499 => ErrorClass::BadRequest,
+                _ => ErrorClass::Server,
+            };
+            return Err(UpstreamError::at(status, class, "upstream repair ttft probe failed"));
+        }
+        let mut stream = resp.bytes_stream();
+        match stream.next().await {
+            Some(Ok(_chunk)) => Ok::<u64, UpstreamError>(started.elapsed().as_millis() as u64),
+            Some(Err(_)) => Err(UpstreamError::new(ErrorClass::Stream, "upstream body failed")),
+            None => Err(UpstreamError::new(ErrorClass::Stream, "upstream empty probe stream")),
+        }
+    };
+    let result = match tokio::time::timeout(TTFT_PROBE_TIMEOUT, attempt).await {
+        Ok(r) => r,
+        Err(_) => Err(UpstreamError::new(ErrorClass::Timeout, "upstream repair ttft probe timed out")),
+    };
+    if let Ok(ms) = result {
+        record_ttft(&cand.display(), ms);
+    }
+    result
+}
+
+/// `probe_repair_ttft` by `conn/model` string (AudioRef is
+/// crate-private, so external callers/tests use this seam).
+pub async fn probe_repair_ttft_ref(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+    ref_str: &str,
+    send_no_thinking: bool,
+) -> Result<u64, UpstreamError> {
+    let cand = AudioRef::parse(ref_str).ok_or_else(|| {
+        UpstreamError::new(ErrorClass::BadRequest, "not a connection/model ref")
+    })?;
+    probe_repair_ttft(config, runtime, &cand, send_no_thinking).await
+}
+
+/// One sequential TTFT poll round over the cloud candidates;
+/// returns how many probes succeeded (and recorded their TTFT).
+pub async fn poll_repair_ttft_once(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+) -> usize {
+    let profile = parse_profile(config);
+    let mut successes = 0;
+    for cand in collect_cloud_repair_refs(config, runtime) {
+        let send_none = send_no_thinking_for(runtime, &cand, &profile);
+        if let Ok(ms) = probe_repair_ttft(config, runtime, &cand, send_none).await {
+            record_ttft(&cand.display(), ms);
+            successes += 1;
+        }
+    }
+    successes
+}
+
+/// Background cloud-TTFT poller: one round immediately, then every
+/// `ttftPollIntervalSecs` (re-read each round); 0 skips polling and
+/// sleeps a minute between checks so the cadence never busy-loops.
+pub fn spawn_repair_ttft_poller(state: crate::AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let config = state.config_value();
+            let runtime = state.proxy_runtime();
+            let interval = parse_profile(&config).ttft_poll_interval_secs;
+            if interval == 0 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+            let _ = poll_repair_ttft_once(&config, &runtime).await;
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+        }
+    })
+}
+
 fn send_no_thinking_for(
     runtime: &crate::proxy::ProxyRuntime,
     cand: &AudioRef,
@@ -1045,4 +1268,45 @@ pub async fn handle_text_repair(
         resp.headers_mut().remove("x-should-retry");
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_cloud_refs_identity_and_exclusions() {
+        let cfg = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": {
+                    "clouduni": {"type": "custom", "baseUrl": "https://api.example.com/v1"},
+                    "localuni": {"type": "custom", "baseUrl": "http://127.0.0.1:9"},
+                    "privuni": {"type": "custom", "baseUrl": "http://10.0.0.5:1234"}
+                },
+                "repair": {
+                    "tiers": [
+                        {"name": "simple", "models": ["clouduni/uni-tier", "localuni/uni-local", "privuni/uni-priv", "ghostuni/uni-missing"]},
+                        {"name": "complex", "models": ["clouduni/uni-complex"]}
+                    ]
+                },
+                "routers": {
+                    "uni-repair": {"kind": "repair", "chain": ["clouduni/uni-named", "clouduni/uni-tier"]},
+                    "uni-voice": {"kind": "transcription", "chain": ["clouduni/uni-nonrepair"]}
+                }
+            }
+        });
+        let rt = crate::proxy::ProxyRuntime::default();
+        let refs = collect_cloud_repair_refs(&cfg, &rt);
+        let displays: Vec<String> = refs.iter().map(|c| c.display()).collect();
+        assert_eq!(
+            displays,
+            vec![
+                "clouduni/uni-tier".to_string(),
+                "clouduni/uni-complex".to_string(),
+                "clouduni/uni-named".to_string(),
+            ],
+            "cloud tier + named-repair refs only, deduped, in profile-then-router order"
+        );
+    }
 }

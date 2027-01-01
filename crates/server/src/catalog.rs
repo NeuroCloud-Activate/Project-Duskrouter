@@ -1470,6 +1470,16 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
         let fresh_models: std::collections::HashSet<String> =
             rows.iter().map(|r| r.model.clone()).collect();
         store.upsert_catalog(rows)?;
+        // Mirror stored priced rows into the PriceBook (the payload
+        // loaders above never see fill/manual/retained prices, e.g.
+        // OpenDesign models priced only by the models.dev fill in an
+        // earlier run), then backfill this conn's stored unpriced
+        // decisions now that rates may exist.
+        if let Ok(stored) = store.catalog_rows_for_conn(&conn.id) {
+            let mut book = price_book.lock().unwrap_or_else(|p| p.into_inner());
+            seed_price_book_from_rows(&mut book, &stored);
+        }
+        backfill_unpriced_conn_decisions(store, price_book, conn);
         // Prune stale rows (Go only): its listing is authoritative for
         // the plan, so dropped non-plan entries (decision/embedding)
         // must disappear instead of lingering under upsert-only refresh.
@@ -1552,6 +1562,127 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
 
 }
 
+/// Seed the in-memory PriceBook from priced catalog rows. Rows are
+/// the post-upsert stored values (payload prices, retained prices,
+/// or fill/manual prices the payload loaders never saw), so this
+/// covers providers whose `/models` payload carries no token prices
+/// (OpenDesign) but whose rows the models.dev fill priced. Rows with
+/// a non-token pricing basis (request/image/audio/dynamic) are
+/// skipped: they have no per-token rates to seed. Payload-loaded
+/// book rates are never clobbered (see `PriceBook::seed_catalog_rates`).
+fn seed_price_book_from_rows(book: &mut PriceBook, rows: &[CatalogRow]) {
+    for row in rows {
+        let caps: Value = row
+            .caps_extra_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or(Value::Null);
+        if matches!(
+            pricing_basis_for_caps(&caps).as_str(),
+            "request" | "image" | "audio" | "dynamic"
+        ) {
+            continue;
+        }
+        book.seed_catalog_rates(
+            &row.conn,
+            &row.model,
+            row.input_per_m,
+            row.output_per_m,
+            row.cached_input_per_m,
+            row.cache_write_per_m,
+            row.price_steps_json.as_deref(),
+            row.step_inherited,
+        );
+    }
+}
+
+/// Backfill stored decisions for `conn` that settled with
+/// `est_cost` NULL (their model was unpriced in the book at settle
+/// time) now that catalog seeding may have priced them. Cost math
+/// is the book's own (`usd_cost_at_w` at the row's timestamp, same
+/// selection/multiplier rules as settlement; uncached input =
+/// prompt - cached - cache-write, mirroring `build_decision_row`).
+/// Rows still unpriced stay NULL - never $0. Actual-at-list
+/// (`api` basis) is mirrored from settlement for pay-as-you-go
+/// kinds only: Go-plan rows keep their actual untouched (the plan
+/// factor lives in merged config, not here - never fabricated),
+/// Claude subscription rows keep `actual` NULL, and rows that
+/// already carry an actual (e.g. upstream-reported) keep it.
+fn backfill_unpriced_conn_decisions(
+    store: &Store,
+    price_book: &Arc<Mutex<PriceBook>>,
+    conn: &ConnectionConfig,
+) {
+    let rows = match store.unpriced_decisions_for_conn(&conn.id) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("unpriced-decision backfill read for {} failed: {e}", conn.id);
+            return;
+        }
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let set_actual_at_list = !conn.kind.is_go()
+        && !matches!(
+            conn.kind,
+            ConnectionKind::ClaudeBridge | ConnectionKind::ClaudeToken
+        );
+    let book = price_book.lock().unwrap_or_else(|p| p.into_inner());
+    let mut updates: Vec<crate::store::CostBackfill> = Vec::new();
+    for row in &rows {
+        let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let cached = row.cached_tokens.max(0) as u64;
+        let write = row.cache_write_tokens.max(0) as u64;
+        let uncached = (row.prompt_tokens.max(0) as u64)
+            .saturating_sub(cached)
+            .saturating_sub(write);
+        let Some(est) = book.usd_cost_at_w(
+            uncached,
+            cached,
+            write,
+            row.completion_tokens.max(0) as u64,
+            &conn.id,
+            model,
+            row.ts_ms,
+        ) else {
+            continue;
+        };
+        let (actual_cost, actual_basis) = if set_actual_at_list
+            && row.actual_cost.is_none()
+            && matches!(row.actual_basis.as_deref(), None | Some("unpriced"))
+        {
+            (Some(est), Some("api".to_string()))
+        } else {
+            (None, None)
+        };
+        updates.push(crate::store::CostBackfill {
+            id: row.id,
+            est_cost: est,
+            actual_cost,
+            actual_basis,
+        });
+    }
+    drop(book);
+    if updates.is_empty() {
+        return;
+    }
+    match store.apply_cost_backfill(&updates) {
+        Ok(()) => {
+            tracing::info!(
+                conn = %conn.id,
+                rows = updates.len(),
+                "backfilled unpriced decisions from catalog prices"
+            );
+        }
+        Err(e) => {
+            tracing::warn!("unpriced-decision backfill write for {} failed: {e}", conn.id);
+        }
+    }
+}
+
 /// Second pass (Task 3 regression fix): after `finish_refresh`
 /// has stored the rows, fetch models.dev and fill ONLY
 /// None/assumed fields on the stored rows, then upsert again.
@@ -1583,6 +1714,7 @@ fn models_dev_provider_candidates(conn: &ConnectionConfig) -> Vec<&str> {
 async fn models_dev_second_pass(
     store: &Arc<Store>,
     candidate_memo: &Arc<Mutex<HashMap<(String, String), (Option<crate::upstream::Candidate>, std::time::Instant)>>>,
+    price_book: &Arc<Mutex<PriceBook>>,
     conn: &ConnectionConfig,
 ) {
     if matches!(conn.kind, ConnectionKind::ElevenLabs) {
@@ -1770,11 +1902,19 @@ async fn models_dev_second_pass(
         if rows.is_empty() {
             return;
         }
+        // The fill priced catalog rows only; mirror those prices into
+        // the PriceBook so settled decisions price instead of
+        // landing unpriced (OpenDesign has no priced payload loader).
+        {
+            let mut book = price_book.lock().unwrap_or_else(|p| p.into_inner());
+            seed_price_book_from_rows(&mut book, &rows);
+        }
         if let Err(e) = store.upsert_catalog(rows) {
             tracing::warn!("models.dev fill upsert for {} failed: {e}", conn.id);
             return;
         }
         candidate_memo.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        backfill_unpriced_conn_decisions(store, price_book, conn);
 }
 
 impl CatalogService {
@@ -1792,9 +1932,10 @@ impl CatalogService {
         }
         let store = Arc::clone(&self.store);
         let memo = Arc::clone(&self.candidate_memo);
+        let price_book = Arc::clone(&self.price_book);
         tokio::runtime::Handle::try_current().ok().map(|rt| {
             rt.spawn(async move {
-                models_dev_second_pass(&store, &memo, &conn).await;
+                models_dev_second_pass(&store, &memo, &price_book, &conn).await;
             })
         })
     }
@@ -7086,7 +7227,7 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let conn = connection_defaults("custom-gw", &ConnectionKind::Custom);
         let memo = Arc::new(Mutex::new(HashMap::new()));
         set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
-        models_dev_second_pass(&store, &memo, &conn).await;
+        models_dev_second_pass(&store, &memo, &Arc::new(Mutex::new(PriceBook::new())), &conn).await;
         set_models_dev_url_override(None);
         // catalog_rows itself page-caps at 50, so re-read for the target
         // with a model-scoped page instead.
@@ -7097,6 +7238,165 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
             Some(1.25),
             "models.dev fill must reach rows beyond the first 50"
         );
+        store.shutdown().unwrap();
+    }
+
+    /// OD regression: a model priced ONLY by the models.dev fill (the
+    /// OD `/models` payload carries no token prices) must land in the
+    /// in-memory PriceBook, and an already-stored unpriced decision
+    /// for it must be backfilled (est + actual at list, basis `api`).
+    /// A genuinely unpriced model stays NULL/unpriced, never $0.
+    #[tokio::test]
+    async fn od_models_dev_fill_seeds_book_and_backfills_decisions() {
+        let _guard = MODELS_DEV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn = connection_defaults("opendesign", &ConnectionKind::OpenDesign);
+        let svc = service_with(store.clone(), vec![conn.clone()]);
+        store
+            .upsert_catalog(vec![
+                CatalogRow {
+                    conn: "opendesign".to_string(),
+                    model: "od-model-1".to_string(),
+                    ..Default::default()
+                },
+                CatalogRow {
+                    conn: "opendesign".to_string(),
+                    model: "od-unpriced".to_string(),
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+        let decision = |request_id: &str, model: &str| crate::store::DecisionRow {
+            ts_ms: 1_700_000_000_000,
+            request_id: request_id.to_string(),
+            conn: Some("opendesign".to_string()),
+            model: Some(model.to_string()),
+            prompt_tokens: Some(100_000),
+            cached_tokens: Some(10_000),
+            cache_write_tokens: Some(0),
+            completion_tokens: Some(20_000),
+            est_cost: None,
+            actual_cost: None,
+            actual_basis: Some("unpriced".to_string()),
+            status: "ok".to_string(),
+            attempts_json: "{}".to_string(),
+            ..Default::default()
+        };
+        store.record_decision(decision("od-req-priced", "od-model-1")).unwrap();
+        store.record_decision(decision("od-req-unpriced", "od-unpriced")).unwrap();
+        store.flush().unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"opendesign":{"models":{
+                    "od-model-1":{"cost":{"input":2.0,"output":8.0,"cache_read":0.5},"limit":{"context":200000,"output":64000},"tool_call":true}
+                }}}"#,
+                "application/json",
+            ))
+            .mount(&mock)
+            .await;
+        set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
+        let handle = svc
+            .spawn_models_dev_second_pass(conn)
+            .expect("models.dev fill spawned");
+        handle.await;
+        set_models_dev_url_override(None);
+        // PriceBook now prices the fill-only model at its catalog rates:
+        // 90k uncached @2 + 10k cached @0.5 + 20k out @8 (per 1M) = 0.345.
+        let book = svc.price_book();
+        let locked = book.lock().unwrap_or_else(|p| p.into_inner());
+        let cost = locked.usd_cost_w(90_000, 10_000, 0, 20_000, "opendesign", "od-model-1");
+        match cost {
+            Some(c) => assert!((c - 0.345).abs() < 1e-9, "fill-seeded book cost {c}"),
+            None => panic!("models.dev fill must seed PriceBook for opendesign/od-model-1"),
+        }
+        drop(locked);
+        // Stored decisions backfilled; the unpriced one stays NULL.
+        let rows = store
+            .decisions_query(&crate::store::DecisionFilter { limit: 10, ..Default::default() })
+            .unwrap();
+        let priced = rows
+            .iter()
+            .find(|r| r.row.request_id == "od-req-priced")
+            .expect("priced decision stored");
+        let est = priced.row.est_cost.expect("backfilled est_cost");
+        assert!((est - 0.345).abs() < 1e-9, "backfilled est {est}");
+        let actual = priced.row.actual_cost.expect("backfilled actual_cost");
+        assert!((actual - 0.345).abs() < 1e-9, "OD actual at list {actual}");
+        assert_eq!(priced.row.actual_basis.as_deref(), Some("api"));
+        let unpriced = rows
+            .iter()
+            .find(|r| r.row.request_id == "od-req-unpriced")
+            .expect("unpriced decision stored");
+        assert_eq!(unpriced.row.est_cost, None, "genuinely unpriced stays NULL, never $0");
+        assert_eq!(unpriced.row.actual_cost, None);
+        assert_eq!(unpriced.row.actual_basis.as_deref(), Some("unpriced"));
+        store.shutdown().unwrap();
+    }
+
+    /// Same price-book seeding on the plain refresh path: a catalog
+    /// row priced before this process started (fill landed in an
+    /// earlier run) must seed the book on refresh and backfill the
+    /// stored unpriced OD decision.
+    #[test]
+    fn od_catalog_refresh_seeds_book_and_backfills_existing_decision() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn = connection_defaults("opendesign", &ConnectionKind::OpenDesign);
+        let svc = service_with(store.clone(), vec![conn.clone()]);
+        store
+            .upsert_catalog_row(CatalogRow {
+                conn: "opendesign".to_string(),
+                model: "od-model-1".to_string(),
+                input_per_m: Some(2.0),
+                output_per_m: Some(8.0),
+                cached_input_per_m: Some(0.5),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .record_decision(crate::store::DecisionRow {
+                ts_ms: 1_700_000_000_000,
+                request_id: "od-req-refresh".to_string(),
+                conn: Some("opendesign".to_string()),
+                model: Some("od-model-1".to_string()),
+                prompt_tokens: Some(100_000),
+                cached_tokens: Some(10_000),
+                cache_write_tokens: Some(0),
+                completion_tokens: Some(20_000),
+                est_cost: None,
+                actual_cost: None,
+                actual_basis: Some("unpriced".to_string()),
+                status: "ok".to_string(),
+                attempts_json: "{}".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.flush().unwrap();
+        // Refresh payload lists the model with no token prices (OD shape).
+        let n = svc
+            .refresh_from_payload("opendesign", r#"{"data":[{"id":"od-model-1"}]}"#)
+            .unwrap();
+        assert_eq!(n, 1);
+        let book = svc.price_book();
+        let locked = book.lock().unwrap_or_else(|p| p.into_inner());
+        let cost = locked.usd_cost_w(90_000, 10_000, 0, 20_000, "opendesign", "od-model-1");
+        match cost {
+            Some(c) => assert!((c - 0.345).abs() < 1e-9, "refresh-seeded book cost {c}"),
+            None => panic!("catalog refresh must seed PriceBook from priced catalog rows"),
+        }
+        drop(locked);
+        let rows = store
+            .decisions_query(&crate::store::DecisionFilter { limit: 10, ..Default::default() })
+            .unwrap();
+        let row = rows.first().expect("decision stored");
+        let est = row.row.est_cost.expect("backfilled est_cost");
+        assert!((est - 0.345).abs() < 1e-9, "backfilled est {est}");
+        let actual = row.row.actual_cost.expect("backfilled actual_cost");
+        assert!((actual - 0.345).abs() < 1e-9, "OD actual at list {actual}");
+        assert_eq!(row.row.actual_basis.as_deref(), Some("api"));
         store.shutdown().unwrap();
     }
 
@@ -7206,7 +7506,7 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let conn = connection_defaults("prov-a", &ConnectionKind::Custom);
         let memo = Arc::new(Mutex::new(HashMap::new()));
         set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
-        models_dev_second_pass(&store, &memo, &conn).await;
+        models_dev_second_pass(&store, &memo, &Arc::new(Mutex::new(PriceBook::new())), &conn).await;
         set_models_dev_url_override(None);
         let rows: HashMap<String, CatalogRow> = store
             .catalog_rows_for_conn("prov-a")
@@ -7282,7 +7582,7 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let conn = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
         let memo = Arc::new(Mutex::new(HashMap::new()));
         set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
-        models_dev_second_pass(&store, &memo, &conn).await;
+        models_dev_second_pass(&store, &memo, &Arc::new(Mutex::new(PriceBook::new())), &conn).await;
         set_models_dev_url_override(None);
         let rows: HashMap<String, CatalogRow> = store
             .catalog_rows_for_conn("opencode-go")
@@ -7360,7 +7660,7 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let conn = connection_defaults("opencode-go", &ConnectionKind::OpenCodeGo);
         let memo = Arc::new(Mutex::new(HashMap::new()));
         set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
-        models_dev_second_pass(&store, &memo, &conn).await;
+        models_dev_second_pass(&store, &memo, &Arc::new(Mutex::new(PriceBook::new())), &conn).await;
         set_models_dev_url_override(None);
         let rows: HashMap<String, CatalogRow> = store
             .catalog_rows_for_conn("opencode-go")
@@ -7418,7 +7718,7 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let conn = connection_defaults("prov-a", &ConnectionKind::Custom);
         let memo = Arc::new(Mutex::new(HashMap::new()));
         set_models_dev_url_override(Some(format!("{}/api.json", mock.uri())));
-        models_dev_second_pass(&store, &memo, &conn).await;
+        models_dev_second_pass(&store, &memo, &Arc::new(Mutex::new(PriceBook::new())), &conn).await;
         set_models_dev_url_override(None);
         let row = &store.catalog_rows_for_conn("prov-a").unwrap()[0];
         let caps: Value = serde_json::from_str(row.caps_extra_json.as_deref().unwrap()).unwrap();

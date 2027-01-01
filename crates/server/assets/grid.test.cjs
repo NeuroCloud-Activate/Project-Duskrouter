@@ -526,6 +526,12 @@ assert.ok(/\.keys-menu-btn\s*\{[^}]*list-style:\s*none/.test(cssTierWidth), "key
 assert.ok(/\.keys-menu-btn::\-webkit-details-marker\s*\{[^}]*display:\s*none/.test(cssTierWidth), "keys: webkit details marker hidden");
 assert.ok(/\.key-row[^{]*\{[^}]*border(-bottom)?:/.test(cssTierWidth), "keys: phone rows separated by border");
 assert.ok(/\.key-meta\s*\{[^}]*white-space:\s*normal/.test(cssTierWidth), "keys: meta line wraps as one muted line, no label stacks");
+// --- Key Models collapsible: single explicit arrow, native marker hidden ---
+assert.ok(/\.key-models > summary\s*\{[^}]*list-style:\s*none/.test(cssTierWidth), "key-models: native marker hidden (single ::after arrow only)");
+assert.ok(/\.key-models > summary::\-webkit-details-marker\s*\{[^}]*display:\s*none/.test(cssTierWidth), "key-models: webkit details marker hidden (no double arrow)");
+assert.ok(/\.key-models > summary::after\s*\{[^}]*content:\s*"▸"/.test(cssTierWidth), "key-models: closed arrow shown");
+assert.ok(/\.key-models\[open\] > summary::after\s*\{[^}]*content:\s*"▾"/.test(cssTierWidth), "key-models: open arrow shown when expanded");
+assert.ok(/\.key-models > summary\s*\{[^}]*min-height:\s*44px[^}]*font-weight:\s*var\(--weight-medium\)[^}]*background:\s*var\(--surface-2\)[^}]*border:\s*var\(--border-width\) solid var\(--border-subtle\)[^}]*border-radius:\s*var\(--radius-sm\)/.test(cssTierWidth), "key-models: summary is a token-styled section label (44px target, medium weight, surface/border/radius)");
 
 // --- Keys borders (2026-12-27): exactly two levels of border on
 // phones — the keys panel and each key card. The table wrapper

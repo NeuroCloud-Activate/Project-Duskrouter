@@ -403,7 +403,10 @@ table.grid col.grid-col-first { width: auto; }
    opening to a searchable bounded list. Same plain row treatment
    everywhere; JS-off still ticks and saves via the form button. */
 .key-models { margin-top: var(--space-1); }
-.key-models > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-size: var(--text-sm); color: var(--text-secondary); }
+.key-models > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: var(--space-2); box-sizing: border-box; padding: var(--space-1) var(--space-3); font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-secondary); background: var(--surface-2); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-sm); list-style: none; }
+.key-models > summary::-webkit-details-marker { display: none; }
+.key-models > summary::after { content: "▸"; flex: none; }
+.key-models[open] > summary::after { content: "▾"; }
 .key-models-search { display: block; margin: var(--space-1) 0; }
 .key-models-search input[type="search"] { width: 100%; box-sizing: border-box; }
 .key-models-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: var(--space-1) 0; }
@@ -931,14 +934,16 @@ details.row-card > summary:has(.tier-model-list) { flex-direction: column; align
 
 /* --- Issue 15: Dynamic Weighting provider sections (single column) --- */
 .dw-providers { display: flex; flex-direction: column; gap: var(--space-2); }
-.dw-provider-body { display: flex; flex-direction: column; gap: var(--space-2); }
+.dw-provider-body { display: flex; flex-direction: column; gap: var(--space-3); }
 @media (max-width: 759px) {
   details.dw-provider > summary.row-summary .row-status { white-space: normal; overflow-wrap: anywhere; margin-left: 0; text-align: left; }
 }
 .app-shell.frame-390 details.dw-provider > summary.row-summary .row-status { white-space: normal; overflow-wrap: anywhere; margin-left: 0; text-align: left; }
-.dw-option { display: flex; align-items: flex-start; gap: var(--space-2); }
+.dw-option { display: flex; align-items: flex-start; gap: var(--space-2); height: auto; max-height: none; min-height: var(--touch-min); }
 .dw-option input { flex: none; }
 .dw-option small { display: block; font-weight: var(--weight-regular); }
+.activity-range-bar { gap: var(--space-2); }
+.activity-range-bar label { display: inline-flex; align-items: center; gap: var(--space-2); margin-bottom: 0; min-height: var(--touch-min); }
 .weights-block + .weights-block { margin-top: var(--space-3); }
 .weights-model-line { margin: 0 0 var(--space-1); }
 .weights-shares { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); margin: 0 0 var(--space-2); }

@@ -60,7 +60,7 @@
 </details>
 
 <div class="card">
-<form method="get" action="/gui/activity" id="activity-range-form" class="grid-toolbar activity-range-bar">
+<form method="get" action="/gui/activity" id="activity-range-form" class="grid-toolbar activity-range-bar" data-auto-from="{{ auto_from }}" data-auto-to="{{ auto_to }}" data-from-24h="{{ preset_from_24h }}" data-to-24h="{{ preset_to_24h }}" data-from-7d="{{ preset_from_7d }}" data-to-7d="{{ preset_to_7d }}" data-from-30d="{{ preset_from_30d }}" data-to-30d="{{ preset_to_30d }}" data-from-all="{{ preset_from_all }}" data-to-all="{{ preset_to_all }}">
 <input type="hidden" name="tier" value="{{ f_tier }}">
 <input type="hidden" name="router" value="{{ f_router }}">
 <input type="hidden" name="result" value="{{ f_result }}">
@@ -71,10 +71,10 @@
 </select>
 </label>
 <label>From
-<input name="from" type="date" value="{{ f_from }}">
+<input name="from" type="date" value="{{ display_from }}">
 </label>
 <label>To
-<input name="to" type="date" value="{{ f_to }}">
+<input name="to" type="date" value="{{ display_to }}">
 </label>
 <button type="submit" class="btn-secondary">Apply</button>
 </form>

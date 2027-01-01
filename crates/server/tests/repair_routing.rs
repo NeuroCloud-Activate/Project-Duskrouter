@@ -471,7 +471,7 @@ async fn thinking_only_model_gated_unless_allowed() {
         .await;
     let cloud = MockServer::start().await;
 
-    let mk_cfg = |allow: bool| {
+    let mk_cfg = |allow: bool, fast_model: &str| {
         json!({
             "version": 1,
             "duskrouter": {
@@ -482,7 +482,7 @@ async fn thinking_only_model_gated_unless_allowed() {
                 },
                 "repair": {
                     "tiers": [
-                        {"name": "simple", "models": ["local/thinker-repair", "fast/plain-repair"]},
+                        {"name": "simple", "models": ["local/thinker-repair", format!("fast/{fast_model}")]},
                         {"name": "complex", "models": ["cloud/big-repair"]}
                     ],
                     "allowThinkingOnly": allow,
@@ -493,7 +493,7 @@ async fn thinking_only_model_gated_unless_allowed() {
     };
 
     // allowThinkingOnly=false: thinker skipped, fast serves.
-    let (base, handle) = spawn(live_state_rt(mk_cfg(false), Some(store.clone()))).await;
+    let (base, handle) = spawn(live_state_rt(mk_cfg(false, "plain-repair"), Some(store.clone()))).await;
     let resp = reqwest::Client::new()
         .post(format!("{base}/v1/text/repair"))
         .bearer_auth(CLIENT_KEY)
@@ -507,8 +507,12 @@ async fn thinking_only_model_gated_unless_allowed() {
     assert_eq!(thinker.received_requests().await.unwrap().len(), 0);
     handle.abort();
 
-    // allowThinkingOnly=true: thinker eligible (first in tier).
-    let (base, handle) = spawn(live_state_rt(mk_cfg(true), Some(store))).await;
+    // allowThinkingOnly=true: thinker eligible (first in tier). A fresh
+    // fast model ref keeps phase 1's recorded TTFT (recorded for
+    // plain-repair above) out of this phase: under quality-band/TTFT
+    // ordering a TTFT-measured bucket-0 model would otherwise outrank
+    // the never-served thinker regardless of configured order.
+    let (base, handle) = spawn(live_state_rt(mk_cfg(true, "plain-repair-allowed"), Some(store))).await;
     let resp = reqwest::Client::new()
         .post(format!("{base}/v1/text/repair"))
         .bearer_auth(CLIENT_KEY)
@@ -630,7 +634,7 @@ fn urldecode(s: &str) -> String {
 // Bare grouped keys (e.g. `glm-5.3-flash` served by any group member)
 // ---------------------------------------------------------------------------
 
-fn grouped_repair_config(a_base: &str, b_base: &str) -> Value {
+fn grouped_repair_config(a_base: &str, b_base: &str, group_key: &str) -> Value {
     json!({
         "version": 1,
         "duskrouter": {
@@ -643,7 +647,7 @@ fn grouped_repair_config(a_base: &str, b_base: &str) -> Value {
             "repair": {
                 "tiers": [
                     {"name": "simple", "models": ["local/fast-repair"]},
-                    {"name": "complex", "models": ["glm-5.3-flash"]}
+                    {"name": "complex", "models": [group_key]}
                 ],
                 "allowThinkingOnly": false,
                 "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
@@ -652,12 +656,13 @@ fn grouped_repair_config(a_base: &str, b_base: &str) -> Value {
     })
 }
 
-/// Store seeded with `glm-5.3-flash` catalog rows on both group
+/// Store seeded with `group_key` catalog rows on both group
 /// members, plus a catalog service over the same store (the canonical
 /// `runtime.catalog` expansion source). The TempDir is returned so it
 /// stays alive for the whole test.
 fn grouped_store_and_state(
     cfg: Value,
+    group_key: &str,
 ) -> (tempfile::TempDir, Arc<duskrouter_server::store::Store>, duskrouter_server::AppState) {
     let dir = tempfile::TempDir::new().unwrap();
     let store = Arc::new(duskrouter_server::store::Store::open(dir.path()).unwrap());
@@ -665,7 +670,7 @@ fn grouped_store_and_state(
         store
             .upsert_catalog_row(duskrouter_server::store::CatalogRow {
                 conn: conn.to_string(),
-                model: "glm-5.3-flash".to_string(),
+                model: group_key.to_string(),
                 caps_extra_json: Some(
                     json!({"api": "chat-completions", "eligible": true}).to_string(),
                 ),
@@ -715,7 +720,7 @@ fn grouped_store_and_state(
 
 #[test]
 fn profile_parse_and_validation_accept_bare_grouped_key() {
-    let cfg = grouped_repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let cfg = grouped_repair_config("http://127.0.0.1:9", "http://127.0.0.1:9", "glm-5.3-flash");
     let p = duskrouter_server::repair::parse_profile(&cfg);
     assert_eq!(
         p.tiers[1].models,
@@ -780,8 +785,8 @@ async fn bare_grouped_key_dispatches_to_live_member() {
         .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("B cleaned.")))
         .mount(&b)
         .await;
-    let cfg = grouped_repair_config(&a.uri(), &b.uri());
-    let (_dir, _store, state) = grouped_store_and_state(cfg);
+    let cfg = grouped_repair_config(&a.uri(), &b.uri(), "glm-5.3-flash-dispatch");
+    let (_dir, _store, state) = grouped_store_and_state(cfg, "glm-5.3-flash-dispatch");
     let (base, handle) = spawn(state).await;
 
     let resp = reqwest::Client::new()
@@ -795,7 +800,7 @@ async fn bare_grouped_key_dispatches_to_live_member() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
         body["model"],
-        json!("cloud-a/glm-5.3-flash"),
+        json!("cloud-a/glm-5.3-flash-dispatch"),
         "bare grouped key expanded to first live member: {body}"
     );
     let received = a.received_requests().await.unwrap();
@@ -822,20 +827,20 @@ async fn bare_grouped_key_lane_busy_member_skips_to_next_member() {
         .expect(1..)
         .mount_as_scoped(&b)
         .await;
-    let cfg = grouped_repair_config(&a.uri(), &b.uri());
-    let (_dir, _store, state) = grouped_store_and_state(cfg);
+    let cfg = grouped_repair_config(&a.uri(), &b.uri(), "glm-5.3-flash-lane");
+    let (_dir, _store, state) = grouped_store_and_state(cfg, "glm-5.3-flash-lane");
     // Both local lanes of the first group member busy (custom conn on
     // a loopback base URL gets 2 repair lanes by default).
     let rt = state.proxy_runtime();
     let _p1 = rt
         .adapter
         .share
-        .try_acquire_lane("cloud-a/glm-5.3-flash", 2)
+        .try_acquire_lane("cloud-a/glm-5.3-flash-lane", 2)
         .expect("lane 1 held");
     let _p2 = rt
         .adapter
         .share
-        .try_acquire_lane("cloud-a/glm-5.3-flash", 2)
+        .try_acquire_lane("cloud-a/glm-5.3-flash-lane", 2)
         .expect("lane 2 held");
     let (base, handle) = spawn(state).await;
 
@@ -850,7 +855,7 @@ async fn bare_grouped_key_lane_busy_member_skips_to_next_member() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
         body["model"],
-        json!("cloud-b/glm-5.3-flash"),
+        json!("cloud-b/glm-5.3-flash-lane"),
         "busy member skipped to next group member: {body}"
     );
     assert_eq!(a.received_requests().await.unwrap().len(), 0, "busy member untouched");
@@ -861,8 +866,8 @@ async fn bare_grouped_key_lane_busy_member_skips_to_next_member() {
 async fn quality_test_with_bare_grouped_key_uses_first_live_member() {
     let (a_base, a_handle) = spawn_gold_upstream().await;
     let (b_base, b_handle) = spawn_gold_upstream().await;
-    let cfg = grouped_repair_config(&a_base, &b_base);
-    let (_dir, _store, state) = grouped_store_and_state(cfg);
+    let cfg = grouped_repair_config(&a_base, &b_base, "glm-5.3-flash-quality");
+    let (_dir, _store, state) = grouped_store_and_state(cfg, "glm-5.3-flash-quality");
     let (base, handle) = spawn(state).await;
 
     let client = reqwest::Client::builder()
@@ -872,7 +877,7 @@ async fn quality_test_with_bare_grouped_key_uses_first_live_member() {
     let resp = client
         .post(format!("{base}/gui/routers/repair-quality-test"))
         .header("content-type", "application/x-www-form-urlencoded")
-        .body("_csrf=csrf-repair&repair_model=glm-5.3-flash")
+        .body("_csrf=csrf-repair&repair_model=glm-5.3-flash-quality")
         .send()
         .await
         .unwrap();
@@ -886,7 +891,7 @@ async fn quality_test_with_bare_grouped_key_uses_first_live_member() {
     let decoded = urldecode(&location);
     assert!(decoded.contains("100/100"), "grouped quality test scores: {decoded}");
     assert_eq!(
-        duskrouter_server::repair::recorded_quality("cloud-a/glm-5.3-flash"),
+        duskrouter_server::repair::recorded_quality("cloud-a/glm-5.3-flash-quality"),
         Some(100.0),
         "stats recorded under the live member that served"
     );
@@ -897,7 +902,7 @@ async fn quality_test_with_bare_grouped_key_uses_first_live_member() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quality_test_with_bare_grouped_key_and_no_catalog_errors_clearly() {
-    let cfg = grouped_repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let cfg = grouped_repair_config("http://127.0.0.1:9", "http://127.0.0.1:9", "glm-5.3-flash");
     let state = live_state(cfg.clone());
     let rt = state.proxy_runtime();
     let err = duskrouter_server::repair::run_quality_test(&cfg, &rt, "glm-5.3-flash")
@@ -947,4 +952,326 @@ async fn gui_repair_tier_save_accepts_bare_grouped_key() {
         Some(json!(["glm-5.3-flash"])),
         "bare grouped key persisted in complex tier: {saved}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cloud TTFT polling + quality-band selection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ttft_poll_interval_default_explicit_and_round_trip() {
+    // Absent key -> default 300.
+    let cfg = repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let p = duskrouter_server::repair::parse_profile(&cfg);
+    assert_eq!(p.ttft_poll_interval_secs, 300, "default TTFT poll interval");
+
+    // Explicit value parses and serializes back.
+    let mut cfg42 = repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    cfg42["duskrouter"]["repair"]["ttftPollIntervalSecs"] = json!(42);
+    let p42 = duskrouter_server::repair::parse_profile(&cfg42);
+    assert_eq!(p42.ttft_poll_interval_secs, 42);
+    assert_eq!(p42.to_json()["ttftPollIntervalSecs"], json!(42), "to_json emits ttftPollIntervalSecs");
+
+    // Round-trip through to_json -> config -> parse_profile.
+    let round = json!({"duskrouter": {"repair": p42.to_json()}});
+    assert_eq!(duskrouter_server::repair::parse_profile(&round).ttft_poll_interval_secs, 42);
+
+    // 0 is preserved (polling disabled).
+    let mut cfg0 = repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    cfg0["duskrouter"]["repair"]["ttftPollIntervalSecs"] = json!(0);
+    assert_eq!(duskrouter_server::repair::parse_profile(&cfg0).ttft_poll_interval_secs, 0);
+}
+
+#[test]
+fn ttft_poll_interval_validation() {
+    let with_ttft = |v: Value| {
+        json!({"duskrouter": {"repair": {
+            "tiers": [{"name": "simple", "models": ["local/fast-repair"]}],
+            "ttftPollIntervalSecs": v
+        }}})
+    };
+    for ok in [json!(0), json!(300), json!(3600)] {
+        assert!(
+            duskrouter_server::config_store::validate_repair_profile(&with_ttft(ok.clone())).is_ok(),
+            "ttftPollIntervalSecs {ok} accepted"
+        );
+    }
+    for bad in [json!(-1), json!("300"), json!(3601), json!(1.5)] {
+        assert!(
+            duskrouter_server::config_store::validate_repair_profile(&with_ttft(bad.clone())).is_err(),
+            "ttftPollIntervalSecs {bad} rejected"
+        );
+    }
+    // Unknown top-level repair keys stay rejected.
+    let unknown = json!({"duskrouter": {"repair": {
+        "tiers": [{"name": "simple", "models": ["local/fast-repair"]}],
+        "bogusKey": 1
+    }}});
+    assert!(duskrouter_server::config_store::validate_repair_profile(&unknown).is_err());
+}
+
+#[test]
+fn order_by_quality_ttft_buckets_then_ttft_then_quality_then_config() {
+    use duskrouter_server::repair::{order_by_quality_ttft, record_quality, record_ttft};
+    // Within the >=90 bucket, fastest TTFT wins over higher quality.
+    let fast90 = "ordx/fast90";
+    let slow95 = "ordx/slow95";
+    record_quality(fast90, 90.0, 100, 0);
+    record_quality(slow95, 95.0, 500, 0);
+    assert_eq!(
+        order_by_quality_ttft(&[slow95.to_string(), fast90.to_string()]),
+        vec![fast90.to_string(), slow95.to_string()],
+        "fastest in top band wins"
+    );
+    // A slow >=90 beats a fast 89 (bucket beats TTFT).
+    let fast89 = "ordx/fast89";
+    let slow90 = "ordx/slow90";
+    record_quality(fast89, 89.0, 10, 0);
+    record_quality(slow90, 90.0, 999, 0);
+    assert_eq!(
+        order_by_quality_ttft(&[fast89.to_string(), slow90.to_string()]),
+        vec![slow90.to_string(), fast89.to_string()],
+        "proven >=90 beats faster 89"
+    );
+    // A proven >=60 beats an unmeasured model regardless of TTFT.
+    let proven60 = "ordx/proven60";
+    let unmeasured = "ordx/unmeasuredfast";
+    record_quality(proven60, 60.0, 9999, 0);
+    record_ttft(unmeasured, 1);
+    assert_eq!(
+        order_by_quality_ttft(&[unmeasured.to_string(), proven60.to_string()]),
+        vec![proven60.to_string(), unmeasured.to_string()],
+        "proven acceptable beats unmeasured"
+    );
+    // All unmeasured: fastest measured TTFT first, then config order.
+    let u_slow = "ordx/u-slow-first";
+    let u_fast = "ordx/u-fast-second";
+    let u_none = "ordx/u-none-third";
+    record_ttft(u_slow, 200);
+    record_ttft(u_fast, 50);
+    assert_eq!(
+        order_by_quality_ttft(&[u_slow.to_string(), u_fast.to_string(), u_none.to_string()]),
+        vec![u_fast.to_string(), u_slow.to_string(), u_none.to_string()],
+        "all-unmeasured falls through to TTFT then config order"
+    );
+    // Exact ties keep configured order.
+    let tie_a = "ordx/tie-a";
+    let tie_b = "ordx/tie-b";
+    record_quality(tie_a, 95.0, 100, 0);
+    record_quality(tie_b, 95.0, 100, 0);
+    assert_eq!(
+        order_by_quality_ttft(&[tie_b.to_string(), tie_a.to_string()]),
+        vec![tie_b.to_string(), tie_a.to_string()],
+        "ties keep config order"
+    );
+    // Same bucket + same TTFT: higher quality wins.
+    let q80 = "ordx/q80-second";
+    let q70 = "ordx/q70-first";
+    record_quality(q80, 80.0, 100, 0);
+    record_quality(q70, 70.0, 100, 0);
+    assert_eq!(
+        order_by_quality_ttft(&[q70.to_string(), q80.to_string()]),
+        vec![q80.to_string(), q70.to_string()],
+        "quality breaks TTFT ties"
+    );
+}
+
+#[test]
+fn cloud_repair_collector_includes_cloud_excludes_local_private_missing() {
+    // Synthetic https bases for cloud connections (no network: the
+    // collector only inspects configured base URLs).
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {
+                "cloudcoll": {"type": "custom", "baseUrl": "https://api.example.com/v1"},
+                "localcoll": {"type": "custom", "baseUrl": "http://127.0.0.1:9"},
+                "privcoll": {"type": "custom", "baseUrl": "http://192.168.55.10:1234"}
+            },
+            "repair": {
+                "tiers": [
+                    {"name": "simple", "models": ["cloudcoll/coll-tier1", "localcoll/coll-local", "privcoll/coll-priv", "ghostcoll/coll-missing"]},
+                    {"name": "complex", "models": ["cloudcoll/coll-tier2"]}
+                ],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            },
+            "routers": {
+                "coll-repair": {"kind": "repair", "chain": ["cloudcoll/coll-named", "cloudcoll/coll-tier1"]},
+                "coll-voice": {"kind": "transcription", "chain": ["cloudcoll/coll-nonrepair"]}
+            }
+        }
+    });
+    let rt = duskrouter_server::proxy::ProxyRuntime::default();
+    let refs = duskrouter_server::repair::collect_cloud_repair_ref_strings(&cfg, &rt);
+    // tier1 + tier2 + named (deduped); local, private, missing-conn and
+    // the non-repair router's ref are all excluded.
+    assert_eq!(
+        refs,
+        vec![
+            "cloudcoll/coll-tier1".to_string(),
+            "cloudcoll/coll-tier2".to_string(),
+            "cloudcoll/coll-named".to_string(),
+        ],
+        "only the three unique cloud refs are collected"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_repair_ttft_measures_first_chunk_and_500_preserves_prior() {
+    let mock = MockServer::start().await;
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+        .expect(1..)
+        .mount_as_scoped(&mock)
+        .await;
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"cloud": {"type": "custom", "baseUrl": mock.uri()}},
+            "repair": {"tiers": [{"name": "simple", "models": ["cloud/probe-ok-ttft-model"]}]}
+        }
+    });
+    let state = live_state(cfg.clone());
+    let rt = state.proxy_runtime();
+    let ms = duskrouter_server::repair::probe_repair_ttft_ref(
+        &cfg,
+        &rt,
+        "cloud/probe-ok-ttft-model",
+        true,
+    )
+    .await
+    .expect("probe succeeds against the SSE mock");
+    assert!(ms < 10_000, "probe ttft within the probe timeout, got {ms}");
+    assert_eq!(
+        duskrouter_server::repair::recorded_ttft_ms("cloud/probe-ok-ttft-model"),
+        Some(ms),
+        "successful probe records TTFT"
+    );
+    let received = mock.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let sent = body_str(&received[0]);
+    assert!(sent.contains("\"stream\":true"), "streaming probe: {sent}");
+    assert!(sent.contains("\"max_tokens\":16"), "small probe budget: {sent}");
+    assert!(sent.contains("\"reasoning_effort\":\"none\""), "no-thinking forced: {sent}");
+    assert!(sent.contains("Reply with exactly: ok"), "probe prompt: {sent}");
+    assert!(sent.contains("probe-ok-ttft-model"), "probe model: {sent}");
+    let auth = received[0]
+        .headers
+        .get("authorization")
+        .map(|v| v.to_str().unwrap_or("").to_string())
+        .unwrap_or_default();
+    assert_eq!(auth, format!("Bearer {UP_KEY}"), "dummy upstream auth header present");
+
+    // A 500 returns Err and leaves the prior recorded TTFT untouched.
+    let mock500 = MockServer::start().await;
+    let _g500 = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&mock500)
+        .await;
+    let cfg500 = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"cloud": {"type": "custom", "baseUrl": mock500.uri()}},
+            "repair": {"tiers": [{"name": "simple", "models": ["cloud/probe-fail-model"]}]}
+        }
+    });
+    let state500 = live_state(cfg500.clone());
+    let rt500 = state500.proxy_runtime();
+    duskrouter_server::repair::record_ttft("cloud/probe-fail-model", 777);
+    let err = duskrouter_server::repair::probe_repair_ttft_ref(
+        &cfg500,
+        &rt500,
+        "cloud/probe-fail-model",
+        true,
+    )
+    .await;
+    assert!(err.is_err(), "500 probe errors");
+    assert_eq!(
+        duskrouter_server::repair::recorded_ttft_ms("cloud/probe-fail-model"),
+        Some(777),
+        "failed probe records nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_repair_ttft_once_skips_loopback_only_refs() {
+    // Test seam: one poll round over a loopback-only profile collects
+    // no cloud refs, succeeds zero times and never calls upstream.
+    // (No test spawns the live background poller.)
+    let mock = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data: {}\n\n"))
+        .mount(&mock)
+        .await;
+    let cfg = repair_config(&mock.uri(), &mock.uri());
+    let state = live_state(cfg.clone());
+    let rt = state.proxy_runtime();
+    let n = duskrouter_server::repair::poll_repair_ttft_once(&cfg, &rt).await;
+    assert_eq!(n, 0, "loopback refs are not cloud-probed");
+    assert_eq!(mock.received_requests().await.unwrap().len(), 0, "upstream untouched");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gui_repair_save_options_ttft_poll_interval_and_reject_over_max() {
+    let cfg = repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let state = live_state(cfg).with_data_dir(dir.path().to_path_buf());
+    let (base, handle) = spawn(state.clone()).await;
+    let (sid, csrf) = state.auth_service().expect("data dir wires auth").create_session();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let post = |body: String| {
+        let client = client.clone();
+        let base = base.clone();
+        let sid = sid.clone();
+        async move {
+            client
+                .post(format!("{base}/gui/routers/repair"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", format!("session={sid}"))
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Valid value persists (and round-trips through the profile rewrite).
+    let resp = post(format!(
+        "_csrf={csrf}&repair_action=save_options&simple_max_words=12&tie_margin_p90=5&ttft_poll_interval_secs=123"
+    ))
+    .await;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    assert!(status == 303 || status == 302, "save_options redirects, got {status}: {text}");
+    assert_eq!(
+        state.config_value().pointer("/duskrouter/repair/ttftPollIntervalSecs").cloned(),
+        Some(json!(123)),
+        "ttft poll interval persisted"
+    );
+
+    // Over-max value is rejected and nothing is saved.
+    let resp = post(format!(
+        "_csrf={csrf}&repair_action=save_options&simple_max_words=12&tie_margin_p90=5&ttft_poll_interval_secs=3601"
+    ))
+    .await;
+    assert_eq!(resp.status().as_u16(), 422, "over-max ttft poll interval rejected");
+    assert_eq!(
+        state.config_value().pointer("/duskrouter/repair/ttftPollIntervalSecs").cloned(),
+        Some(json!(123)),
+        "rejected save leaves config unchanged"
+    );
+    handle.abort();
 }

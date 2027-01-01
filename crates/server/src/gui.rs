@@ -5703,6 +5703,9 @@ pub struct AudioChainCardView {
     pub router_key: String,
     pub kind: String,
     pub callable_name: String,
+    /// Explicit `transcriptionName` override for the name input;
+    /// empty when unset so autosave cannot freeze the derived default.
+    pub callable_name_input: String,
 }
 
 /// One named (`duskrouter.routers.<key>`) decision router card on
@@ -5785,6 +5788,7 @@ pub struct RoutersAudioTemplate {
     pub repair_allow_thinking_only: bool,
     pub repair_tie_margin_p90: usize,
     pub repair_simple_max_words: usize,
+    pub repair_ttft_poll_interval_secs: u64,
     pub router_new_repair: RouterNewView,
     pub named_repair_cards: Vec<AudioChainCardView>,
 }
@@ -5900,6 +5904,21 @@ pub struct ActivityTemplate {
     pub f_range: String,
     pub f_from: String,
     pub f_to: String,
+    // Rendered in the visible date inputs (ET YYYY-MM-DD, auto-filled from
+    // the effective bounds); f_from/f_to above stay the raw overrides for
+    // hidden inputs and export links so presets do not freeze on Apply.
+    pub display_from: String,
+    pub display_to: String,
+    pub auto_from: String,
+    pub auto_to: String,
+    pub preset_from_24h: String,
+    pub preset_to_24h: String,
+    pub preset_from_7d: String,
+    pub preset_to_7d: String,
+    pub preset_from_30d: String,
+    pub preset_to_30d: String,
+    pub preset_from_all: String,
+    pub preset_to_all: String,
     pub range_options: Vec<FilterOptView>,
     pub rows: Vec<ActivityRowView>,
     pub has_rows: bool,
@@ -15293,6 +15312,22 @@ async fn routers_audio_chains_post(backend: State<Shared>, req: Request<Body>) -
             doc["duskrouter"]["audio"] = json!({});
         }
         doc["duskrouter"]["audio"][mode.clone()] = Value::Array(normalized);
+        if mode == "transcription" && form_get(&pc.pairs, "transcription_name").is_some() {
+            let name = pc.field("transcription_name").trim().to_string();
+            if name.is_empty() {
+                if let Some(audio) = doc["duskrouter"]["audio"].as_object_mut() {
+                    audio.remove("transcriptionName");
+                }
+            } else if !crate::config_store::valid_audio_callable_name(&doc, &name) {
+                return audio_chains_reject(
+                    &pc,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Transcription callable name is not valid — nothing was saved.",
+                );
+            } else {
+                doc["duskrouter"]["audio"]["transcriptionName"] = json!(name);
+            }
+        }
     }
     match backend.save_config(doc.clone()).await {
         Ok(_) => {
@@ -15406,6 +15441,22 @@ async fn routers_repair_post(backend: State<Shared>, req: Request<Body>) -> Resp
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            // Installed-dep shortcut: parse_num rejects negative/non-numeric;
+            // the 0..=3600 bound is enforced here (0 disables polling).
+            let ttft_poll = match parse_num(
+                "ttft_poll_interval_secs",
+                profile.ttft_poll_interval_secs as usize,
+            ) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if ttft_poll > 3600 {
+                return reject(
+                    &pc,
+                    "ttft_poll_interval_secs must be between 0 and 3600 \u{2014} nothing was saved.",
+                );
+            }
+            profile.ttft_poll_interval_secs = ttft_poll as u64;
         }
         _ => return reject(&pc, "Unknown repair action \u{2014} nothing was saved."),
     }
@@ -16322,7 +16373,16 @@ async fn build_routers_audio(
             config_revision: gui_config_revision(config),
             router_key: String::new(),
             kind: mode.to_string(),
-            callable_name: refs.first().map(|r| r.rsplit('/').next().unwrap_or(r.as_str()).to_string()).unwrap_or_default(),
+            callable_name: if mode == "transcription" {
+                crate::audio::transcription_callable_name(config)
+            } else {
+                refs.first().map(|r| r.rsplit('/').next().unwrap_or(r.as_str()).to_string()).unwrap_or_default()
+            },
+            callable_name_input: if mode == "transcription" {
+                config.pointer("/duskrouter/audio/transcriptionName").and_then(Value::as_str).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_default()
+            } else {
+                String::new()
+            },
         }
     };
     let make_named_card = |key: &str, mode: &str, refs: &[String]| -> AudioChainCardView {
@@ -16447,6 +16507,7 @@ async fn build_routers_audio(
         repair_allow_thinking_only: repair_profile.allow_thinking_only,
         repair_tie_margin_p90: repair_profile.tie_margin_p90,
         repair_simple_max_words: repair_profile.simple_max_words,
+        repair_ttft_poll_interval_secs: repair_profile.ttft_poll_interval_secs,
         router_new_repair: RouterNewView {
             action: "/gui/routers/router-new".to_string(),
             kind: "repair".to_string(),
@@ -18131,7 +18192,11 @@ fn parse_activity_instant_ms(raw: &str, end_of_day: bool) -> Option<i64> {
     let d = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").ok()?;
     let dt = d.and_hms_opt(0, 0, 0)?;
     let ms = dt.and_local_timezone(tz).single()?.timestamp_millis();
-    Some(if end_of_day { ms + 86_400_000 - 1 } else { ms })
+    if !end_of_day { return Some(ms); }
+    // End of the ET day = next ET midnight - 1ms (23h on spring-forward,
+    // 25h on fall-back; transitions at 02:00 local never hit midnight).
+    let next = (d + chrono::Duration::days(1)).and_hms_opt(0, 0, 0)?;
+    Some(next.and_local_timezone(tz).single()?.timestamp_millis() - 1)
 }
 
 /// Activity date range: 24h default, 7d/30d/all presets, optional from/to
@@ -18156,6 +18221,41 @@ fn activity_range_bounds(range: &str, from: &str, to: &str, now_ms: i64) -> (Opt
         if parsed_from.is_none() && from_ms.is_some_and(|f| f > t) { from_ms = None; }
     }
     (from_ms, to_ms, norm.to_string())
+}
+
+/// Earliest/latest `ts_ms` among matched rows (for the `all` display span).
+fn activity_matched_span(matched: &[Value]) -> (Option<i64>, Option<i64>) {
+    let mut span: (Option<i64>, Option<i64>) = (None, None);
+    for r in matched {
+        if let Some(ts) = r.get("ts_ms").and_then(Value::as_i64) {
+            span.0 = Some(span.0.map_or(ts, |e| e.min(ts)));
+            span.1 = Some(span.1.map_or(ts, |l| l.max(ts)));
+        }
+    }
+    span
+}
+
+/// ET `YYYY-MM-DD` dates to show in the visible From/To inputs for the
+/// effective bounds: preset start / today, the matched span for `all`
+/// (or a dropped preset start), and the explicit instant when overridden.
+fn activity_display_dates(
+    range_norm: &str,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    now_ms: i64,
+    earliest_ms: Option<i64>,
+    latest_ms: Option<i64>,
+) -> (String, String) {
+    let from = match from_ms {
+        Some(f) => et_date_label(f),
+        None => earliest_ms.map(et_date_label).unwrap_or_default(),
+    };
+    let to = match to_ms {
+        Some(t) => et_date_label(t),
+        None if range_norm == "all" => latest_ms.map(et_date_label).unwrap_or_default(),
+        None => et_date_label(now_ms),
+    };
+    (from, to)
 }
 
 fn decision_ts_in_range(row: &Value, from_ms: Option<i64>, to_ms: Option<i64>) -> bool {
@@ -18290,6 +18390,33 @@ async fn build_activity(
     } else {
         format!("/gui/activity?{qs}&limit={}&offset={next_offset}", limit)
     };
+    let (matched_earliest_ms, latest_ms) = activity_matched_span(&matched);
+    // Unbounded-from displays (`all`, dropped preset start) use the true
+    // earliest MATCHING decision (ascending keyset page, same SQL
+    // filters as the listing), not the fetched page's span (which stops
+    // at limit+offset+1 matched rows) and not an unfiltered global
+    // minimum that predates every presented row. Bounded presets pass an
+    // explicit start, so their display ignores this. Fake backends
+    // without a store fall back to the matched span.
+    let first_filter = crate::store::DecisionFilter {
+        router: (f_router != "all" && !f_router.is_empty()).then(|| f_router.to_string()),
+        tier: (f_tier != "all" && !f_tier.is_empty()).then(|| f_tier.to_ascii_uppercase()),
+        status: activity_status_filter(f_result),
+        from_ms,
+        to_ms,
+        ascending: true,
+        limit: 1,
+        ..Default::default()
+    };
+    let (first_page, _) = backend.decisions_query_page(&first_filter).await;
+    let earliest_ms = first_page.first().and_then(|r| r.get("ts_ms").and_then(Value::as_i64)).or(matched_earliest_ms);
+    let (display_from, display_to) = activity_display_dates(&range_norm, from_ms, to_ms, now_ms, earliest_ms, latest_ms);
+    let (preset_from_24h, preset_to_24h) = activity_display_dates("24h", Some(now_ms - 86_400_000), None, now_ms, earliest_ms, latest_ms);
+    let (preset_from_7d, preset_to_7d) = activity_display_dates("7d", Some(now_ms - 7 * 86_400_000), None, now_ms, earliest_ms, latest_ms);
+    let (preset_from_30d, preset_to_30d) = activity_display_dates("30d", Some(now_ms - 30 * 86_400_000), None, now_ms, earliest_ms, latest_ms);
+    let (preset_from_all, preset_to_all) = activity_display_dates("all", None, None, now_ms, earliest_ms, latest_ms);
+    let auto_from = if f_from.trim().is_empty() { display_from.clone() } else { String::new() };
+    let auto_to = if f_to.trim().is_empty() { display_to.clone() } else { String::new() };
     let tpl = ActivityTemplate {
         shell: simple_shell("activity", "Activity", &auth, &config, &lan_url, frame390, "", false, json!({})),
         tier_filters,
@@ -18302,6 +18429,18 @@ async fn build_activity(
         f_range: range_norm.clone(),
         f_from: f_from.to_string(),
         f_to: f_to.to_string(),
+        display_from,
+        display_to,
+        auto_from,
+        auto_to,
+        preset_from_24h,
+        preset_to_24h,
+        preset_from_7d,
+        preset_to_7d,
+        preset_from_30d,
+        preset_to_30d,
+        preset_from_all,
+        preset_to_all,
         range_options: activity_range_options(&range_norm),
         has_rows: !shown.is_empty(),
         rows: shown,
@@ -22838,6 +22977,120 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(resp2.status().as_u16(), 200);
         let body2 = resp2.text().await.unwrap();
         assert!(body2.contains("Chain is empty"), "empty-state explanation shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transcription_card_shows_custom_callable_name() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["audio"]["transcriptionName"] = json!("dictation-local");
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Call this chain <code>dictation-local</code> in transcription requests."), "custom callable name shown");
+        assert!(body.contains("name=\"transcription_name\""), "transcription_name input present");
+        assert!(body.contains("value=\"dictation-local\""), "input carries custom value");
+        assert!(!body.contains("Call this chain <code>mai-transcribe-2.5</code>"), "old first-ref callable no longer shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transcription_name_input_blank_without_override() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["audio"]["transcription"] = json!(["a/whisper", "b/scribe"]);
+            if let Some(audio) = cfg["duskrouter"]["audio"].as_object_mut() {
+                audio.remove("transcriptionName");
+            }
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("name=\"transcription_name\" type=\"text\" value=\"\" placeholder=\"whisper\""), "input blank with default as placeholder: {}", body.get(body.find("transcription_name").unwrap_or(0)..).map(|s| &s[..s.len().min(200)]).unwrap_or(""));
+        assert!(body.contains("Call this chain <code>whisper</code>"), "effective callable name still shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transcription_name_save_and_clear() {
+        let fake = audio_fake_with_chains();
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let sync_config = |fake: &std::sync::Arc<DecisionFakeBackend>| {
+            if let Some(saved) = fake.saved.lock().unwrap().clone() {
+                *fake.config.lock().unwrap() = saved;
+            }
+        };
+        let post = |body: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .post(format!("{base}/gui/routers/audio-chains"))
+                    .header("x-autosave", "1")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let chain = url_encode(r#"["openrouter/microsoft/mai-transcribe-2.5","elevenlabs/scribe_v3"]"#);
+        // Set custom name: key saved, chain unchanged.
+        let r = post(format!("_csrf=&audio_mode=transcription&audio_chain={chain}&transcription_name=dictation-local")).await;
+        assert_eq!(r.status().as_u16(), 200, "save custom name: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved custom name");
+        assert_eq!(saved.pointer("/duskrouter/audio/transcriptionName"), Some(&json!("dictation-local")), "name persisted: {saved}");
+        assert_eq!(saved.pointer("/duskrouter/audio/transcription"), Some(&json!(["openrouter/microsoft/mai-transcribe-2.5", "elevenlabs/scribe_v3"])), "chain unchanged: {saved}");
+        sync_config(&fake);
+        // Blank clears the key (first-model default restored).
+        *fake.saved.lock().unwrap() = None;
+        let r = post(format!("_csrf=&audio_mode=transcription&audio_chain={chain}&transcription_name=")).await;
+        assert_eq!(r.status().as_u16(), 200, "clear name: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved clear");
+        assert_eq!(saved.pointer("/duskrouter/audio/transcriptionName"), None, "name key removed: {saved}");
+        assert_eq!(saved.pointer("/duskrouter/audio/transcription"), Some(&json!(["openrouter/microsoft/mai-transcribe-2.5", "elevenlabs/scribe_v3"])), "chain unchanged on clear: {saved}");
+        sync_config(&fake);
+        // Invalid name rejected 422, nothing written.
+        *fake.saved.lock().unwrap() = None;
+        let bad = url_encode("bad/name");
+        let r = post(format!("_csrf=&audio_mode=transcription&audio_chain={chain}&transcription_name={bad}")).await;
+        assert_eq!(r.status().as_u16(), 422, "bad name rejected: {}", r.text().await.unwrap_or_default());
+        assert!(fake.saved.lock().unwrap().is_none(), "bad name writes nothing");
+        assert_eq!(fake.config.lock().unwrap().pointer("/duskrouter/audio/transcriptionName"), None, "config unchanged after reject");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transcription_name_preserved_on_chain_only_post() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["audio"]["transcriptionName"] = json!("dictation-local");
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let chain = url_encode(r#"["openrouter/microsoft/mai-transcribe-2.5","elevenlabs/scribe_v3"]"#);
+        // Chain-only POST (no transcription_name field) must preserve the saved override.
+        let r = client
+            .post(format!("{base}/gui/routers/audio-chains"))
+            .header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf=&audio_mode=transcription&audio_chain={chain}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "chain-only save: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved chain-only");
+        assert_eq!(saved.pointer("/duskrouter/audio/transcriptionName"), Some(&json!("dictation-local")), "override preserved on chain-only POST: {saved}");
+        assert_eq!(saved.pointer("/duskrouter/audio/transcription"), Some(&json!(["openrouter/microsoft/mai-transcribe-2.5", "elevenlabs/scribe_v3"])), "chain saved: {saved}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -33112,6 +33365,46 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
         assert!(csv.contains("range-recent-model") && !csv.contains("range-old-model"),
             "CSV export uses the same 24h default: {csv}");
+        // Auto-populated display dates (ET YYYY-MM-DD): presets show their
+        // effective bounds, `all` shows the matched span, and explicit
+        // epoch-ms params render as ET dates in the visible inputs while
+        // the raw strings survive in the hidden/export fields.
+        let d0 = et_date_label(now);
+        let d1 = et_date_label(now - 86_400_000);
+        let d7 = et_date_label(now - 7 * 86_400_000);
+        let d9 = et_date_label(now - 9 * 86_400_000);
+        let d10 = et_date_label(now - 10 * 86_400_000);
+        let d11 = et_date_label(now - 11 * 86_400_000);
+        assert!(html.contains(&format!("name=\"from\" type=\"date\" value=\"{d1}\"")), "24h From auto-filled: {html:.200}");
+        assert!(html.contains(&format!("name=\"to\" type=\"date\" value=\"{d0}\"")), "24h To auto-filled to today (ET)");
+        assert!(html.contains(&format!("data-auto-from=\"{d1}\"")) && html.contains(&format!("data-auto-to=\"{d0}\"")),
+            "24h auto-filled baseline carried on the form");
+        assert!(html.contains(&format!("data-from-7d=\"{d7}\"")) && html.contains(&format!("data-to-7d=\"{d0}\"")),
+            "per-preset 7d display dates carried on the form");
+        assert!(html.contains(&format!("data-from-24h=\"{d1}\"")) && html.contains(&format!("data-to-24h=\"{d0}\"")),
+            "per-preset 24h display dates carried on the form");
+        assert!(week.contains(&format!("name=\"from\" type=\"date\" value=\"{d7}\"")), "7d From auto-filled");
+        assert!(week.contains(&format!("name=\"to\" type=\"date\" value=\"{d0}\"")), "7d To auto-filled to today (ET)");
+        assert!(all.contains(&format!("name=\"from\" type=\"date\" value=\"{d10}\"")), "all From = earliest matched row (ET)");
+        assert!(all.contains(&format!("name=\"to\" type=\"date\" value=\"{}\"", et_date_label(now - 3_600_000))), "all To = latest matched row (ET)");
+        assert!(ranged.contains(&format!("name=\"from\" type=\"date\" value=\"{d11}\"")), "explicit from renders as ET date");
+        assert!(ranged.contains(&format!("name=\"to\" type=\"date\" value=\"{d9}\"")), "explicit to renders as ET date");
+        assert!(!ranged.contains(&format!("name=\"from\" type=\"date\" value=\"{old_from}\"")),
+            "epoch-ms string no longer echoed into the date input");
+        assert!(ranged.contains(&format!("value=\"{old_from}\"")) && ranged.contains(&format!("value=\"{old_to}\"")),
+            "raw explicit from/to preserved in hidden fields");
+        assert!(ranged.contains("data-auto-from=\"\"") && ranged.contains("data-auto-to=\"\""),
+            "explicit overrides are not marked auto-filled (Apply keeps them)");
+        // Pure helper: valid YYYY-MM-DD for presets, all-span, explicit, empty.
+        let (pf, pt) = activity_display_dates("24h", Some(now - 86_400_000), None, now, Some(now - 3_600_000), Some(now - 3_600_000));
+        assert_eq!((pf.as_str(), pt.as_str()), (d1.as_str(), d0.as_str()), "24h display dates");
+        let (af2, at2) = activity_display_dates("all", None, None, now, Some(now - 10 * 86_400_000), Some(now - 3_600_000));
+        assert_eq!((af2.as_str(), at2.as_str()), (d10.as_str(), et_date_label(now - 3_600_000).as_str()), "all display dates from matched span");
+        let (ef2, et2) = activity_display_dates("all", None, None, now, None, None);
+        assert_eq!((ef2.as_str(), et2.as_str()), ("", ""), "all with no rows shows empty dates");
+        let (xf, xt) = activity_display_dates("7d", Some(now - 8 * 86_400_000), Some(now - 6 * 86_400_000), now, None, None);
+        assert!(chrono::NaiveDate::parse_from_str(&xf, "%Y-%m-%d").is_ok() && chrono::NaiveDate::parse_from_str(&xt, "%Y-%m-%d").is_ok(),
+            "explicit display dates are valid YYYY-MM-DD: {xf} {xt}");
         let bounds = activity_range_bounds("7d", "", "", now);
         assert_eq!(bounds.2, "7d");
         assert_eq!(bounds.0, Some(now - 7 * 86_400_000));
@@ -33132,11 +33425,109 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let from = parse_activity_instant_ms("2026-01-02", false).unwrap();
         let to = parse_activity_instant_ms("2026-01-02", true).unwrap();
         assert_eq!(to - from, 86_400_000 - 1, "date bounds cover one ET day");
+        // Hardcoded DST end-of-day (ET): spring-forward day is 23h,
+        // fall-back day is 25h; the bound must stay inside the ET day.
+        // YYYY-MM-DD round-trip through start and end-of-day instants.
+        for day in ["2026-01-02", "2026-03-08", "2026-11-01"] {
+            let s = parse_activity_instant_ms(day, false).unwrap();
+            let e = parse_activity_instant_ms(day, true).unwrap();
+            assert_eq!(et_date_label(s), day, "start label round-trips for {day}");
+            assert_eq!(et_date_label(e), day, "end-of-day label stays inside {day}");
+        }
+        let spring_start = parse_activity_instant_ms("2026-03-08", false).unwrap();
+        let spring_end = parse_activity_instant_ms("2026-03-08", true).unwrap();
+        assert_eq!(spring_end - spring_start, 23 * 3_600_000 - 1, "spring-forward ET day is 23h");
+        let fall_start = parse_activity_instant_ms("2026-11-01", false).unwrap();
+        let fall_end = parse_activity_instant_ms("2026-11-01", true).unwrap();
+        assert_eq!(fall_end - fall_start, 25 * 3_600_000 - 1, "fall-back ET day is 25h");
+        assert!(fall_end >= fall_start + 24 * 3_600_000, "23:00 ET row on 2026-11-01 is inside the bound");
         let ef = (now - 8 * 86_400_000).to_string();
         let et = (now - 6 * 86_400_000).to_string();
         let (ff, ft, _) = activity_range_bounds("7d", &ef, &et, now);
         assert_eq!((ff, ft), (Some(now - 8 * 86_400_000), Some(now - 6 * 86_400_000)), "explicit from/to override the preset");
         assert_eq!(activity_range_bounds("bogus", "123", "", now).0, Some(123), "from overrides preset");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_range_zero_rows_shows_preset_dates() {
+        let (_dir, state) = authed_state();
+        // Captured before the request (store fetch) and used consistently
+        // for every expected label below.
+        let now = crate::keys::now_ms();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        let d0 = et_date_label(now);
+        let d1 = et_date_label(now - 86_400_000);
+        assert!(html.contains(&format!("name=\"from\" type=\"date\" value=\"{d1}\"")), "zero-row 24h From = preset start");
+        assert!(html.contains(&format!("name=\"to\" type=\"date\" value=\"{d0}\"")), "zero-row 24h To = today (ET)");
+        assert!(html.contains(&format!("data-from-7d=\"{}\"", et_date_label(now - 7 * 86_400_000))), "zero-row 7d preset From");
+        assert!(html.contains(&format!("data-to-7d=\"{d0}\"")), "zero-row 7d preset To = today (ET)");
+        let all = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(all.contains("name=\"from\" type=\"date\" value=\"\""), "zero-row all From is empty");
+        assert!(all.contains("name=\"to\" type=\"date\" value=\"\""), "zero-row all To is empty");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_range_all_from_is_true_earliest_beyond_page() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let now = crate::keys::now_ms();
+        // 90 rows, one per day: far more than the default 30-row page
+        // (two 31-row keyset pages), so the fetched page span stops well
+        // short of the true earliest row.
+        for i in 0..90i64 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: now - i * 86_400_000 - 3_600_000,
+                request_id: format!("range-many-{i}"),
+                router_key: "auto".to_string(),
+                model: Some(format!("range-many-{i}-model")),
+                tier: Some("SIMPLE".to_string()),
+                status: "ok".to_string(),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        // One older MEDIUM row: unfiltered earliest, but unmatched by tier=SIMPLE.
+        store.record_decision(crate::store::DecisionRow {
+            ts_ms: now - 120 * 86_400_000 - 3_600_000,
+            request_id: "range-many-old-medium".to_string(),
+            router_key: "auto".to_string(),
+            model: Some("range-many-old-medium-model".to_string()),
+            tier: Some("MEDIUM".to_string()),
+            status: "ok".to_string(),
+            attempts_json: "[]".to_string(),
+            ..Default::default()
+        }).unwrap();
+        store.flush().unwrap();
+        let oldest = et_date_label(now - 89 * 86_400_000 - 3_600_000);
+        let global_oldest = et_date_label(now - 120 * 86_400_000 - 3_600_000);
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let all = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(all.contains(&format!("name=\"from\" type=\"date\" value=\"{global_oldest}\"")),
+            "all From = true earliest stored row, not the fetched page span");
+        assert!(all.contains(&format!("data-from-all=\"{global_oldest}\"")),
+            "preset_from_all = true earliest stored row");
+        let paged = client.get(format!("{base}/gui/activity?range=all&offset=30"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(paged.contains(&format!("name=\"from\" type=\"date\" value=\"{global_oldest}\"")),
+            "all From stays the true earliest on later pages");
+        let simple = client.get(format!("{base}/gui/activity?range=all&tier=SIMPLE"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(simple.contains(&format!("name=\"from\" type=\"date\" value=\"{oldest}\"")),
+            "filtered all From = earliest MATCHING (SIMPLE) row, not the older unmatched MEDIUM row");
+        assert!(!simple.contains(&format!("name=\"from\" type=\"date\" value=\"{global_oldest}\"")),
+            "filtered all From must not predate every matching row");
+        assert!(simple.contains(&format!("data-from-all=\"{oldest}\"")),
+            "preset_from_all follows the active filter");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -33227,6 +33618,12 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let js = include_str!("../assets/app.js");
         assert!(js.contains("wireActivityRows"), "app.js wires act-row toggling");
         assert!(js.contains("act-detail"), "app.js toggles act-detail rows");
+        assert!(js.contains("wireActivityRange"), "app.js wires the activity range form");
+        assert!(js.contains("data-auto-from"), "app.js reads the auto-filled date baseline");
+        assert!(form_slice.contains("data-auto-from=") && form_slice.contains("data-from-24h="),
+            "range form carries auto/preset display dates");
+        assert!(form_slice.contains(&format!("name=\"to\" type=\"date\" value=\"{}\"", et_date_label(now))),
+            "To date auto-filled to today (ET)");
     }
 
     #[test]

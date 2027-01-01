@@ -31,12 +31,13 @@
 <section class="card" id="{{ transcription_card.card_id }}">
 <h2>Transcription</h2>
 {% if transcription_card.callable_name != "" %}<p class="muted audio-callable">Call this chain <code>{{ transcription_card.callable_name }}</code> in transcription requests.</p>{% endif %}
-<form method="post" action="/gui/routers/audio-chains" id="{{ transcription_card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ transcription_card.config_revision }}">
+<form method="post" action="/gui/routers/audio-chains" id="{{ transcription_card.form_id }}" data-autosave data-autosave-delayed="true" data-audio-chain data-config-revision="{{ transcription_card.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ transcription_card.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="audio_mode" value="transcription">
 <input type="hidden" name="audio_chain" id="{{ transcription_card.hidden_id }}" value='{{ transcription_card.chain_json }}'>
 <p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
+<p><label>Callable model name <input name="transcription_name" type="text" value="{{ transcription_card.callable_name_input }}" placeholder="{{ transcription_card.callable_name }}"></label> <span class="muted">Leave blank to use the first model's name.</span></p>
 <ol class="audio-chain-list" id="{{ transcription_card.list_id }}">
 {% if transcription_card.empty %}<li class="muted audio-chain-empty">Chain is empty. Add a model below — requests with no pinned ref will have no transcription candidate until you add one.</li>{% endif %}
 {% for r in transcription_card.rows %}<li class="audio-chain-row" data-audio-ref="{{ r.ref_str }}"><span class="audio-chain-num">{{ loop.index }}.</span> <span class="audio-chain-label">{{ r.label }}</span>{% if r.unavailable %} <span class="muted audio-chain-unavailable">unavailable — connection not configured</span>{% endif %} <span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" aria-label="Move {{ r.label }} up"{% if r.up_disabled %} disabled{% endif %}>↑</button> <button type="button" class="btn-icon" data-audio-move="down" aria-label="Move {{ r.label }} down"{% if r.down_disabled %} disabled{% endif %}>↓</button> <button type="button" class="btn-icon" data-audio-remove aria-label="Remove {{ r.label }}">×</button></span></li>{% endfor %}
@@ -157,7 +158,8 @@
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="repair_action" value="save_options">
 <p><label><input type="checkbox" name="allow_thinking_only" value="true"{% if repair_allow_thinking_only %} checked{% endif %}> Allow models that can only think</label></p>
-<p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <button type="submit" class="btn-primary">Save repair options</button></p>
+<p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <label>Cloud TTFT poll (seconds) <input name="ttft_poll_interval_secs" type="number" min="0" max="3600" value="{{ repair_ttft_poll_interval_secs }}"></label></p>
+<p><span class="muted">Polls cloud repair models so each quality band picks the fastest available; 0 disables.</span> <button type="submit" class="btn-primary">Save repair options</button></p>
 </form>
 </section>
 {% for card in named_repair_cards %}

@@ -552,6 +552,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireRouterRows(wireRoot);
     wireGrids(wireRoot);
     wireActivityRows(wireRoot);
+    wireActivityRange(wireRoot);
     wireRefEchoes();
     // Restore typed values BEFORE rewiring: rewiring attaches
     // listeners that could fire a pending save built from the
@@ -627,6 +628,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireRouterRows();
     wireGrids(document);
     wireActivityRows(document);
+    wireActivityRange(document);
     wireSaveState();
     wireComboButtons();
     wireRefEchoes();
@@ -5195,6 +5197,59 @@ function wireGrids(scope) {
     });
   }
 
+  // Activity range bar: the visible From/To inputs are auto-filled with
+  // the preset's effective ET dates, but an unchanged auto-filled date
+  // must not freeze a relative preset on Apply — disable it on submit so
+  // the GET omits it. Edited or explicitly overridden dates (auto is ""
+  // for those) always submit.
+  function activityDateIsAuto(value, auto) {
+    return !!auto && value === auto;
+  }
+  function wireActivityRange(scope) {
+    var root = scope || (typeof document !== "undefined" ? document : null);
+    if (!root || !root.querySelectorAll) return;
+    var forms = [];
+    if (root.getAttribute && root.getAttribute("id") === "activity-range-form") forms.push(root);
+    root.querySelectorAll("#activity-range-form").forEach(function (f) { forms.push(f); });
+    forms.forEach(function (form) {
+      if (form.getAttribute && form.getAttribute("data-range-wired") === "1") return;
+      if (form.setAttribute) form.setAttribute("data-range-wired", "1");
+      var rangeSel = form.querySelector("select[name='range']");
+      var fromIn = form.querySelector("input[name='from']");
+      var toIn = form.querySelector("input[name='to']");
+      if (!rangeSel || !fromIn || !toIn) return;
+      rangeSel.addEventListener("change", function () {
+        var key = rangeSel.value || "24h";
+        var from = form.getAttribute("data-from-" + key) || "";
+        var to = form.getAttribute("data-to-" + key) || "";
+        // A prior submit may have disabled these (e.g. BFCache restore);
+        // changing the preset re-enables them for an explicit override.
+        fromIn.disabled = false;
+        toIn.disabled = false;
+        fromIn.value = from;
+        toIn.value = to;
+        // The new preset's dates are auto-filled: unchanged Apply stays relative.
+        if (form.setAttribute) {
+          form.setAttribute("data-auto-from", from);
+          form.setAttribute("data-auto-to", to);
+        }
+      });
+      form.addEventListener("submit", function () {
+        if (activityDateIsAuto(fromIn.value, form.getAttribute("data-auto-from"))) fromIn.disabled = true;
+        if (activityDateIsAuto(toIn.value, form.getAttribute("data-auto-to"))) toIn.disabled = true;
+      });
+      // BFCache (persisted) / Back restore keeps the submit-disabled
+      // state; re-enable both inputs on any pageshow so an explicit
+      // override stays possible (a fresh load starts enabled anyway).
+      if (typeof window !== "undefined" && window.addEventListener) {
+        window.addEventListener("pageshow", function () {
+          fromIn.disabled = false;
+          toIn.disabled = false;
+        });
+      }
+    });
+  }
+
   function wireCatalogForm() {
     var form = document.getElementById("catalog-filter-form");
     if (!form) return;
@@ -5321,6 +5376,8 @@ function wireGrids(scope) {
     modelEnterPick: modelEnterPick,
     toggleActDetail: toggleActDetail,
     wireActivityRows: wireActivityRows,
+    activityDateIsAuto: activityDateIsAuto,
+    wireActivityRange: wireActivityRange,
       modelComboPointerIsTap: modelComboPointerIsTap,
       zdrVisible: zdrVisible
     };

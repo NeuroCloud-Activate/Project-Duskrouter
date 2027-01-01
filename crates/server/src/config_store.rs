@@ -239,6 +239,25 @@ pub fn validate_named_routers(doc: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `name` may serve as the legacy transcription chain's
+/// custom callable name (`duskrouter.audio.transcriptionName`):
+/// trimmed non-empty, no `/` or whitespace, not a reserved router
+/// key, and no case-insensitive collision with a
+/// `duskrouter.routers` key.
+pub(crate) fn valid_audio_callable_name(config: &Value, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    if RESERVED_ROUTER_KEYS.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+        return false;
+    }
+    match config.pointer("/duskrouter/routers").and_then(Value::as_object) {
+        Some(routers) => !routers.keys().any(|k| k.eq_ignore_ascii_case(trimmed)),
+        None => true,
+    }
+}
+
 /// Repair refs accept `conn/model` **or** a bare grouped key
 /// (no `/`), which resolves to live group members at request time.
 fn repair_ref_ok(s: &str) -> bool {
@@ -248,11 +267,12 @@ fn repair_ref_ok(s: &str) -> bool {
 /// Validate the transcription-repair config: the
 /// `duskrouter.audio.repair` chain (`conn/model` refs or bare
 /// grouped keys) and the optional `duskrouter.repair`
-/// profile object `{tiers, allowThinkingOnly, screening}`. Absent
-/// profile is fine (runtime derives the default from the chain);
-/// a present profile is strict: `tiers` an array of
+/// profile object `{tiers, allowThinkingOnly, ttftPollIntervalSecs,
+/// screening}`. Absent profile is fine (runtime derives the default
+/// from the chain); a present profile is strict: `tiers` an array of
 /// `{name (non-empty), models}` with parseable refs,
-/// `allowThinkingOnly` a bool, `screening` an object of
+/// `allowThinkingOnly` a bool, `ttftPollIntervalSecs` an integer
+/// 0..=3600 (0 disables cloud TTFT polling), `screening` an object of
 /// non-negative integers (`tieMarginP90`, `simpleMaxWords`).
 pub fn validate_repair_profile(doc: &Value) -> Result<(), String> {
     if let Some(chain) = doc.pointer("/duskrouter/audio/repair").filter(|v| !v.is_null()) {
@@ -277,7 +297,7 @@ pub fn validate_repair_profile(doc: &Value) -> Result<(), String> {
         return Err(format!("duskrouter.repair: must be object, got {profile}"));
     };
     for k in obj.keys() {
-        if !matches!(k.as_str(), "tiers" | "allowThinkingOnly" | "screening") {
+        if !matches!(k.as_str(), "tiers" | "allowThinkingOnly" | "ttftPollIntervalSecs" | "screening") {
             return Err(format!("duskrouter.repair: unknown key \"{k}\""));
         }
     }
@@ -321,6 +341,16 @@ pub fn validate_repair_profile(doc: &Value) -> Result<(), String> {
     if let Some(v) = obj.get("allowThinkingOnly").filter(|v| !v.is_null()) {
         if !v.is_boolean() {
             return Err(format!("duskrouter.repair.allowThinkingOnly: must be a bool, got {v}"));
+        }
+    }
+    if let Some(v) = obj.get("ttftPollIntervalSecs").filter(|v| !v.is_null()) {
+        match v.as_u64() {
+            Some(n) if n <= 3600 => {}
+            _ => {
+                return Err(format!(
+                    "duskrouter.repair.ttftPollIntervalSecs: must be an integer 0..=3600, got {v}"
+                ))
+            }
         }
     }
     if let Some(screening) = obj.get("screening").filter(|v| !v.is_null()) {
@@ -3154,6 +3184,21 @@ fn validate_duskrouter_inner(
                             }
                         }
                     }
+                }
+            }
+            // Optional custom callable name for the legacy
+            // transcription chain: absent/null is fine; present (even
+            // empty) must be a valid name, so GUI clears by removing
+            // the key.
+            if let Some(raw) = audio.get("transcriptionName") {
+                if !raw.is_null()
+                    && !raw
+                        .as_str()
+                        .is_some_and(|s| valid_audio_callable_name(merged, s))
+                {
+                    return Err(format!(
+                        "duskrouter.audio.transcriptionName: must be a non-empty callable name with no '/' or whitespace, not reserved and not a named router key, got {raw}"
+                    ));
                 }
             }
         }
@@ -6324,6 +6369,61 @@ mod tests {
         // Malformed routers container itself is rejected.
         assert!(validate_named_routers(&json!({"duskrouter": {"routers": [1]}})).is_err());
         assert!(validate_named_routers(&json!({"duskrouter": {"routers": {"d1": "nope"}}})).is_err());
+    }
+
+    #[test]
+    fn audio_transcription_name_validation() {
+        fn doc(name: Value) -> Value {
+            json!({
+                "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                    "audio": {"transcription": ["custom-gw/whisper-1"],
+                              "transcriptionName": name}}
+            })
+        }
+        fn check(d: &Value) -> Result<(), String> {
+            validate_duskrouter(&build_runtime(&d.to_string()).unwrap())
+        }
+        // Valid override and absent/null override are accepted.
+        assert!(check(&doc(json!("dictation-local"))).is_ok(), "{:?}", check(&doc(json!("dictation-local"))));
+        let no_name = json!({
+            "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                "audio": {"transcription": ["custom-gw/whisper-1"]}}
+        });
+        assert!(check(&no_name).is_ok());
+        assert!(check(&doc(Value::Null)).is_ok());
+        // Rejected: slash, whitespace, empty/blank, reserved, non-string.
+        for bad in [
+            json!("x/y"),
+            json!("a b"),
+            json!(""),
+            json!("   "),
+            json!("auto"),
+            json!("judge"),
+            json!(7),
+        ] {
+            let err = check(&doc(bad.clone())).expect_err("bad transcriptionName rejected");
+            assert!(err.contains("transcriptionName"), "names field: {err} (bad={bad})");
+        }
+        // Rejected: case-insensitive collision with a duskrouter.routers key.
+        let colliding = json!({
+            "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                "audio": {"transcription": ["custom-gw/whisper-1"],
+                          "transcriptionName": "Dictate-Lab"},
+                "routers": {"dictate-lab": {"kind": "transcription",
+                    "chain": ["custom-gw/whisper-1"]}}}
+        });
+        let err = check(&colliding).expect_err("router-key collision rejected");
+        assert!(err.contains("transcriptionName"), "names field: {err}");
+        // The shared predicate agrees with the validation block.
+        let base = doc(json!("dictation-local"));
+        assert!(valid_audio_callable_name(&base, "dictation-local"));
+        assert!(valid_audio_callable_name(&base, "  dictation-local  "));
+        assert!(!valid_audio_callable_name(&base, ""));
+        assert!(!valid_audio_callable_name(&base, "x/y"));
+        assert!(!valid_audio_callable_name(&base, "a b"));
+        assert!(!valid_audio_callable_name(&base, "auto"));
+        assert!(!valid_audio_callable_name(&colliding, "dictate-lab"));
+        assert!(!valid_audio_callable_name(&colliding, "DICTATE-LAB"));
     }
 
     #[test]

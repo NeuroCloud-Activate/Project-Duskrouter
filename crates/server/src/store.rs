@@ -103,6 +103,33 @@ pub struct DecisionRow {
     pub actual_basis: Option<String>,
 }
 
+/// One stored decision still missing `est_cost` (settled while its
+/// model was unpriced in the book), with the stored token counts a
+/// repricing needs. Token counts read back as 0 when NULL.
+#[derive(Debug, Clone, Default)]
+pub struct UnpricedDecision {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub model: Option<String>,
+    pub prompt_tokens: i64,
+    pub cached_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub completion_tokens: i64,
+    pub actual_cost: Option<f64>,
+    pub actual_basis: Option<String>,
+}
+
+/// One repriced decision update: fills `est_cost` (only while still
+/// NULL) and, when `actual_cost` is `Some`, `actual_cost`/`actual_basis`
+/// alongside it.
+#[derive(Debug, Clone, Default)]
+pub struct CostBackfill {
+    pub id: i64,
+    pub est_cost: f64,
+    pub actual_cost: Option<f64>,
+    pub actual_basis: Option<String>,
+}
+
 /// One compact episode rollup (slice 2, spec §5.3): one row per
 /// `(session_id, turn_index)`. `candidate` is the FIRST-serving candidate
 /// (FR3-G4); `served_by_json` lists every distinct serving candidate for
@@ -357,6 +384,7 @@ enum Job {
     Rollup(TaskRollupRow, JobAck),
     RollupJudge(String, i64, i64, Option<String>, JobAck),
     RollupPrune(i64, JobAck),
+    CostBackfill(Vec<CostBackfill>, JobAck),
     Flush(JobAck),
     Shutdown(JobAck),
 }
@@ -375,6 +403,7 @@ impl Job {
             | Job::Rollup(_, a)
             | Job::RollupJudge(.., a)
             | Job::RollupPrune(_, a)
+            | Job::CostBackfill(_, a)
             | Job::Flush(a)
             | Job::Shutdown(a) => a,
         }
@@ -846,6 +875,40 @@ fn execute_job(conn: &Connection, job: &Job) -> Result<()> {
             apply_rollup_judge_conn(conn, sid, *turn, *score, verdict.clone()).map(|_| ())
         }
         Job::RollupPrune(cutoff, _) => rollup_prune_conn(conn, *cutoff).map(|_| ()),
+        Job::CostBackfill(updates, _) => {
+            conn.execute_batch("BEGIN")?;
+            let result = (|| -> Result<()> {
+                let mut with_actual = conn.prepare_cached(
+                    "UPDATE decisions SET est_cost = ?2, actual_cost = ?3, actual_basis = ?4 \
+                     WHERE id = ?1 AND est_cost IS NULL AND actual_cost IS NULL",
+                )?;
+                let mut est_only = conn.prepare_cached(
+                    "UPDATE decisions SET est_cost = ?2 \
+                     WHERE id = ?1 AND est_cost IS NULL",
+                )?;
+                for u in updates {
+                    if u.actual_cost.is_some() {
+                        with_actual.execute(params![u.id, u.est_cost, u.actual_cost, u.actual_basis])?;
+                    } else {
+                        est_only.execute(params![u.id, u.est_cost])?;
+                    }
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => match conn.execute_batch("COMMIT") {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(e.into())
+                    }
+                },
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e)
+                }
+            }
+        }
         Job::Flush(_) => {
             if wal_checkpoint_retry(conn, 2_000) {
                 Ok(())
@@ -1097,6 +1160,53 @@ impl Store {
         self.tx
             .send(Job::Decision(row, ack_tx))
             .map_err(|_| StoreError::ChanClosed)
+    }
+
+    /// Stored decisions for one connection whose `est_cost` is still
+    /// NULL (settled while unpriced), oldest first, with the token
+    /// counts a repricing needs. One bounded scan per call; callers
+    /// run it on catalog refresh, never on the request path.
+    pub fn unpriced_decisions_for_conn(&self, conn: &str) -> Result<Vec<UnpricedDecision>> {
+        self.with_read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, ts_ms, model, COALESCE(prompt_tokens, 0), \
+                 COALESCE(cached_tokens, 0), COALESCE(cache_write_tokens, 0), \
+                 COALESCE(completion_tokens, 0), actual_cost, actual_basis \
+                 FROM decisions WHERE est_cost IS NULL AND conn = ?1 ORDER BY id",
+            )?;
+            let mut out = Vec::new();
+            let rows = stmt.query_map(params![conn], |r| {
+                Ok(UnpricedDecision {
+                    id: r.get(0)?,
+                    ts_ms: r.get(1)?,
+                    model: r.get(2)?,
+                    prompt_tokens: r.get(3)?,
+                    cached_tokens: r.get(4)?,
+                    cache_write_tokens: r.get(5)?,
+                    completion_tokens: r.get(6)?,
+                    actual_cost: r.get(7)?,
+                    actual_basis: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Apply repriced costs through the writer thread (one
+    /// transaction). Only rows whose `est_cost` is still NULL are
+    /// touched, so a concurrent settlement can never be overwritten.
+    pub fn apply_cost_backfill(&self, updates: &[CostBackfill]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<Result<()>>();
+        self.tx
+            .send(Job::CostBackfill(updates.to_vec(), ack_tx))
+            .map_err(|_| StoreError::ChanClosed)?;
+        self.await_ack(ack_rx)
     }
 
     /// B1: grouped token totals per (conn, model) over settled rows.

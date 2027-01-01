@@ -1700,7 +1700,9 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
                     // #15: free-credit rows are credit-covered too.
                     let is_plan_row = go.is_some() || claude || credit_plan;
                     if let Some(split) = class_actual_split(&c, a) {
-                        if stored_actual_cost(r).is_some() && r.actual_basis.as_deref() == Some("api") {
+                        if is_plan_row {
+                            sum_opt(&mut out.classes.actual_attribution_usd, a);
+                        } else if stored_actual_cost(r).is_some() && r.actual_basis.as_deref() == Some("api") {
                             sum_opt4(
                                 &mut out.classes.uncached_actual_usd,
                                 &mut out.classes.cache_read_actual_usd,
@@ -1709,8 +1711,6 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
                                 split,
                             );
                             sum_opt(&mut out.classes.actual_total_usd, a);
-                        } else if is_plan_row {
-                            sum_opt(&mut out.classes.actual_attribution_usd, a);
                         } else {
                             sum_opt4(
                                 &mut out.classes.uncached_actual_usd,
@@ -4266,6 +4266,40 @@ fn non_claude_missing_write_rate_is_estimated() {
         assert!(!s.actual_estimated, "credit-at-face actual is exact");
         let j = summary_json(&s);
         assert_eq!(j["subscriptions"][0]["credit_cap_usd"], 780.0, "od-go-pro credit cap carried");
+    }
+
+    #[test]
+    fn od_credit_plan_stored_api_actual_not_double_counted_with_fee() {
+        // OD backfill stamps stored actual=list, basis "api" (face-value
+        // credit consumption). The $10 fee is the plan_share counted
+        // once, so paid must be the fee alone: the stored actual goes
+        // to attribution only, never the billed split.
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        cfgs.insert("od-1".to_string(), json!({"type": "open-design", "plan": "od-go"}));
+        let mut rates: HashMap<(String, String), AnalyticsRates> = HashMap::new();
+        rates.insert(("od-1".to_string(), "some-model".to_string()), AnalyticsRates {
+            input_per_m: Some(1.0), output_per_m: Some(2.0),
+            cached_input_per_m: Some(0.10), cache_write_per_m: Some(0.20), caps: HashMap::new(), peak_multiplier: 1.0 });
+        let mut r = base_row(936);
+        r.ts_ms = now - 30 * 86_400_000;
+        r.conn = Some("od-1".to_string());
+        r.model = Some("some-model".to_string());
+        r.model_requested = Some("od-1/some-model".to_string());
+        // list = 800@1.0 + 200@0.10 + 300@2.0 per 1M = 0.00142
+        r.est_cost = Some(0.00142);
+        r.actual_cost = Some(0.00142);
+        r.actual_basis = Some("api".to_string());
+        let s = summarize(&[r], "all", &AnalyticsInputs {
+            rates: &rates, conn_cfg: &cfgs, from_ms: None, to_ms: None,
+            now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+        });
+        let c = &s.classes;
+        assert!(c.actual_total_usd.is_none(), "OD credit-plan actual is not billed cash: {:?}", c.actual_total_usd);
+        assert!((c.actual_attribution_usd.unwrap() - 0.00142).abs() < 1e-12,
+            "face-value actual in attribution only: {:?}", c.actual_attribution_usd);
+        assert!((c.paid_total_usd.unwrap() - 10.0).abs() < 1e-9,
+            "paid = od-go fee alone, no list double-count: {:?}", c.paid_total_usd);
     }
 
     #[test]

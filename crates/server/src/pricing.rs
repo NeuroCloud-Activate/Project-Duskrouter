@@ -12,7 +12,7 @@
 //! and `cost.text.*.overrides[].when.context.gt` tiers are parsed from the
 //! payload, never hard-coded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -759,6 +759,11 @@ pub struct PriceBook {
     multipliers: HashMap<String, Vec<Multiplier>>,
     /// Key bare model id -> {plan -> monthly cap USD}.
     caps: HashMap<String, HashMap<String, f64>>,
+    /// Keys whose current rates came from catalog-row seeding
+    /// (`seed_catalog_rates`), so a later catalog seed may refresh
+    /// them while payload-loaded (authoritative) rates are never
+    /// clobbered by a catalog row.
+    catalog_seeded: HashSet<String>,
 }
 
 /// OpenRouter `/models` `pricing` object (per-token USD strings). Shared by
@@ -917,6 +922,94 @@ impl PriceBook {
         self.models.len()
     }
 
+    /// Insert payload-authoritative rates (payload loaders only):
+    /// the key stops counting as catalog-seeded, so catalog seeding
+    /// can never overwrite payload rates afterwards.
+    fn insert_payload_rates(&mut self, key: String, rates: ModelRates) {
+        self.catalog_seeded.remove(&key);
+        self.models.insert(key, rates);
+    }
+
+    /// Seed rates for one priced `catalog_models` row under the exact
+    /// `"{conn}/{model}"` key `lookup` resolves. Covers providers
+    /// whose `/models` payload carries no token prices (e.g.
+    /// OpenDesign) but whose catalog rows were priced by the
+    /// models.dev fill: the fill writes rows only, so without this
+    /// the book stays empty and every settled decision is unpriced.
+    ///
+    /// Both input and output per-1M rates must be present, finite
+    /// and >= 0 (0/0 is a legitimate priced-free model); anything
+    /// else stays unpriced (`None` cost, never $0). A key holding
+    /// payload-loaded rates is left untouched; a key previously
+    /// seeded from the catalog is refreshed. Returns true when a
+    /// rate was inserted/refreshed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_catalog_rates(
+        &mut self,
+        conn: &str,
+        model: &str,
+        input_per_m: Option<f64>,
+        output_per_m: Option<f64>,
+        cached_input_per_m: Option<f64>,
+        cache_write_per_m: Option<f64>,
+        price_steps_json: Option<&str>,
+        step_inherited: bool,
+    ) -> bool {
+        let valid = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0);
+        let (Some(input), Some(output)) = (valid(input_per_m), valid(output_per_m)) else {
+            return false;
+        };
+        let conn = conn.trim().to_ascii_lowercase();
+        let model = model.trim().to_ascii_lowercase();
+        if conn.is_empty() || model.is_empty() {
+            return false;
+        }
+        let key = format!("{conn}/{model}");
+        if self.models.contains_key(&key) && !self.catalog_seeded.contains(&key) {
+            return false;
+        }
+        // Stored step JSON (`aboveTokens` + per-side `*PerM` rates,
+        // missing sides fall back to the base rate; missing cache
+        // sides stay 0.0 so `select` falls back to the step input).
+        let mut steps: Vec<PriceStep> = Vec::new();
+        if let Some(json) = price_steps_json {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(json) {
+                for s in &arr {
+                    let Some(above) = s.get("aboveTokens").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let num = |k: &str, base: f64| {
+                        s.get(k)
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .unwrap_or(base)
+                    };
+                    steps.push(PriceStep {
+                        above_tokens: above,
+                        input_per_m: num("inputPerM", input),
+                        output_per_m: num("outputPerM", output),
+                        cached_input_per_m: num("cachedInputPerM", 0.0),
+                        cache_write_per_m: num("cacheWritePerM", 0.0),
+                    });
+                }
+                steps.sort_by_key(|s| s.above_tokens);
+            }
+        }
+        self.models.insert(
+            key.clone(),
+            ModelRates {
+                input_per_m: input,
+                output_per_m: output,
+                cached_input_per_m: valid(cached_input_per_m),
+                cache_write_per_m: valid(cache_write_per_m),
+                steps,
+                step_inherited,
+            },
+        );
+        self.catalog_seeded.insert(key);
+        true
+    }
+
     /// Seed prices for one connection from its `/models` payload:
     /// per-entry `*_cost_per_token` fields
     /// (top-level or under `model_info`) become `conn/model` rates.
@@ -955,7 +1048,7 @@ impl PriceBook {
             if let (Some(input), Some(output)) = (src("input_cost_per_token"), src("output_cost_per_token")) {
                 let cached = src("cache_read_input_token_cost");
                 let write = src("cache_creation_input_token_cost");
-                self.models.insert(
+                self.insert_payload_rates(
                     format!("{conn}/{}", model.to_ascii_lowercase()),
                     ModelRates {
                         input_per_m: input * 1_000_000.0,
@@ -987,7 +1080,7 @@ impl PriceBook {
                         cache_write_per_m: write,
                     })
                     .collect();
-                self.models.insert(
+                self.insert_payload_rates(
                     format!("{conn}/{}", model.to_ascii_lowercase()),
                     ModelRates {
                         input_per_m: p.input_per_m.unwrap_or(0.0),
@@ -1030,7 +1123,7 @@ impl PriceBook {
                 }
             }
             steps.sort_by_key(|step| step.above_tokens);
-            self.models.insert(
+            self.insert_payload_rates(
                 format!("{conn}/{model}"),
                 ModelRates {
                     input_per_m: input * 1_000_000.0,
@@ -1106,11 +1199,11 @@ impl PriceBook {
             // Finding 3: key under the actual connection when given
             // (sibling ids), and always under the default key so
             // sibling lookups resolve Go prices via `lookup`.
-            self.models.insert(format!("opencode-go/{model}"), rates.clone());
+            self.insert_payload_rates(format!("opencode-go/{model}"), rates.clone());
             if let Some(cid) = conn_id {
                 let key = format!("{}/{model}", cid.to_ascii_lowercase());
                 if key != format!("opencode-go/{model}") {
-                    self.models.insert(key, rates);
+                    self.insert_payload_rates(key, rates);
                 }
             }
             if let Some(mults) = entry.pointer("/cost/multipliers").and_then(Value::as_array) {
@@ -1141,20 +1234,34 @@ impl PriceBook {
     pub fn apply_price_overrides(&mut self, overrides: &Value) {
         let Some(map) = overrides.as_object() else { return };
         for (key, patch) in map {
-            let Some(entry) = self.models.get_mut(key) else {
-                continue;
+            // An override patch makes the entry authoritative again:
+            // drop any catalog-seeded mark so catalog seeding cannot
+            // clobber the patched rates on a later refresh.
+            let patched = {
+                let Some(entry) = self.models.get_mut(key) else {
+                    continue;
+                };
+                let mut patched = false;
+                if let Some(v) = patch.get("inputPerM").and_then(Value::as_f64) {
+                    entry.input_per_m = v;
+                    patched = true;
+                }
+                if let Some(v) = patch.get("outputPerM").and_then(Value::as_f64) {
+                    entry.output_per_m = v;
+                    patched = true;
+                }
+                if let Some(v) = patch.get("cachedInputPerM").and_then(Value::as_f64) {
+                    entry.cached_input_per_m = Some(v);
+                    patched = true;
+                }
+                if let Some(v) = patch.get("cacheWritePerM").and_then(Value::as_f64) {
+                    entry.cache_write_per_m = Some(v);
+                    patched = true;
+                }
+                patched
             };
-            if let Some(v) = patch.get("inputPerM").and_then(Value::as_f64) {
-                entry.input_per_m = v;
-            }
-            if let Some(v) = patch.get("outputPerM").and_then(Value::as_f64) {
-                entry.output_per_m = v;
-            }
-            if let Some(v) = patch.get("cachedInputPerM").and_then(Value::as_f64) {
-                entry.cached_input_per_m = Some(v);
-            }
-            if let Some(v) = patch.get("cacheWritePerM").and_then(Value::as_f64) {
-                entry.cache_write_per_m = Some(v);
+            if patched {
+                self.catalog_seeded.remove(key);
             }
         }
     }
@@ -2314,6 +2421,32 @@ mod tests {
         assert!((c - 3.0).abs() < 1e-9, "mixed-case conn/model key must match, got {c}");
         let bare = b.usd_cost_opt(1_000_000, 0, 0, "custom", "gpt-5-test").unwrap();
         assert!((bare - 1.0).abs() < 1e-9, "mixed-case bare key must match, got {bare}");
+    }
+
+    #[test]
+    fn catalog_seed_does_not_clobber_payload_or_override_rates() {
+        let mut book = PriceBook::new();
+        assert!(book.seed_catalog_rates("conn", "model", Some(1.0), Some(2.0), None, None, None, false));
+        let rates = book.lookup("conn", "model").unwrap();
+        assert!((rates.input_per_m - 1.0).abs() < 1e-9 && (rates.output_per_m - 2.0).abs() < 1e-9);
+
+        // Payload-authoritative rates win over the catalog seed...
+        book.load_from_models_payload(
+            "conn",
+            &serde_json::json!({"data": [{"id": "model", "input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}]}),
+        );
+        let rates = book.lookup("conn", "model").unwrap();
+        assert!((rates.input_per_m - 2.0).abs() < 1e-9 && (rates.output_per_m - 4.0).abs() < 1e-9);
+        // ...and a later catalog seed must not overwrite them.
+        assert!(!book.seed_catalog_rates("conn", "model", Some(10.0), Some(20.0), None, None, None, false));
+        let rates = book.lookup("conn", "model").unwrap();
+        assert!((rates.input_per_m - 2.0).abs() < 1e-9 && (rates.output_per_m - 4.0).abs() < 1e-9);
+
+        // Config overrides are equally authoritative vs. catalog seeding.
+        book.apply_price_overrides(&serde_json::json!({"conn/model": {"inputPerM": 3.0, "outputPerM": 6.0}}));
+        assert!(!book.seed_catalog_rates("conn", "model", Some(10.0), Some(20.0), None, None, None, false));
+        let rates = book.lookup("conn", "model").unwrap();
+        assert!((rates.input_per_m - 3.0).abs() < 1e-9 && (rates.output_per_m - 6.0).abs() < 1e-9);
     }
 }
 

@@ -307,7 +307,7 @@ pre[tabindex="0"]:focus-visible { outline: var(--focus-width) solid var(--focus-
 .keys-table th, .keys-table td { padding: 3px 8px; }
 .keys-table .key-row { padding: 3px 0; }
 .keys-table .key-main { min-height: 28px; }
-.keys-table .key-models > summary { min-height: 28px; padding: 2px 0; font-size: var(--text-xs); }
+.keys-table .key-models > summary { min-height: 28px; padding: 2px var(--space-2); gap: var(--space-1); font-size: var(--text-xs); }
 @media (min-width: 760px) {
   .keys-table .keys-menu-btn { min-width: 28px; min-height: 28px; font-size: var(--text-lg); }
 }
@@ -323,7 +323,7 @@ pre[tabindex="0"]:focus-visible { outline: var(--focus-width) solid var(--focus-
 .key-create-grid > .budget-extra { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2) var(--space-3); grid-column: 1 / -1; }
 .key-create-grid > .budget-extra.is-hidden { display: none; }
 .key-create-grid > .key-create-models { grid-column: 1 / -1; }
-.key-create-grid > .key-create-models > summary { min-height: 28px; padding: 2px 0; }
+.key-create-grid > .key-create-models > summary { min-height: 28px; padding: 2px var(--space-2); }
 .key-create-grid > button { grid-column: 1 / -1; justify-self: start; }
 @media (max-width: 360px) {
   .key-create-grid, .key-create-grid > .budget-extra { grid-template-columns: 1fr; }

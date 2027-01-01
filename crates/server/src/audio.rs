@@ -143,6 +143,29 @@ pub(crate) fn chain_refs(config: &Value, key: &str) -> Vec<AudioRef> {
         .unwrap_or_default()
 }
 
+/// Callable model name for the legacy transcription chain: trimmed
+/// `duskrouter.audio.transcriptionName` override when non-empty, else
+/// the bare tail after the last `/` of the first transcription ref
+/// (the rule formerly inlined in `gui.rs`); `""` when the chain is
+/// empty and no override is set.
+pub(crate) fn transcription_callable_name(config: &Value) -> String {
+    if let Some(name) = config
+        .pointer("/duskrouter/audio/transcriptionName")
+        .and_then(Value::as_str)
+    {
+        let trimmed = trim(name);
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    config
+        .pointer("/duskrouter/audio/transcription")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().filter_map(Value::as_str).next())
+        .map(|first| trim(first.rsplit('/').next().unwrap_or(first)).to_string())
+        .unwrap_or_default()
+}
+
 pub(crate) fn connection_exists(config: &Value, conn: &str) -> bool {
     config
         .pointer("/duskrouter/connections")
@@ -190,6 +213,19 @@ fn resolve_candidates(
             return Err(no_capacity("no audio candidates configured"));
         }
         return Ok((chain, false));
+    }
+    // Custom callable name for the legacy transcription chain (after
+    // pinned and named-router checks); any other bare name falls
+    // through to the same legacy chain below.
+    if key == "transcription" {
+        let callable = transcription_callable_name(config);
+        if !callable.is_empty() && name.eq_ignore_ascii_case(&callable) {
+            let chain = chain_refs(config, key);
+            if chain.is_empty() {
+                return Err(no_capacity("no audio candidates configured"));
+            }
+            return Ok((chain, false));
+        }
     }
     let chain = chain_refs(config, key);
     if chain.is_empty() {
@@ -1608,6 +1644,69 @@ mod tests {
         assert_eq!(cands[0].display(), "tconn-a/legacy-speech");
         // Empty named chain -> resolution error (no_capacity response).
         assert!(resolve_candidates(&cfg, "transcription", "empty-lab").is_err(), "empty named chain must not resolve");
+    }
+
+    #[test]
+    fn transcription_callable_name_uses_override_or_first_ref() {
+        let cfg = json!({
+            "duskrouter": {"audio": {
+                "transcription": ["a/whisper", "b/scribe"],
+                "transcriptionName": "  dictation-local  ",
+            }}
+        });
+        assert_eq!(transcription_callable_name(&cfg), "dictation-local");
+        // Override stays stable when the chain is reordered.
+        let reordered = json!({
+            "duskrouter": {"audio": {
+                "transcription": ["b/scribe", "a/whisper"],
+                "transcriptionName": "dictation-local",
+            }}
+        });
+        assert_eq!(transcription_callable_name(&reordered), "dictation-local");
+        // Blank/absent override falls back to the first ref's bare tail
+        // (after the last `/`).
+        for (cfg, expected) in [
+            (json!({"duskrouter": {"audio": {"transcription": ["a/whisper", "b/scribe"], "transcriptionName": "   "}}}), "whisper"),
+            (json!({"duskrouter": {"audio": {"transcription": ["a/whisper", "b/scribe"]}}}), "whisper"),
+            (json!({"duskrouter": {"audio": {"transcription": ["conn/org/microsoft/mai-transcribe-2.5"]}}}), "mai-transcribe-2.5"),
+        ] {
+            assert_eq!(transcription_callable_name(&cfg), expected);
+        }
+        // Empty chain with no override -> "".
+        assert_eq!(transcription_callable_name(&json!({"duskrouter": {"audio": {"transcription": []}}})), "");
+        assert_eq!(transcription_callable_name(&json!({})), "");
+    }
+
+    #[test]
+    fn custom_transcription_name_resolves_legacy_chain() {
+        let cfg = json!({
+            "duskrouter": {
+                "connections": {
+                    "a": {"type": "custom", "baseUrl": "http://127.0.0.1:11"},
+                    "b": {"type": "custom", "baseUrl": "http://127.0.0.1:12"},
+                },
+                "audio": {
+                    "transcription": ["a/whisper", "b/scribe"],
+                    "transcriptionName": "dictation-local",
+                },
+            }
+        });
+        for requested in ["dictation-local", "Dictation-Local", "duskrouter/dictation-local"] {
+            let (cands, pinned) = resolve_candidates(&cfg, "transcription", requested).expect("custom name resolves");
+            assert!(!pinned, "{requested} must not pin");
+            assert_eq!(cands.len(), 2, "{requested}");
+            assert_eq!(cands[0].display(), "a/whisper", "{requested}");
+            assert_eq!(cands[1].display(), "b/scribe", "{requested}");
+        }
+        // Pinned conn/model with an existing connection still wins.
+        let (cands, pinned) = resolve_candidates(&cfg, "transcription", "a/whisper").expect("pinned resolves");
+        assert!(pinned);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].display(), "a/whisper");
+        // Any other bare name still falls through to the legacy chain.
+        let (cands, pinned) = resolve_candidates(&cfg, "transcription", "something-else").expect("bare name falls through");
+        assert!(!pinned);
+        assert_eq!(cands.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

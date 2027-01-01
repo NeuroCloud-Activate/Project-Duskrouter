@@ -325,6 +325,8 @@ impl AppState {
                 self.clone(),
             );
             slot.push(probes.abort_handle());
+            let repair_ttft = repair::spawn_repair_ttft_poller(self.clone());
+            slot.push(repair_ttft.abort_handle());
         }
     }
 
