@@ -48,6 +48,10 @@ services:
       # default (unset env) is loopback 127.0.0.1:4141 for host/tunnel-only
       # runs; this env line is the container override.
       DUSKROUTER_LISTEN: 0.0.0.0:4141
+      # Public LAN base URL shown on the API keys / MCP page. Without this the
+      # container reports its internal Docker bridge IP (172.x), which LAN
+      # clients cannot reach. Set to the host's routable address.
+      DUSKROUTER_LAN_URL: http://192.168.2.63:4141
       DUSKROUTER_DATA_DIR: /data
       # Internal Claude OAuth sidecar (compose network alias claude-sidecar).
       DUSKROUTER_CLAUDE_SIDECAR_URL: http://claude-sidecar:4142
