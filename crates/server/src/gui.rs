@@ -1942,6 +1942,7 @@ async fn call_api_route(
         ("POST", "/api/dry-run") => crate::api::dry_run(st, req).await,
         ("POST", "/api/jev/test") => crate::api::test_jev(st, req).await,
         ("POST", "/api/keys") => crate::api::create_key(st, req).await,
+        ("GET", "/api/keys") => crate::api::list_keys(st, req).await,
         ("POST", _) if path.starts_with("/api/keys/") && path.ends_with("/revoke") => {
             crate::api::revoke_key(st, req).await
         }
@@ -2390,7 +2391,13 @@ impl GuiBackend for AppStateBackend {
                     list.iter()
                         .map(|rec| {
                             let (api, actual) = keys.period_spend(&rec.id, &rec.budget_period, now);
-                            rec.public_json(api, actual)
+                            let mut v = rec.public_json(api, actual);
+                            // GUI-internal only (never the /api/keys
+                            // response): plaintext for the admin Copy button.
+                            if let Some(p) = &rec.key_plain {
+                                v["keyPlain"] = json!(p);
+                            }
+                            v
                         })
                         .collect::<Vec<Value>>()
                 })
@@ -2995,6 +3002,10 @@ pub struct TierCardView {
     /// A row with an invalid typed line or a hidden/deprecated ref opens
     /// by itself so the problem is visible without hunting for it.
     pub force_open: bool,
+    /// Shadow mode only: most recent hypothetical pick for this tier
+    /// ("Shadow pick: … (would have applied)" or "No recent shadow pick
+    /// recorded"). Empty in live mode so the view is unchanged there.
+    pub shadow_pick_label: String,
 }
 
 #[derive(Clone, Debug)]
@@ -4908,6 +4919,10 @@ pub struct KeyRowView {
     /// True for the Claude sidecar helper key (helper-only profile):
     /// labelled plainly, never "unnamed", with a delete warning.
     pub is_helper_key: bool,
+    /// Plaintext for the per-key ⋮ menu Copy button (admin-only;
+    /// empty when the key predates plaintext storage).
+    pub key_plain: String,
+    pub has_key_plain: bool,
 }
 
 /// One row of the per-key model picker (routers first, then models).
@@ -6336,6 +6351,7 @@ pub fn build_tier_card(tier: &str, lines: &[RankLine], blank_rows: &[usize], ext
         summary_models: tier_summary_models(lines, conn_names),
         model_list: tier_model_list(lines, conn_names),
         force_open: false,
+        shadow_pick_label: String::new(),
         lines: lines_v,
     }
 }
@@ -8218,6 +8234,92 @@ fn row_is_direct(row: &Value) -> bool {
 /// sent even when an old shadow-mode row was stored as shadow).
 fn prediction_is_shadow(row: &Value) -> bool {
     row.get("is_shadow").and_then(Value::as_bool).unwrap_or(false) && !row_is_direct(row)
+}
+
+/// Hypothetical (shadow) pick recorded on one decision row, as a display
+/// ref. Stored shape: `attempts_json.shadowPick{ref,model,provider}` (and
+/// the row's own `conn`/`model` is the pick in shadow rows); API-shaped
+/// rows may carry a top-level/`attempts_json` `hypothetical` string or
+/// object instead. `None` when the row records no shadow pick.
+fn hypothetical_pick_of(row: &Value) -> Option<String> {
+    let from_obj = |o: &Value| -> Option<String> {
+        let ref_s = o.get("ref").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(r) = ref_s {
+            return Some(r.to_string());
+        }
+        let model = o.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let provider = o.get("provider").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if provider.is_empty() || model.starts_with(&format!("{provider}/")) {
+            Some(model.to_string())
+        } else {
+            Some(format!("{provider}/{model}"))
+        }
+    };
+    let from_value = |v: &Value| -> Option<String> {
+        match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Object(_) => from_obj(v),
+            _ => None,
+        }
+    };
+    let attempts: Value = serde_json::from_str(&vstr(row, "attempts_json")).unwrap_or(Value::Null);
+    if let Some(p) = attempts.get("shadowPick").and_then(from_value) {
+        return Some(p);
+    }
+    if let Some(p) = row.get("hypothetical").and_then(from_value) {
+        return Some(p);
+    }
+    if let Some(p) = attempts.get("hypothetical").and_then(from_value) {
+        return Some(p);
+    }
+    // Stored shadow rows: row conn/model IS the hypothetical pick
+    // (pipeline::build_decision_row `picked`); the served baseline
+    // lives in attempts_json.shadowBaseline.
+    if prediction_is_shadow(row) {
+        let model = vstr(row, "model");
+        if !model.is_empty() {
+            let conn = vstr(row, "conn");
+            let mut r = if conn.is_empty() || model.starts_with(&format!("{conn}/")) {
+                model.clone()
+            } else {
+                format!("{conn}/{model}")
+            };
+            let variant = vstr(row, "variant");
+            if !variant.is_empty() && !r.contains('#') {
+                r.push_str(&format!("#{variant}"));
+            }
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Effective-pick label for one tier card in shadow mode: the most recent
+/// hypothetical pick from recent decision rows for this router + tier.
+/// Empty in live mode (view unchanged); plain wording when no recent
+/// shadow record exists for the tier.
+fn shadow_pick_label(decisions: &[Value], router_key: &str, tier: &str, is_shadow: bool) -> String {
+    if !is_shadow {
+        return String::new();
+    }
+    let mut best: Option<(i64, String)> = None;
+    for row in decisions {
+        if !vstr(row, "router").eq_ignore_ascii_case(router_key) {
+            continue;
+        }
+        if !vstr(row, "tier").eq_ignore_ascii_case(tier) {
+            continue;
+        }
+        let Some(pick) = hypothetical_pick_of(row) else { continue };
+        let ts = row.get("ts_ms").and_then(Value::as_i64).unwrap_or(0);
+        if best.as_ref().is_none_or(|(bts, _)| ts > *bts) {
+            best = Some((ts, pick));
+        }
+    }
+    match best {
+        Some((_, pick)) => format!("Shadow pick: {pick} (would have applied)"),
+        None => "No recent shadow pick recorded".to_string(),
+    }
 }
 
 /// Activity paging: "all" means every stored row (offset still applies);
@@ -12020,6 +12122,7 @@ async fn build_routers(
             summary_models: tier_summary_models(&lines_rl, &conn_names),
             model_list: tier_model_list(&lines_rl, &conn_names),
             force_open,
+            shadow_pick_label: shadow_pick_label(&decisions, selected_key, t, mode_value != "enforce"),
         });
     }
 
@@ -18898,6 +19001,8 @@ async fn build_settings_mode(backend: &Shared, headers: &HeaderMap, st: Settings
             models_label,
             model_options,
             is_helper_key,
+            key_plain: vstr(k, "keyPlain"),
+            has_key_plain: !vstr(k, "keyPlain").trim().is_empty(),
         }
     }).collect();
 
@@ -19499,7 +19604,19 @@ async fn keys_revoke_post(backend: State<Shared>, req: Request<Body>) -> Respons
         return gui_error(StatusCode::BAD_REQUEST, "key id required");
     }
     if pc.field("confirm") != "1" {
-        let st = SettingsState { confirm_revoke_id: id.clone(), key_error: format!("Confirm deleting key {id} below — deletion takes effect at once."), return_to: return_to.clone(), ..Default::default() };
+        // Show the key's name, not its hashed id; fall back to the id
+        // when the lookup fails or the key is already gone.
+        let display_name = match backend.forward_api(Method::GET, "/api/keys", None, json!({}), pc.cookie.as_deref(), &pc.auth.csrf).await {
+            Ok((status, v)) if (200..300).contains(&status) => v
+                .get("keys")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find(|r| vstr(r, "id") == id))
+                .map(|r| vstr(r, "name"))
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| id.clone()),
+            _ => id.clone(),
+        };
+        let st = SettingsState { confirm_revoke_id: id.clone(), key_error: format!("Confirm deleting key {display_name} below — deletion takes effect at once."), return_to: return_to.clone(), ..Default::default() };
         if return_to == "/gui/api-keys" {
             let tpl = build_api_keys(&backend, &pc.headers, st, false).await;
             return render_html(&tpl, StatusCode::OK);
@@ -21226,6 +21343,7 @@ mod tests {
         jev_resets: std::sync::Arc<std::sync::Mutex<usize>>,
         jev_status_value: std::sync::Arc<std::sync::Mutex<Value>>,
         catalog_rows: Vec<Value>,
+        decisions: Vec<Value>,
     }
     impl GuiBackend for DecisionFakeBackend {
         fn config(&self) -> BoxFut<'static, Value> {
@@ -21274,6 +21392,10 @@ mod tests {
             let rows = self.catalog_rows.clone();
             Box::pin(async move { rows })
         }
+        fn recent_decisions(&self, _limit: usize) -> BoxFut<'static, Vec<Value>> {
+            let rows = self.decisions.clone();
+            Box::pin(async move { rows })
+        }
     }
     fn decision_fake(jev_url: &str) -> std::sync::Arc<DecisionFakeBackend> {
         std::sync::Arc::new(DecisionFakeBackend {
@@ -21307,6 +21429,7 @@ mod tests {
             jev_resets: std::sync::Arc::new(std::sync::Mutex::new(0)),
             jev_status_value: std::sync::Arc::new(std::sync::Mutex::new(json!({}))),
             catalog_rows: Vec::new(),
+            decisions: Vec::new(),
         })
     }
     async fn spawn_decision_fake(backend: std::sync::Arc<DecisionFakeBackend>) -> String {
@@ -21317,6 +21440,71 @@ mod tests {
             let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routers_shadow_mode_shows_most_recent_hypothetical_pick_per_tier() {
+        let shadow_row = |ts: i64, router: &str, tier: &str, model: &str| {
+            json!({
+                "ts_ms": ts, "router": router, "tier": tier,
+                "conn": "prov", "model": model, "variant": null,
+                "is_shadow": true, "status": "ok",
+                "attempts_json": json!({"shadowPick": {"ref": format!("prov/{model}"), "model": model, "provider": "prov"}}).to_string(),
+            })
+        };
+        let make_fake = |mode: &str| {
+            let mut fake = decision_fake("http://127.0.0.1:9/v1/systemone");
+            {
+                let arc = std::sync::Arc::get_mut(&mut fake).expect("fresh fake");
+                arc.decisions = vec![
+                    // Newest SIMPLE row is live (not shadow): must not win.
+                    json!({
+                        "ts_ms": 3000, "router": "r1", "tier": "SIMPLE",
+                        "conn": "prov", "model": "live-newer-model", "variant": null,
+                        "is_shadow": false, "status": "ok", "attempts_json": "{}",
+                    }),
+                    shadow_row(2000, "r1", "SIMPLE", "shadow-new-model"),
+                    shadow_row(1000, "r1", "SIMPLE", "shadow-old-model"),
+                    // Another router's pick: filtered out by router key.
+                    shadow_row(4000, "other", "MEDIUM", "other-router-model"),
+                ];
+            }
+            *fake.config.lock().unwrap() = json!({
+                "version": 1,
+                "duskrouter": {"connections": {"prov": {"type": "openrouter"}, "openrouter": {"type": "openrouter"}}},
+                "auto": {"mode": mode, "routers": {"r1": {
+                    "name": "R1", "mode": mode,
+                    "tiers": {"SIMPLE": ["prov/configured-simple"], "MEDIUM": ["prov/configured-medium"]}
+                }}}
+            });
+            fake
+        };
+        let client = test_client();
+
+        // Shadow: most recent hypothetical per tier, plain wording when none.
+        let base = spawn_decision_fake(make_fake("shadow")).await;
+        let resp = client.get(format!("{base}/gui/routers?router=r1")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "shadow routers page renders");
+        let html = resp.text().await.unwrap();
+        assert!(
+            html.contains("Shadow pick: prov/shadow-new-model (would have applied)"),
+            "shadow page carries most recent SIMPLE hypothetical pick"
+        );
+        assert!(
+            html.contains("No recent shadow pick recorded"),
+            "tier with no recent shadow record says so plainly"
+        );
+        assert!(!html.contains("shadow-old-model (would have applied)"), "older pick not shown as current");
+        assert!(!html.contains("live-newer-model"), "live row is not a shadow pick");
+        assert!(!html.contains("other-router-model"), "other router's pick filtered out");
+
+        // Live: view unchanged — no shadow-pick wording at all.
+        let base = spawn_decision_fake(make_fake("enforce")).await;
+        let resp = client.get(format!("{base}/gui/routers?router=r1")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "live routers page renders");
+        let html = resp.text().await.unwrap();
+        assert!(!html.contains("Shadow pick:"), "live page shows no shadow pick");
+        assert!(!html.contains("No recent shadow pick recorded"), "live page shows no shadow-empty wording");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -23007,6 +23195,7 @@ async fn decision_tab_renders_active_judge_and_questions() {
             jev_resets: std::sync::Arc::new(std::sync::Mutex::new(0)),
             jev_status_value: std::sync::Arc::new(std::sync::Mutex::new(json!({}))),
             catalog_rows: Vec::new(),
+            decisions: Vec::new(),
         };
         std::sync::Arc::new(f)
     }
@@ -30486,7 +30675,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(html2.contains("id=\"create-key-form\""), "create-key form on new page");
         assert!(html2.contains("<details class=\"row-card key-create-details\" id=\"create-key-details\" open>"), "new alias opens the create form");
         assert!(html2.contains("name=\"profile\""), "profile select on new page");
-        assert!(html2.contains("shown once"), "shown-once wording on new page");
+        assert!(!html2.contains("shown once"), "old shown-once wording removed from new page");
     }
 
     #[tokio::test]
@@ -30550,7 +30739,46 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             .unwrap();
         assert_eq!(again.status().as_u16(), 200);
         let html2 = again.text().await.unwrap();
-        assert!(!html2.contains(&format!("sk-dkr-{created}")), "plaintext never re-rendered");
+        assert!(html2.contains(&format!("data-copy-text=\"sk-dkr-{created}\"")), "plaintext re-rendered for admin Copy button on the list page");
+    }
+
+    #[tokio::test]
+    async fn keys_revoke_confirm_shows_key_name() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let form_token = create_form_token(&client, &base, &cookie).await;
+        let resp = client
+            .post(format!("{base}/gui/keys"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&form_token={form_token}&name=Spokenly&profile=Chat&return_to=%2Fgui%2Fapi-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "create key for revoke test");
+        let html = resp.text().await.unwrap();
+        let key_id = html
+            .split("name=\"key_id\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(str::to_string)
+            .expect("created key row carries its key_id");
+        assert!(key_id.starts_with("key-"), "key id shape: {key_id}");
+        let resp = client
+            .post(format!("{base}/gui/keys/revoke"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&key_id={key_id}&return_to=%2Fgui%2Fapi-keys"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "revoke without confirm asks first");
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("Confirm deleting key Spokenly below"), "confirm banner shows the key NAME");
+        assert!(!html.contains(&format!("Confirm deleting key {key_id} below")), "confirm banner must not show the hashed id");
     }
 
     #[test]

@@ -218,7 +218,7 @@ pub fn mcp_tool_permission(tool: &str) -> Option<&'static str> {
     }
 }
 
-/// SHA-256 hex of a token — the only stored form of any key.
+/// SHA-256 hex of a token — the form used for verification.
 pub fn hash_token(token: &str) -> String {
     let digest = sha2::Sha256::digest(token.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -264,6 +264,10 @@ pub struct KeyRecord {
     /// `None` = every model available (default, and every key created
     /// before this field existed).
     pub allowed_models: Option<Vec<String>>,
+    /// Plaintext token for the admin GUI's Copy button; `None` for
+    /// keys created before plaintext storage existed. Never included
+    /// in `public_json` (the `/api/keys` API stays value-free).
+    pub key_plain: Option<String>,
 }
 
 impl From<&AuthKeyRow> for KeyRecord {
@@ -286,6 +290,7 @@ impl From<&AuthKeyRow> for KeyRecord {
             last_used_ms: r.last_used_ms,
             expires_ms: r.expires_ms,
             allowed_models: if parsed.is_empty() { None } else { Some(parsed) },
+            key_plain: r.key_plain.clone(),
         }
     }
 }
@@ -556,6 +561,7 @@ impl KeyStore {
                 .map(|v| normalize_allowed_models(&v))
                 .filter(|v| !v.is_empty())
                 .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "[]".to_string())),
+            key_plain: Some(plaintext.clone()),
         };
         self.store.auth_upsert_key(&row).map_err(|e| e.to_string())?;
         Ok((KeyRecord::from(&row), plaintext))
@@ -721,6 +727,7 @@ impl KeyStore {
             .ok_or_else(|| format!("unknown key `{id}`"))?;
         let plaintext = generate_virtual_key();
         row.key_hash = hash_token(&plaintext);
+        row.key_plain = Some(plaintext.clone());
         self.store.auth_upsert_key(&row).map_err(|e| e.to_string())?;
         Ok((KeyRecord::from(&row), plaintext))
     }
@@ -872,7 +879,8 @@ mod tests {
         assert_ne!(plain1, plain2, "two creates must differ");
         assert_eq!(rec2.profile, "Chat", "empty profile defaults to Chat");
 
-        // At rest: only the SHA-256 digest is stored.
+        // At rest: the SHA-256 digest verifies the token (plaintext
+        // is stored alongside it for the admin GUI Copy button).
         let stored = ks.store().auth_get_key(&rec.id).unwrap().unwrap();
         assert_eq!(stored.key_hash.len(), 64);
         assert_eq!(stored.key_hash, hash_token(&plain1));
@@ -891,6 +899,21 @@ mod tests {
         assert!(ks.find_by_token(&plain3).is_some());
         ks.revoke_key(&rec.id).unwrap();
         assert!(ks.find_by_token(&plain3).is_none(), "revoked immediately");
+    }
+
+    #[test]
+    fn key_plaintext_round_trips_through_store() {
+        let (_dir, ks) = test_keys();
+        let (rec, plain) = ks.create_key("carol", "Chat", None, None, "daily", "api").unwrap();
+        assert_eq!(rec.key_plain.as_deref(), Some(plain.as_str()), "create keeps plaintext on the record");
+        let stored = ks.store().auth_get_key(&rec.id).unwrap().unwrap();
+        assert_eq!(stored.key_plain.as_deref(), Some(plain.as_str()), "plaintext stored at rest for admin Copy");
+        let listed = ks.list_keys().unwrap();
+        let found = listed.iter().find(|k| k.id == rec.id).expect("created key listed");
+        assert_eq!(found.key_plain.as_deref(), Some(plain.as_str()), "list round-trips the plaintext");
+        let (_r, plain2) = ks.rotate_key(&rec.id).unwrap();
+        let stored2 = ks.store().auth_get_key(&rec.id).unwrap().unwrap();
+        assert_eq!(stored2.key_plain.as_deref(), Some(plain2.as_str()), "rotate stores the new plaintext");
     }
 
     #[test]

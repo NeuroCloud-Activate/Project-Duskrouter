@@ -514,7 +514,8 @@ CREATE TABLE IF NOT EXISTS auth_keys (
   budget_basis TEXT NOT NULL DEFAULT 'api',
   created_ms INTEGER NOT NULL, last_used_ms INTEGER,
   expires_ms INTEGER,
-  allowed_models_json TEXT
+  allowed_models_json TEXT,
+  key_plain TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_auth_keys_hash ON auth_keys(key_hash);
 CREATE TABLE IF NOT EXISTS auth_profiles (
@@ -1794,7 +1795,9 @@ mod lane_cat_store_tests {
 }
 
 /// One virtual-key row (B16/Task 22). `key_hash` is the SHA-256 hex
-/// digest of the plaintext token; plaintext is never stored.
+/// digest of the plaintext token used for verification; `key_plain`
+/// stores the plaintext itself so the admin GUI can offer Copy
+/// (NULL for keys created before this column existed).
 #[derive(Debug, Clone)]
 pub struct AuthKeyRow {
     pub id: String,
@@ -1812,6 +1815,9 @@ pub struct AuthKeyRow {
     /// Per-key model allowlist (JSON array of router names / direct
     /// refs). `None`/NULL = every model (unchanged behaviour).
     pub allowed_models_json: Option<String>,
+    /// Plaintext token for admin-GUI Copy; `None` = not stored
+    /// (key created before this column existed).
+    pub key_plain: Option<String>,
 }
 
 fn auth_key_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthKeyRow> {
@@ -1828,11 +1834,12 @@ fn auth_key_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthKeyRow> {
         last_used_ms: r.get(9)?,
         expires_ms: r.get(10)?,
         allowed_models_json: r.get(11)?,
+        key_plain: r.get(12)?,
     })
 }
 
 const AUTH_KEY_COLS: &str =
-    "id, name, profile, owner, key_hash, budget_amount, budget_period, budget_basis, created_ms, last_used_ms, expires_ms, allowed_models_json";
+    "id, name, profile, owner, key_hash, budget_amount, budget_period, budget_basis, created_ms, last_used_ms, expires_ms, allowed_models_json, key_plain";
 
 impl Store {
     // B16/Task 22 auth persistence. Writes use a short-lived WAL
@@ -1849,18 +1856,20 @@ impl Store {
         self.auth_write(|c| {
             c.execute(
                 &format!(
-                    "INSERT INTO auth_keys ({AUTH_KEY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                    "INSERT INTO auth_keys ({AUTH_KEY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
                      ON CONFLICT(id) DO UPDATE SET name=excluded.name, profile=excluded.profile, \
                      owner=excluded.owner, key_hash=excluded.key_hash, \
                      budget_amount=excluded.budget_amount, budget_period=excluded.budget_period, \
                      budget_basis=excluded.budget_basis, created_ms=excluded.created_ms, \
                      last_used_ms=excluded.last_used_ms, expires_ms=excluded.expires_ms, \
-                     allowed_models_json=excluded.allowed_models_json"
+                     allowed_models_json=excluded.allowed_models_json, \
+                     key_plain=excluded.key_plain"
                 ),
                 params![
                     row.id, row.name, row.profile, row.owner, row.key_hash,
                     row.budget_amount, row.budget_period, row.budget_basis,
-                    row.created_ms, row.last_used_ms, row.expires_ms, row.allowed_models_json
+                    row.created_ms, row.last_used_ms, row.expires_ms, row.allowed_models_json,
+                    row.key_plain
                 ],
             )?;
             Ok(())
@@ -2668,6 +2677,11 @@ fn ensure_auth_key_expiry_column(conn: &Connection) -> Result<()> {
     // keys keep today's behaviour when this column first appears.
     if !cols.iter().any(|c| c == "allowed_models_json") {
         conn.execute("ALTER TABLE auth_keys ADD COLUMN allowed_models_json TEXT", [])?;
+    }
+    // Plaintext for admin-GUI Copy: NULL for keys created before this
+    // column existed (GUI shows the Rotate hint for those).
+    if !cols.iter().any(|c| c == "key_plain") {
+        conn.execute("ALTER TABLE auth_keys ADD COLUMN key_plain TEXT", [])?;
     }
     Ok(())
 }
@@ -3662,6 +3676,7 @@ mod tests {
             last_used_ms: None,
             expires_ms: None,
             allowed_models_json: None,
+            key_plain: None,
         };
         store.auth_upsert_key(&row).unwrap();
         let plan = store
@@ -3832,6 +3847,7 @@ mod tests {
             last_used_ms: Some(1_000),
             expires_ms: None,
             allowed_models_json: None,
+            key_plain: None,
         };
         store.auth_upsert_key(&row).unwrap();
         // Within window (1000 + 60_000 > 2000): unchanged.

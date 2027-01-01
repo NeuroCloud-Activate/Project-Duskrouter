@@ -7,19 +7,19 @@
 {% else %}
 <section class="card">
 {% if show_keys_table && show_create_form && is_admin %}
-<p class="keys-create-action"><a class="btn-primary" href="/gui/api-keys/new" title="Create a new API key — shown once">Create API key</a></p>
+<p class="keys-create-action"><a class="btn-primary" href="/gui/api-keys/new" title="Create a new API key — copy it from its ⋮ menu any time">Create API key</a></p>
 {% endif %}
 {% endif %}
   {% if has_key_error %}<p class="field-error" role="alert">{{ key_error }}</p>{% endif %}
   {% if has_new_key %}
   <div class="new-key-box">
-    <h3>New key — shown once</h3>
-    <p class="muted">Copy it now — this is the only time it is shown.</p>
+    <h3>New key</h3>
+    <p class="muted">Copy it now, or any time later from its ⋮ menu on the API keys page.</p>
     <label>Key for {{ new_key_name }} ({{ new_key_id }})
       <textarea id="new-key-value" rows="3" readonly>{{ new_key_value }}</textarea>
     </label>
-    <button type="button" class="btn-secondary" data-copy-target="#new-key-value" title="Copy the new key (shown once only)">Copy new key</button>
-    <a class="btn-secondary" id="new-key-done" href="/gui/api-keys" title="Go to the API keys list — the key cannot be shown again">Done</a>
+    <button type="button" class="btn-secondary" data-copy-target="#new-key-value" title="Copy the new key">Copy new key</button>
+    <a class="btn-secondary" id="new-key-done" href="/gui/api-keys" title="Go to the API keys list — copy the key from its ⋮ menu any time">Done</a>
   </div>
   {% endif %}
   {% if show_keys_table %}
@@ -41,7 +41,7 @@
     <tbody>
     {% for k in keys %}
       <tr class="key-row">
-        <td data-label="Name" class="keys-name-cell"><span class="key-main"><span class="key-name keys-name-text">{% if k.is_helper_key %}Claude helper's own key{% else %}{{ k.name }}{% endif %}</span><span class="key-profile">{{ k.profile }}</span>{% if is_admin %}<details class="keys-menu"><summary class="keys-menu-btn" aria-label="Key actions for {{ k.name }}" title="Key actions">⋮</summary><div class="keys-menu-panel">{% if confirm_revoke_id == k.id %}<p class="keys-menu-confirm">Delete this key for good?{% if k.is_helper_key %} Warning: Claude usage updates stop until a new helper key is set up.{% endif %}</p><form method="post" action="/gui/keys/revoke" class="inline-form"><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><button type="submit" name="confirm" value="1" class="btn-danger" title="Delete this key for good">Confirm delete</button><a class="btn-secondary" href="{{ return_to }}" title="Keep this key">Cancel</a></form>{% else %}<form method="post" action="/gui/keys/revoke" class="inline-form"><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><button type="submit" class="btn-danger" title="Delete this key (asks to confirm)">Delete</button></form>{% endif %}</div></details>{% endif %}</span><span class="key-meta">{{ k.meta_line }}</span>{% if is_admin %}<details class="key-models" data-key-models="{{ k.id }}"><summary>{{ k.models_label }}</summary><form method="post" action="/gui/keys/models" class="key-models-form" data-autosave><p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><p class="muted">Tick only the routers and models this key may use. Nothing ticked = all models. Changes save on their own.</p><label class="key-models-search"><input type="search" placeholder="Search routers and models" aria-label="Search routers and models" data-key-model-search></label><div class="key-models-list">{% for m in k.model_options %}<label class="check-label key-model-row" data-key-model-row="{{ m.value }}"><input type="checkbox" name="allowed_models" value="{{ m.value }}"{% if m.checked %} checked{% endif %}> {{ m.label }}</label>{% endfor %}</div><button type="submit" class="btn-secondary" title="Save which models this key may use">Save models</button></form></details>{% endif %}</td>
+        <td data-label="Name" class="keys-name-cell"><span class="key-main"><span class="key-name keys-name-text">{% if k.is_helper_key %}Claude helper's own key{% else %}{{ k.name }}{% endif %}</span><span class="key-profile">{{ k.profile }}</span>{% if is_admin %}<details class="keys-menu"><summary class="keys-menu-btn" aria-label="Key actions for {{ k.name }}" title="Key actions">⋮</summary><div class="keys-menu-panel">{% if k.has_key_plain %}<button type="button" class="btn-secondary" data-copy-text="{{ k.key_plain }}" title="Copy this key">Copy key</button>{% else %}<p class="muted">Value not stored for this key — delete it and create a new one</p>{% endif %}{% if confirm_revoke_id == k.id %}<p class="keys-menu-confirm">Delete this key for good?{% if k.is_helper_key %} Warning: Claude usage updates stop until a new helper key is set up.{% endif %}</p><form method="post" action="/gui/keys/revoke" class="inline-form"><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><button type="submit" name="confirm" value="1" class="btn-danger" title="Delete this key for good">Confirm delete</button><a class="btn-secondary" href="{{ return_to }}" title="Keep this key">Cancel</a></form>{% else %}<form method="post" action="/gui/keys/revoke" class="inline-form"><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><button type="submit" class="btn-danger" title="Delete this key (asks to confirm)">Delete</button></form>{% endif %}</div></details>{% endif %}</span><span class="key-meta">{{ k.meta_line }}</span>{% if is_admin %}<details class="key-models" data-key-models="{{ k.id }}"><summary>{{ k.models_label }}</summary><form method="post" action="/gui/keys/models" class="key-models-form" data-autosave><p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p><input type="hidden" name="_csrf" value="{{ shell.csrf }}"><input type="hidden" name="return_to" value="{{ return_to }}"><input type="hidden" name="key_id" value="{{ k.id }}"><p class="muted">Tick only the routers and models this key may use. Nothing ticked = all models. Changes save on their own.</p><label class="key-models-search"><input type="search" placeholder="Search routers and models" aria-label="Search routers and models" data-key-model-search></label><div class="key-models-list">{% for m in k.model_options %}<label class="check-label key-model-row" data-key-model-row="{{ m.value }}"><input type="checkbox" name="allowed_models" value="{{ m.value }}"{% if m.checked %} checked{% endif %}> {{ m.label }}</label>{% endfor %}</div><button type="submit" class="btn-secondary" title="Save which models this key may use">Save models</button></form></details>{% endif %}</td>
         <td data-label="Owner" class="key-col-owner">{{ k.owner }}</td>
         <td data-label="Profile" class="key-col-profile">{{ k.profile }}</td>
         <td data-label="Created" class="key-col-created">{{ k.created }}</td>
@@ -88,7 +88,7 @@
     </div>
     <label>Expires <select name="expires_days"><option value="" selected>Never</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">365 days</option></select></label>
     <details class="key-models key-create-models" data-key-models="create"><summary>Models: All</summary><p class="muted">Tick only the routers and models this key may use. Nothing ticked = all models.</p><label class="key-models-search"><input type="search" placeholder="Search routers and models" aria-label="Search routers and models" data-key-model-search></label><div class="key-models-list">{% for m in create_model_options %}<label class="check-label key-model-row" data-key-model-row="{{ m.value }}"><input type="checkbox" name="allowed_models" value="{{ m.value }}"{% if m.checked %} checked{% endif %}> {{ m.label }}</label>{% endfor %}</div></details>
-    <button type="submit" class="btn-primary" title="Create a key — shown once">Create key (shown once)</button>
+    <button type="submit" class="btn-primary" title="Create a key — copy it from its ⋮ menu any time">Create key</button>
   </form>
   <p class="muted">Over the spend cap, requests are turned away until the cap period resets. Use a key from the keys list.</p>
   </details>
@@ -138,7 +138,7 @@
   <p class="muted">Paste this address into your other program:</p>
   <p><code>{{ mcp_url }}</code></p>
   <button type="button" class="btn-secondary" data-copy-text="{{ mcp_url }}" title="Copy address">Copy address</button>
-  <p>Use a key from the keys list — copy it when it is created, since it is shown only then.</p>
+  <p>Use a key from the keys list — copy it from its ⋮ menu on the API keys page any time.</p>
   <p class="muted">Details for other programs:</p>
   <p><a href="/api/openapi.json">Open the details page</a></p>
   <p class="muted">Setup snippet:</p>
