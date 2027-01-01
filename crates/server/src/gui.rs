@@ -3726,6 +3726,15 @@ pub fn home_tiles_from_summary(s: &Value, mode_value: &str) -> (String, String, 
     (req, saved, note, cost, stay)
 }
 
+/// Home routing-overhead tiles from one analytics summary doc:
+/// `latency.overhead_p50/p95` (DarkRouter's own routing time).
+/// Unknown renders the dash, never `0 ms`.
+pub fn home_overhead_from_summary(s: &Value) -> (String, String) {
+    let p50 = s.pointer("/latency/overhead_p50").and_then(Value::as_f64).filter(|x| x.is_finite());
+    let p95 = s.pointer("/latency/overhead_p95").and_then(Value::as_f64).filter(|x| x.is_finite());
+    (ms_opt(p50), ms_opt(p95))
+}
+
 /// Honest range note for Savings: unknown ranges fall back to 7d but
 /// say so (the API returns 400; the GUI never silently pretends).
 pub fn savings_range_note(range_raw: &str) -> String {
@@ -4827,12 +4836,19 @@ pub struct ActivityRowView {
     /// Short closed-cell judge text: serving judge name (+ `(fallback)`)
     /// and latency; full chain stays in `prob_note` (hover/tap detail).
     pub judge_summary: String,
+    /// Merged compact routing cell: why · judge · picked rule (deduped).
+    /// Full why/prob_note/rule text stays in the act-detail row.
+    pub routing_summary: String,
     pub attempts_chain: String,
     pub overhead_label: String,
+    /// Raw routing overhead ms (None unknown) for the numeric Overhead column.
+    pub overhead_ms: Option<f64>,
     pub ttft_label: String,
     pub tokens_label: String,
     pub cost_label: String,
     pub savings_label: String,
+    /// Per-request saving: API list (est_cost) - actual cost; "" when either unknown.
+    pub saved_label: String,
     pub list_label: String,
     pub actual_label: String,
     pub actual_est_mark: bool,
@@ -5007,6 +5023,98 @@ pub struct SavingsModelView {
     pub list_partial: bool,
     pub actual_partial: bool,
 }
+/// Savings plan-window + used figure from one provider meter entry
+/// (the same allowance doc `build_usage_windows` reads for the
+/// Providers/Models meters): a fresh meter wins — plan window is the
+/// anchored cycle ending at its reset, used is its Used percentage,
+/// labelled with the window/basis. Absent/stale/error meters fall
+/// back to the caller's derived utilization fraction, marked
+/// "derived", and the window says plainly no meter reported.
+#[derive(Clone, Debug, Default)]
+pub struct SavingsMeterView {
+    pub plan_window: String,
+    pub plan_used: String,
+    pub meter_used: bool,
+}
+
+pub fn savings_meter_view(entry: Option<&Value>, now_ms: i64, fallback_used: Option<f64>) -> SavingsMeterView {
+    let fallback = |plan_window: String| SavingsMeterView {
+        plan_window,
+        plan_used: match fallback_used.filter(|x| x.is_finite() && *x >= 0.0) {
+            Some(f) => format!("{:.0}% used (derived est.)", (f.clamp(0.0, 1.0) * 100.0).round()),
+            None => "—".to_string(),
+        },
+        meter_used: false,
+    };
+    let Some(entry) = entry else {
+        return fallback("No provider meter reported".to_string());
+    };
+    if matches!(entry.get("status").and_then(Value::as_str), Some("error" | "auth_failed")) {
+        return fallback("No provider meter reported".to_string());
+    }
+    // Fresh windows only (build_usage_windows gates on the core
+    // freshness window); prefer the monthly plan cycle, then weekly,
+    // then the 5-hour window.
+    let windows = build_usage_windows(Some(entry), now_ms);
+    let pick = ["Monthly", "Weekly", "5-hour"].iter().find_map(|label| {
+        windows.iter().find(|w| w.label == *label)
+    });
+    let Some(win) = pick else {
+        return fallback("No provider meter reported".to_string());
+    };
+    let key = match win.label.as_str() {
+        "Monthly" => "monthly",
+        "Weekly" => "weekly",
+        _ => "5h",
+    };
+    let wobj = entry.get("windows").and_then(|w| w.get(key));
+    let reset_ms = wobj.and_then(|w| w.get("resetsAtMs")).and_then(Value::as_i64)
+        .or_else(|| wobj.and_then(|w| w.get("resetsAt")).and_then(reset_ms_of));
+    if let Some(r) = reset_ms {
+        if r <= now_ms {
+            return fallback("No provider meter reported".to_string());
+        }
+    }
+    let basis = key; // "monthly" / "weekly" / "5h"
+    let plan_window = match reset_ms {
+        Some(reset) => {
+            let start = match key {
+                "monthly" => {
+                    use chrono::{Datelike as _, Timelike as _};
+                    chrono::DateTime::from_timestamp_millis(reset).and_then(|dt| {
+                        let total = dt.year() as i64 * 12 + (dt.month() as i64 - 1) - 1;
+                        let (sy, sm) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
+                        let day = dt.day().min(crate::pricing::days_in_month_utc(sy as i32, sm));
+                        chrono::NaiveDate::from_ymd_opt(sy as i32, sm, day)
+                            .and_then(|d| d.and_hms_opt(dt.hour(), dt.minute(), dt.second()))
+                            .map(|n| n.and_utc().timestamp_millis())
+                    }).unwrap_or(reset - 30 * 86_400_000)
+                }
+                "weekly" => reset - 7 * 86_400_000,
+                _ => reset - 5 * 3_600_000,
+            };
+            if key == "5h" {
+                format!("{} plan window: {} – {} (ET)", win.label, est_label(start), est_label(reset))
+            } else {
+                format!("{} plan window: {} – {} (ET)", win.label, et_date_label(start), et_date_label(reset))
+            }
+        }
+        None => {
+            let fetched = entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
+            if fetched > 0 {
+                format!("{} plan window unknown (no reset reported); as of {}", win.label, et_date_label(fetched))
+            } else {
+                format!("{} plan window unknown (no reset reported)", win.label)
+            }
+        }
+    };
+    SavingsMeterView {
+        plan_window,
+        plan_used: format!("{}% used ({}, provider meter)", win.used_pct, basis),
+        meter_used: true,
+    }
+}
+
 #[derive(Clone)]
 pub struct SavingsProviderView {
     pub provider: String,
@@ -5032,6 +5140,14 @@ pub struct SavingsProviderView {
     /// True when the period fee was clipped to first use through
     /// DuskRouter inside the range (partial-cycle fee, not full price).
     pub fee_clipped: bool,
+    /// Plan-active window from the provider meter ("Monthly plan
+    /// window: … (ET)"), or plainly no meter reported.
+    pub plan_window: String,
+    /// Meter Used % labelled with basis/window, or the marked derived
+    /// fallback figure when no fresh meter reports.
+    pub plan_used: String,
+    /// True when `plan_used` came from a fresh provider meter.
+    pub plan_used_meter: bool,
 }
 
 #[derive(Clone)]
@@ -5062,6 +5178,11 @@ pub struct SubscriptionView {
     /// Task C item 5: "25%" (with est. when the basis is estimated)
     /// or "—" when the cap basis is unknown.
     pub utilization: String,
+    /// Plan-active window from the provider meter, or plainly no
+    /// meter reported (same text as the by-provider rows).
+    pub plan_window: String,
+    /// True when the used figure came from a fresh provider meter.
+    pub plan_used_meter: bool,
 }
 
 #[derive(Clone)]
@@ -5182,6 +5303,8 @@ pub struct HomeTemplate {
     pub jev_fallback_tier: String,
     pub jev_p50: String,
     pub jev_p95: String,
+    pub overhead_p50: String,
+    pub overhead_p95: String,
     pub jev_status_note: String,
     pub picks: Vec<PickView>,
     pub has_picks: bool,
@@ -8420,6 +8543,23 @@ pub fn decision_to_activity_view_with_caller(
         Some(v) => (money_opt(Some(v)), actual_basis == "go"),
         None => ("\u{2014}".to_string(), false),
     };
+    let saved_label = match (est.filter(|x| x.is_finite()), actual_raw) {
+        (Some(list), Some(actual)) => money_opt(Some(list - actual)),
+        _ => String::new(),
+    };
+    let overhead_ms = row.get("overhead_ms").and_then(Value::as_f64).filter(|x| x.is_finite());
+    let rule_label = if rule.is_empty() { String::new() } else { rule_explain(&rule) };
+    let routing_summary = {
+        let judge = if !judge_summary.is_empty() { judge_summary.as_str() } else { prob_note.as_str() };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in [why.as_str(), judge, rule_label.as_str()] {
+            let p = part.trim();
+            if !p.is_empty() && !parts.contains(&p) {
+                parts.push(p);
+            }
+        }
+        parts.join(" \u{b7} ")
+    };
     let caller_label = {
         let kid = row.get("key_id").and_then(Value::as_str).unwrap_or("").trim();
         if kid.is_empty() {
@@ -8455,15 +8595,18 @@ pub fn decision_to_activity_view_with_caller(
         status_color,
         is_shadow,
         is_direct,
-        rule_label: if rule.is_empty() { String::new() } else { rule_explain(&rule) },
+        rule_label,
         prob_note,
         judge_summary,
+        routing_summary,
         attempts_chain: attempts_to_chain(&attempts_raw, is_ok),
-        overhead_label: ms_opt(row.get("overhead_ms").and_then(Value::as_f64)),
+        overhead_label: ms_opt(overhead_ms),
+        overhead_ms,
         ttft_label: ms_opt(row.get("ttft_ms").and_then(Value::as_f64).or_else(|| row.get("ttft_ms").and_then(Value::as_i64).map(|x| x as f64))),
         tokens_label,
         cost_label: money_opt_str(est),
         savings_label,
+        saved_label,
         list_label,
         actual_label,
         actual_est_mark,
@@ -9815,6 +9958,7 @@ async fn build_home(
     let jev_fallback_tier = dr.get("jevFallbackTier").and_then(Value::as_str).unwrap_or("Medium").to_string();
     let jev_p50 = percentile(&jev_lat, 0.50).map(|x| format!("{x:.0} ms")).unwrap_or_else(|| "—".to_string());
     let jev_p95 = percentile(&jev_lat, 0.95).map(|x| format!("{x:.0} ms")).unwrap_or_else(|| "—".to_string());
+    let (overhead_p50, overhead_p95) = home_overhead_from_summary(&today_summary);
     let jev_fb_prefix = judge_fallback_status_prefix(&backend.jev_status().await);
     let jev_status_note = if jev_lat.is_empty() {
         "No judge timing measurements yet — they appear after the judge handles its first requests.".to_string()
@@ -9887,6 +10031,8 @@ async fn build_home(
         jev_fallback_tier,
         jev_p50,
         jev_p95,
+        overhead_p50,
+        overhead_p95,
         jev_status_note,
         picks,
         has_picks,
@@ -18005,6 +18151,58 @@ mod lane_us_tests {
         assert!(calc.sub_excluded_conns.contains(&"mystery".to_string()), "unknown conn named as excluded");
         assert!(!calc.sub_excluded_conns.contains(&"custom-a".to_string()), "partial billable row is counted");
     }
+
+    // Savings S4: a fresh provider meter gives the provider row its
+    // plan-active window (anchored month start to reset) and the
+    // meter's Used figure, labelled by basis/window. Absent or stale
+    // meters fall back to the derived figure, marked as derived, and
+    // the window says plainly that no meter reported.
+    #[test]
+    fn savings_provider_row_carries_plan_window_and_meter_used_else_marked_fallback() {
+        use chrono::{Datelike as _, TimeZone as _, Timelike as _};
+        let now = 1798300000000i64;
+        let reset = chrono::Utc
+            .with_ymd_and_hms(2027, 2, 21, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let entry = json!({
+            "fetchedAt": now, "status": "ok",
+            "remaining": {"monthly": 0.63, "weekly": 0.5},
+            "windows": {
+                "monthly": {"remaining": 0.63, "resetsAtMs": reset},
+                "weekly": {"remaining": 0.5, "resetsAtMs": reset}
+            }
+        });
+        let v = savings_meter_view(Some(&entry), now, Some(0.10));
+        assert!(v.meter_used, "fresh monthly meter must win over derived: {:?}", v.plan_used);
+        assert!(v.plan_used.contains("37%"), "meter Used pct (100-63) shown: {}", v.plan_used);
+        assert!(v.plan_used.contains("provider meter"), "basis labelled: {}", v.plan_used);
+        assert!(v.plan_window.contains("Monthly"), "window names the plan window: {}", v.plan_window);
+        assert!(v.plan_window.contains(&et_date_label(reset)), "window ends at meter reset: {}", v.plan_window);
+        let rdt = chrono::DateTime::from_timestamp_millis(reset).unwrap();
+        let total = rdt.year() as i64 * 12 + (rdt.month() as i64 - 1) - 1;
+        let (sy, sm) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
+        let start = chrono::Utc
+            .with_ymd_and_hms(sy as i32, sm, rdt.day(), rdt.hour(), rdt.minute(), rdt.second())
+            .unwrap()
+            .timestamp_millis();
+        assert!(v.plan_window.contains(&et_date_label(start)), "window starts one anchored month before reset: {} (want start {})", v.plan_window, et_date_label(start));
+        // No meter: marked derived fallback, plain no-meter window text.
+        let fb = savings_meter_view(None, now, Some(0.25));
+        assert!(!fb.meter_used, "absent meter cannot be meter-based");
+        assert!(fb.plan_used.contains("25%") && fb.plan_used.contains("derived"), "fallback derived figure marked: {}", fb.plan_used);
+        assert_eq!(fb.plan_window, "No provider meter reported");
+        // Stale meter (fetchedAt beyond the freshness window): same fallback.
+        let mut stale = entry.clone();
+        stale["fetchedAt"] = json!(now - 300_000);
+        let st = savings_meter_view(Some(&stale), now, Some(0.25));
+        assert!(!st.meter_used, "stale meter must fall back, got: {}", st.plan_used);
+        assert!(st.plan_used.contains("derived"), "stale fallback marked derived: {}", st.plan_used);
+        // Both Savings tables render the window + used fields.
+        let tpl = include_str!("../templates/savings.html");
+        assert!(tpl.contains("p.plan_window") && tpl.contains("p.plan_used"), "by-provider row renders plan window + used");
+        assert!(tpl.contains("s.plan_window"), "subscriptions row renders plan window");
+    }
 }
 
 async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
@@ -18177,6 +18375,67 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
         .get("subscriptions").and_then(Value::as_array)
         .map(|a| a.iter().map(|s| (vstr(s, "conn").to_ascii_lowercase(), s.get("fee_clipped").and_then(Value::as_bool).unwrap_or(false))).collect())
         .unwrap_or_default();
+    // S4: provider meters (allowance docs) per connection + the
+    // derived utilization fallback per connection, for the plan
+    // window / meter Used figures on both provider tables. Shared
+    // fee lines resolve through their `conns` group; claude-headless
+    // history resolves to the claude-bridge meter.
+    let derived_used_by_conn: std::collections::HashMap<String, Option<f64>> = summary
+        .get("subscriptions").and_then(Value::as_array)
+        .map(|a| {
+            let mut m: std::collections::HashMap<String, Option<f64>> = std::collections::HashMap::new();
+            for s in a {
+                let u = s.get("utilization").and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0);
+                let mut cs: Vec<String> = s.get("conns").and_then(Value::as_array)
+                    .map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                if cs.is_empty() { let c = vstr(s, "conn"); if !c.is_empty() { cs.push(c); } }
+                for c in cs { m.insert(c.to_ascii_lowercase(), u); }
+            }
+            m
+        })
+        .unwrap_or_default();
+    let mut meter_by_conn: std::collections::HashMap<String, Option<Value>> = std::collections::HashMap::new();
+    {
+        let mut want: Vec<String> = Vec::new();
+        let mut push_want = |c: &str| {
+            if !c.trim().is_empty() && !want.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                want.push(c.to_string());
+            }
+        };
+        for (conn, _, _, _, _, _) in &calc.sub_by_conn {
+            push_want(conn);
+            if let Some(g) = sub_line_conns.get(&conn.to_ascii_lowercase()) {
+                for c in g { push_want(c); }
+            }
+            if conn.eq_ignore_ascii_case("claude-headless") { push_want("claude-bridge"); }
+            if conn.eq_ignore_ascii_case("claude-bridge") { push_want("claude-headless"); }
+        }
+        if let Some(rows) = summary.get("subscriptions").and_then(Value::as_array) {
+            for s in rows {
+                push_want(&vstr(s, "conn"));
+                if let Some(cs) = s.get("conns").and_then(Value::as_array) {
+                    for c in cs.iter().filter_map(Value::as_str) { push_want(c); }
+                }
+            }
+        }
+        for c in &want {
+            meter_by_conn.insert(c.to_ascii_lowercase(), backend.allowance(c).await);
+        }
+    }
+    let meter_view_for = |conn: &str, fallback: Option<f64>| -> SavingsMeterView {
+        let group = sub_line_conns.get(&conn.to_ascii_lowercase()).cloned()
+            .unwrap_or_else(|| vec![conn.to_string()]);
+        let mut first: Option<SavingsMeterView> = None;
+        for c in group.iter().chain(std::iter::once(&conn.to_string())) {
+            let canon = if c.eq_ignore_ascii_case("claude-headless") { "claude-bridge".to_string() } else { c.clone() };
+            let entry = meter_by_conn.get(&c.to_ascii_lowercase()).and_then(|o| o.as_ref())
+                .or_else(|| meter_by_conn.get(&canon.to_ascii_lowercase()).and_then(|o| o.as_ref()));
+            let v = savings_meter_view(entry, now_ms, fallback);
+            if v.meter_used { return v; }
+            if first.is_none() { first = Some(v); }
+        }
+        first.unwrap_or_else(|| savings_meter_view(None, now_ms, fallback))
+    };
     let by_provider: Vec<SavingsProviderView> = calc.sub_by_conn.iter().map(|(conn, plan, api_list, actual_fee, n, last_ms)| {
         let label = if conn.trim().is_empty() {
             "No provider (failed)".to_string()
@@ -18193,6 +18452,7 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
             let s = money2_opt(v);
             if partial_list && v.is_some() { format!("{s}+") } else { s }
         };
+        let meter = meter_view_for(conn, derived_used_by_conn.get(&conn.to_ascii_lowercase()).copied().flatten());
         SavingsProviderView {
             provider: label,
             requests: n.to_string(),
@@ -18211,6 +18471,9 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
                 .get(&conn.to_ascii_lowercase())
                 .copied()
                 .unwrap_or(false),
+            plan_window: meter.plan_window.clone(),
+            plan_used: meter.plan_used.clone(),
+            plan_used_meter: meter.meter_used,
         }
     }).collect();
     // Phase B class split + money views + subscriptions (one source).
@@ -18266,7 +18529,13 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .map(|r| SubscriptionView {
+                .map(|r| {
+                    let conn0 = vstr(r, "conn");
+                    // S4: fresh provider meter Used wins; the summary
+                    // utilization stays as the marked derived fallback.
+                    let derived = r.get("utilization").and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0);
+                    let meter = meter_view_for(&conn0, derived);
+                    SubscriptionView {
                     provider: conn_names_sub.get(&vstr(r, "conn")).cloned().unwrap_or_else(|| provider_display_name(&vstr(r, "conn"), "", &vstr(r, "conn"))),
                     plan: vstr(r, "plan"),
                     monthly_price: money2_opt(r.get("monthly_price_usd").and_then(Value::as_f64).filter(|x| x.is_finite())),
@@ -18274,15 +18543,10 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
                     est_mark: r.get("estimated").and_then(Value::as_bool).unwrap_or(false)
                         || r.get("window_estimated").and_then(Value::as_bool).unwrap_or(false),
                     fee_clipped: r.get("fee_clipped").and_then(Value::as_bool).unwrap_or(false),
-                    utilization: match r.get("utilization").and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0) {
-                        Some(u) => {
-                            let pct = format!("{:.0}%", (u * 100.0).round());
-                            if r.get("utilization_estimated").and_then(Value::as_bool).unwrap_or(false) {
-                                format!("{pct} est.")
-                            } else { pct }
-                        }
-                        None => "—".to_string(),
-                    },
+                    utilization: meter.plan_used.clone(),
+                    plan_window: meter.plan_window.clone(),
+                    plan_used_meter: meter.meter_used,
+                    }
                 })
                 .collect()
         })
@@ -23870,7 +24134,8 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(activity.status().as_u16(), 200);
         let activity_html = activity.text().await.unwrap();
         assert!(activity_html.contains("id=\"grid-activity\""), "activity grid table present");
-        assert!(activity_html.contains("How it was picked"), "activity detail columns present");
+        assert!(activity_html.contains(">Routing<"), "merged routing column present");
+        assert!(!activity_html.contains(">How it was picked<"), "separate picked column merged into Routing");
 
         // Settings: no judge controls any more (Decision models page owns them).
         // Kept here: prompt logging + allow-remote checkboxes only.
@@ -28351,6 +28616,58 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
     }
 
     #[test]
+    fn activity_merged_routing_saved_overhead_and_home_overhead() {
+        let now = crate::keys::now_ms();
+        let row = json!({
+            "ts_ms": now, "tier": "COMPLEX", "model": "muse-ember-1.1", "conn": "go-main",
+            "router": "auto", "status": "ok", "cause": "failover", "rule": "choice",
+            "prompt_tokens": 12400, "completion_tokens": 5800,
+            "est_cost": 0.31, "baseline_cost": 1.0, "actual_cost": 0.05, "actual_basis": "api",
+            "overhead_ms": 12.0, "ttft_ms": 350, "jev_ms": 84,
+            "attempts_json": json!({
+                "jevProbs": {"choice": "MEDIUM", "probs": [0.12, 0.70, 0.14, 0.04]},
+                "jevJudge": {"provider": "openrouter", "model": "some-judge", "label": "Server", "fallback": true}
+            }).to_string()
+        });
+        let v = decision_to_activity_view(&row);
+        // One merged routing cell: why + compact judge + picked rule, deduped.
+        assert!(!v.routing_summary.is_empty(), "merged routing summary present");
+        assert!(v.routing_summary.contains(&v.why), "routing carries why {:?}: {v_routing:?}", v.why, v_routing = v.routing_summary);
+        assert!(v.routing_summary.contains(&v.judge_summary), "routing carries judge {:?}: {:?}", v.judge_summary, v.routing_summary);
+        assert!(v.routing_summary.contains(&v.rule_label), "routing carries rule {:?}: {:?}", v.rule_label, v.routing_summary);
+        // Saved = API list (est) - actual, when both known; empty otherwise.
+        assert_eq!(v.saved_label, "$0.2600", "saved = list 0.31 - actual 0.05");
+        let mut no_actual = row.clone();
+        no_actual.as_object_mut().unwrap().remove("actual_cost");
+        assert!(decision_to_activity_view(&no_actual).saved_label.is_empty(), "saved unknown without actual cost");
+        // Overhead numeric + label.
+        assert_eq!(v.overhead_ms, Some(12.0));
+        assert_eq!(v.overhead_label, "12 ms");
+        // Template: one Routing + Overhead column, no separate Why/Judge/How headers.
+        let tpl = include_str!("../templates/activity.html");
+        let grid_at = tpl.find("id=\"grid-activity\"").unwrap();
+        let thead = &tpl[tpl[grid_at..].find("<thead>").unwrap() + grid_at..tpl[grid_at..].find("</thead>").unwrap() + grid_at];
+        assert!(thead.contains(">Routing<"), "merged Routing header: {thead}");
+        assert!(thead.contains(">Overhead<"), "Overhead header: {thead}");
+        assert!(thead.contains(">Saved<"), "Saved header kept: {thead}");
+        assert!(!thead.contains(">Why<"), "no separate Why header: {thead}");
+        assert!(!thead.contains(">Judge<"), "no separate Judge header: {thead}");
+        assert!(!thead.contains(">How it was picked<"), "no separate How-it-was-picked header: {thead}");
+        assert!(tpl.contains("row.routing_summary"), "compact cell renders merged routing");
+        assert!(tpl.contains("row.saved_label"), "Saved column renders saved_label");
+        assert!(tpl.contains("row.overhead_label"), "Overhead column renders overhead_label");
+        assert!(tpl.contains("data-detail-text=\"{{ row.prob_note }}\""), "full judge note still carried for detail/search");
+        // Home overhead from the analytics summary latency doc.
+        let (p50, p95) = home_overhead_from_summary(&json!({"latency": {"overhead_p50": 3.0, "overhead_p95": 9.0}}));
+        assert_eq!((p50.as_str(), p95.as_str()), ("3 ms", "9 ms"));
+        let (p50, p95) = home_overhead_from_summary(&json!({}));
+        assert_eq!((p50.as_str(), p95.as_str()), ("\u{2014}", "\u{2014}"), "unknown overhead is a dash, never 0 ms");
+        let home = include_str!("../templates/home.html");
+        assert!(home.contains("Routing overhead"), "Home labels routing overhead");
+        assert!(home.contains("overhead_p50") && home.contains("overhead_p95"), "Home renders overhead typical/slow fields");
+    }
+
+    #[test]
     fn activity_row_shows_model_once_and_omits_unknown_details() {
         let now = crate::keys::now_ms();
         let row = json!({"ts_ms": now, "tier": "COMPLEX", "model": "muse-ember-1.1", "conn": "go-main", "router": "auto", "status": "ok", "rule": "choice", "prompt_tokens": 10, "completion_tokens": 5, "est_cost": 0.1, "baseline_cost": 1.0, "attempts_json": "[]"});
@@ -32103,6 +32420,96 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let (ff, ft, _) = activity_range_bounds("7d", &ef, &et, now);
         assert_eq!((ff, ft), (Some(now - 8 * 86_400_000), Some(now - 6 * 86_400_000)), "explicit from/to override the preset");
         assert_eq!(activity_range_bounds("bogus", "123", "", now).0, Some(123), "from overrides preset");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_range_controls_in_filter_bar_and_detail_row_present() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let now = crate::keys::now_ms();
+        let attempts = json!({
+            "attempts": [{"candidate": "go-main/muse-ember-1.1"}],
+            "sends": 1,
+            "jevProbs": {"choice": "MEDIUM", "probs": [0.12, 0.70, 0.14, 0.04]},
+            "jevJudge": {"provider": "openrouter", "model": "some-judge", "label": "Server", "fallback": true},
+            "judgeChain": ["detail-marker-judge failed (http 429)", "some-judge answered"]
+        }).to_string();
+        store.record_decision(crate::store::DecisionRow {
+            ts_ms: now,
+            request_id: "act-detail-row".to_string(),
+            router_key: "auto".to_string(),
+            conn: Some("go-main".to_string()),
+            model: Some("muse-ember-1.1".to_string()),
+            tier: Some("COMPLEX".to_string()),
+            cause: Some("failover".to_string()),
+            rule: Some("choice".to_string()),
+            overhead_ms: Some(12.0),
+            ttft_ms: Some(350),
+            prompt_tokens: Some(12400),
+            completion_tokens: Some(5800),
+            est_cost: Some(0.31),
+            baseline_cost: Some(1.0),
+            actual_cost: Some(0.05),
+            actual_basis: Some("api".to_string()),
+            status: "ok".to_string(),
+            attempts_json: attempts.clone(),
+            ..Default::default()
+        }).unwrap();
+        store.flush().unwrap();
+        let expected = decision_to_activity_view(&json!({
+            "ts_ms": now, "tier": "COMPLEX", "model": "muse-ember-1.1", "conn": "go-main",
+            "router": "auto", "status": "ok", "cause": "failover", "rule": "choice",
+            "prompt_tokens": 12400, "completion_tokens": 5800, "est_cost": 0.31,
+            "baseline_cost": 1.0, "actual_cost": 0.05, "actual_basis": "api",
+            "overhead_ms": 12.0, "ttft_ms": 350, "attempts_json": attempts
+        }));
+        assert!(expected.prob_note.contains("detail-marker-judge"), "fixture carries full judge chain: {}", expected.prob_note);
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        // Range + from/to live in the table filter bar, above the grid.
+        let form_pos = html.find("id=\"activity-range-form\"").expect("range form in filter bar");
+        let grid_pos = html.find("id=\"grid-activity\"").expect("grid present");
+        assert!(form_pos < grid_pos, "range form sits before the grid table");
+        let form_tag = html[..form_pos].rfind("<form").expect("range form tag");
+        let form_slice = &html[form_tag..grid_pos];
+        assert!(form_slice.contains("action=\"/gui/activity\""), "range form GETs the activity page");
+        assert!(form_slice.contains("<select name=\"range\""), "range select in filter bar");
+        assert!(form_slice.contains("name=\"from\" type=\"date\""), "from date in filter bar");
+        assert!(form_slice.contains("name=\"to\" type=\"date\""), "to date in filter bar");
+        assert_eq!(html.matches("<select name=\"range\"").count(), 1, "only the filter-bar range select");
+        assert!(html.contains("value=\"24h\" selected"), "24h stays the selected default");
+        // The collapsed disclosure keeps the exports, not the visible range controls.
+        let disc_start = html.find("All history and export").expect("disclosure present");
+        let disc_end = disc_start + html[disc_start..].find("</details>").expect("disclosure closes");
+        let disc = &html[disc_start..disc_end];
+        assert!(!disc.contains("<select name=\"range\""), "range select moved out of the disclosure");
+        assert!(disc.contains("export.csv") && disc.contains("export.jsonl"), "exports stay in the disclosure");
+        // Compact row toggles a following hidden detail row with full values.
+        let row_pos = html.find("act-row").expect("compact row present");
+        assert!(html[row_pos..].contains("aria-expanded=\"false\""), "row carries aria-expanded");
+        let detail_rel = html[row_pos..].find("<tr class=\"act-detail\"").expect("detail row after compact row");
+        let detail_start = row_pos + detail_rel;
+        assert!(detail_start > row_pos, "detail row follows its compact row");
+        let detail_end = detail_start + html[detail_start..].find("</tr>").expect("detail row closes");
+        let detail = &html[detail_start..detail_end];
+        assert!(detail.starts_with("<tr class=\"act-detail\" hidden"), "detail row hidden by default: {detail:.120}");
+        for needle in [&expected.status_word, &expected.provider_label, &expected.list_label,
+                       &expected.actual_label, &expected.saved_label, &expected.tokens_label,
+                       &expected.why, &expected.prob_note, &expected.rule_label,
+                       &expected.ttft_label, &expected.overhead_label] {
+            if !needle.is_empty() && !needle.contains(['<', '>', '&', '"']) {
+                let escaped = needle.replace('\'', "&#39;");
+                assert!(detail.contains(needle.as_str()) || detail.contains(&escaped),
+                    "detail row carries {needle:?}");
+            }
+        }
+        let js = include_str!("../assets/app.js");
+        assert!(js.contains("wireActivityRows"), "app.js wires act-row toggling");
+        assert!(js.contains("act-detail"), "app.js toggles act-detail rows");
     }
 
     #[test]

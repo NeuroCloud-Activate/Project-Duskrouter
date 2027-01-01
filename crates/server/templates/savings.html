@@ -33,13 +33,13 @@
 
 <section class="card savings-page" id="savings-by-provider">
   <h2>By provider</h2>
-  <p class="savings-legend">Saved = API list prices minus really paid, per row. A trailing + marks a partial list sum (some requests had no list price). Tap a row to see more.</p>
+  <p class="savings-legend">Saved = API list prices minus really paid, per row. A trailing + marks a partial list sum (some requests had no list price). Plan active and Plan used come from the provider's own meter; a derived fallback is marked. Tap a row to see more.</p>
   <div class="grid-wrap" data-grid-scroll tabindex="0">
   <table class="grid" id="grid-savings-providers" data-grid>
-    <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="num" data-filter="min">At API list prices</th><th data-type="num" data-filter="min">Really paid</th><th data-type="num" data-filter="min">Saved</th><th data-detail data-type="text" data-filter="select">Plan</th><th data-detail data-type="num">Requests</th><th data-detail data-type="text" data-filter="date">Last used</th></tr></thead>
+    <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="num" data-filter="min">At API list prices</th><th data-type="num" data-filter="min">Really paid</th><th data-type="num" data-filter="min">Saved</th><th data-detail data-type="text" data-filter="select">Plan</th><th data-detail data-type="text">Plan active</th><th data-detail data-type="text">Plan used</th><th data-detail data-type="num">Requests</th><th data-detail data-type="text" data-filter="date">Last used</th></tr></thead>
     <tbody>
     {% for p in by_provider %}
-    <tr><td data-sort="{{ p.provider }}">{{ p.provider }}</td><td>{{ p.spent }}</td><td>{{ p.actual }}{% if p.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td><td>{{ p.saved }}</td><td>{{ p.plan }}{% if p.est_mark %} <span class="est-mark">est.</span>{% endif %}{% if p.fee_clipped %} <span class="muted">(from first use through DuskRouter)</span>{% endif %}{% if p.not_counted %} <span class="muted">(not counted)</span>{% endif %}</td><td>{{ p.requests }}</td><td{% if p.last_used_sort != "" %} data-sort="{{ p.last_used_sort }}"{% endif %}>{{ p.last_used_label }}</td></tr>
+    <tr><td data-sort="{{ p.provider }}">{{ p.provider }}</td><td>{{ p.spent }}</td><td>{{ p.actual }}{% if p.actual_est_mark %} <span class="est-mark">est.</span>{% endif %}</td><td>{{ p.saved }}</td><td>{{ p.plan }}{% if p.est_mark %} <span class="est-mark">est.</span>{% endif %}{% if p.fee_clipped %} <span class="muted">(from first use through DuskRouter)</span>{% endif %}{% if p.not_counted %} <span class="muted">(not counted)</span>{% endif %}</td><td>{{ p.plan_window }}</td><td>{{ p.plan_used }}</td><td>{{ p.requests }}</td><td{% if p.last_used_sort != "" %} data-sort="{{ p.last_used_sort }}"{% endif %}>{{ p.last_used_label }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
@@ -77,13 +77,13 @@
   {% if classes_unknown_note != "" %}<p class="muted">{{ classes_unknown_note }}</p>{% endif %}
   {% if has_subscriptions %}
   <h3>Subscriptions</h3>
-  <p class="savings-legend">Per month = the full monthly plan price. For this period = monthly price scaled to the days shown. Plan used = share of the plan allowance used.</p>
+  <p class="savings-legend">Per month = the full monthly plan price. For this period = monthly price scaled to the days shown. Plan used = the provider meter's Used figure for its plan window when the provider reports one; otherwise a marked derived estimate, never invented.</p>
   <div class="grid-wrap" data-grid-scroll tabindex="0">
   <table class="grid" id="grid-savings-subscriptions" data-grid>
-    <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="text" data-filter="select">Plan</th><th data-type="num">Per month</th><th data-type="num" data-filter="min">For this period</th><th data-type="text">Plan used</th></tr></thead>
+    <thead><tr><th data-type="text" data-filter="text">Provider</th><th data-type="text" data-filter="select">Plan</th><th data-type="num">Per month</th><th data-type="num" data-filter="min">For this period</th><th data-detail data-type="text">Plan active</th><th data-type="text">Plan used</th></tr></thead>
     <tbody>
     {% for s in subscriptions %}
-      <tr><td data-sort="{{ s.provider }}">{{ s.provider }}</td><td>{{ s.plan }}</td><td>{{ s.monthly_price }}</td><td>{{ s.period_cost }}{% if s.est_mark %} <span class="est-mark">est.</span>{% endif %}{% if s.fee_clipped %} <span class="muted">(from first use through DuskRouter)</span>{% endif %}</td><td>{{ s.utilization }}</td></tr>
+      <tr><td data-sort="{{ s.provider }}">{{ s.provider }}</td><td>{{ s.plan }}</td><td>{{ s.monthly_price }}</td><td>{{ s.period_cost }}{% if s.est_mark %} <span class="est-mark">est.</span>{% endif %}{% if s.fee_clipped %} <span class="muted">(from first use through DuskRouter)</span>{% endif %}</td><td>{{ s.plan_window }}</td><td>{{ s.utilization }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

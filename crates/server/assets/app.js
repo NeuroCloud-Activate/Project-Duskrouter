@@ -551,6 +551,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireKeyModels(wireRoot);
     wireRouterRows(wireRoot);
     wireGrids(wireRoot);
+    wireActivityRows(wireRoot);
     wireRefEchoes();
     // Restore typed values BEFORE rewiring: rewiring attaches
     // listeners that could fire a pending save built from the
@@ -625,6 +626,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireDecisionDetails();
     wireRouterRows();
     wireGrids(document);
+    wireActivityRows(document);
     wireSaveState();
     wireComboButtons();
     wireRefEchoes();
@@ -3647,7 +3649,7 @@ function autosaveRun(formArg, q, opts) {
   function phoneKeepIndices(cols) {
     var keep = [];
     (cols || []).forEach(function (col, i) {
-      if (!col.detail && keep.length < 4) keep.push(i);
+      if (!col.detail && !col.action && keep.length < 4) keep.push(i);
     });
     return keep;
   }
@@ -3965,7 +3967,8 @@ function formatNumThreshold(n) {
   function assignRowKeys(rows) {
     var seen = {};
     rows.forEach(function (r) {
-      var first = r.values && r.values.length ? String(r.values[0]) : "";
+      var first = "";
+      if (r.values) { for (var vi = 0; vi < r.values.length; vi++) { if (r.values[vi]) { first = String(r.values[vi]); break; } } }
       var occ = seen[first] || 0;
       seen[first] = occ + 1;
       r.key = first + "\u0000" + occ;
@@ -4104,8 +4107,10 @@ function formatNumThreshold(n) {
     // #6: the model cell carries the disclosure button and badges, not
     // part of the model name — strip them so filter options and search
     // values read the plain model name.
+    var nameIdx = 0;
+    cells.forEach(function (td, i) { if (td.classList && td.classList.contains("grid-name-cell")) nameIdx = i; });
     var display = cells.map(function (td, i) {
-      if (i !== 0) return td.textContent.trim();
+      if (i !== 0 && i !== nameIdx) return td.textContent.trim();
       var clone = td.cloneNode(true);
       clone.querySelectorAll("details, form, button, summary, .tag-free").forEach(function (n) {
         if (n.parentNode) n.parentNode.removeChild(n);
@@ -4118,7 +4123,7 @@ function formatNumThreshold(n) {
     });
     // D4: the pinned first column is capped with ellipsis; keep the
     // full text reachable via title (the detail row also carries it).
-    if (cells.length && display[0]) cells[0].setAttribute("title", display[0]);
+    if (cells.length && display[nameIdx]) cells[nameIdx].setAttribute("title", display[nameIdx]);
     return { values: values, display: display };
   }
 
@@ -4208,6 +4213,7 @@ function formatNumThreshold(n) {
     sortSel.setAttribute("data-grid-sort", "");
     sortSel.setAttribute("data-grid-for", stateKey);
     cols.forEach(function (col, i) {
+      if (col.action) return;
       var opt = document.createElement("option");
       opt.value = String(i);
       opt.textContent = col.label;
@@ -4462,6 +4468,7 @@ function formatNumThreshold(n) {
         type: (th.getAttribute("data-type") || "text").toLowerCase(),
         filter: (th.getAttribute("data-filter") || "").toLowerCase() || null,
         detail: th.hasAttribute("data-detail"),
+        action: th.hasAttribute("data-grid-action"),
         label: th.textContent.trim()
       };
     });
@@ -4491,7 +4498,7 @@ function formatNumThreshold(n) {
         var tb = table.querySelector(":scope > tbody");
         if (!tb) return;
         tb.querySelectorAll(":scope > tr").forEach(function (tr) {
-          if (tr.classList && tr.classList.contains("grid-detail-row")) return;
+          if (tr.classList && (tr.classList.contains("grid-detail-row") || tr.classList.contains("act-detail"))) return;
           var td = tr.querySelectorAll(":scope > td")[i];
           if (td) td.hidden = true;
         });
@@ -4522,7 +4529,7 @@ function formatNumThreshold(n) {
           var tb = table.querySelector(":scope > tbody");
           if (!tb) return;
           tb.querySelectorAll(":scope > tr").forEach(function (tr) {
-            if (tr.classList && tr.classList.contains("grid-detail-row")) return;
+            if (tr.classList && (tr.classList.contains("grid-detail-row") || tr.classList.contains("act-detail"))) return;
             var td = tr.querySelectorAll(":scope > td")[i];
             if (td) td.hidden = false;
           });
@@ -4532,14 +4539,14 @@ function formatNumThreshold(n) {
       var phone = phoneNarrow();
       var keep = phoneKeepIdx();
       cols.forEach(function (col, i) {
-        if (col.detail) return;
+        if (col.detail || col.action) return;
         var hide = phone && keep.indexOf(i) < 0;
         var th = ths[i];
         if (th) th.hidden = hide;
         var tb = table.querySelector(":scope > tbody");
         if (!tb) return;
         tb.querySelectorAll(":scope > tr").forEach(function (tr) {
-          if (tr.classList && tr.classList.contains("grid-detail-row")) return;
+          if (tr.classList && (tr.classList.contains("grid-detail-row") || tr.classList.contains("act-detail"))) return;
           var td = tr.querySelectorAll(":scope > td")[i];
           if (td) td.hidden = hide;
         });
@@ -4630,8 +4637,14 @@ function formatNumThreshold(n) {
       var n = 0;
       trs.forEach(function (tr) {
         if (tr === detailRow) return;
+        // Server-rendered activity detail rows ride along with their
+        // compact row; they are not sortable/filterable data rows.
+        if (tr.classList && tr.classList.contains("act-detail")) return;
         var r = readRow(tr);
         r.el = tr;
+        var nx = tr.nextElementSibling;
+        while (nx && nx.classList && nx.classList.contains("grid-detail-row")) nx = nx.nextElementSibling;
+        r.detailEl = (nx && nx.classList && nx.classList.contains("act-detail")) ? nx : null;
         r.order = n;
         tr.__gridRowId = "r" + n;
         list.push(r);
@@ -4667,7 +4680,7 @@ function formatNumThreshold(n) {
       var all = rowsData();
       var visible = applyGridState(all, cols, state);
       var frag = document.createDocumentFragment();
-      visible.forEach(function (r) { frag.appendChild(r.el); });
+      visible.forEach(function (r) { frag.appendChild(r.el); if (r.detailEl) frag.appendChild(r.detailEl); });
       Array.prototype.slice.call(tbody.childNodes).forEach(function (n) { if (n !== detailRow) tbody.removeChild(n); });
       tbody.insertBefore(frag, detailRow);
 
@@ -4784,7 +4797,7 @@ function formatNumThreshold(n) {
       cols.forEach(function (col, i) {
         var tds = r.el.querySelectorAll(":scope > td");
         var nestedList = tds[i] ? Array.prototype.slice.call(tds[i].querySelectorAll("details")) : [];
-        var include = col.detail || !columnVisibleInRow(r, i);
+        var include = !col.action && (col.detail || !columnVisibleInRow(r, i));
         // #6: interactive per-row disclosures (model Usage, Advertise)
         // live inside hidden detail columns: MOVE the live elements into
         // the expanded row (never clone) so their listeners/open state
@@ -4855,6 +4868,7 @@ function formatNumThreshold(n) {
     }
 
     ths.forEach(function (th, i) {
+      if (cols[i].action) return;
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "grid-sort-btn";
@@ -5129,6 +5143,58 @@ function wireGrids(scope) {
     }
   }
 
+  /* Activity rows: clicking/Enter on a tr.act-row toggles its following
+     tr.act-detail (server-rendered, hidden by default). Interactive
+     content inside the row (cooling disclosure, links, controls) keeps
+     its own clicks. Detail cells span the table (colspan set here, the
+     grid's column count). */
+  function actDetailForRow(row) {
+    var node = row && row.nextElementSibling;
+    while (node) {
+      if (node.classList && node.classList.contains("act-detail")) return node;
+      if (node.classList && node.classList.contains("act-row")) return null;
+      node = node.nextElementSibling;
+    }
+    return null;
+  }
+  function toggleActDetail(row) {
+    var detail = actDetailForRow(row);
+    if (!detail) return false;
+    detail.hidden = !detail.hidden;
+    var open = !detail.hidden;
+    if (row.setAttribute) row.setAttribute("aria-expanded", open ? "true" : "false");
+    if (row.classList) row.classList.toggle("act-row-open", open);
+    return open;
+  }
+  function wireActivityRows(scope) {
+    var root = scope || (typeof document !== "undefined" ? document : null);
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll("tr.act-detail > td").forEach(function (td) {
+      var table = td.closest ? td.closest("table") : null;
+      var n = table ? table.querySelectorAll(":scope > thead > tr > th").length : 0;
+      if (n && td.setAttribute) td.setAttribute("colspan", String(n));
+      // Scroll grids force nowrap cells; detail prose must wrap instead.
+      if (td.style) td.style.whiteSpace = "normal";
+    });
+    root.querySelectorAll("tr.act-row").forEach(function (row) {
+      if (row.getAttribute && row.getAttribute("data-act-wired") === "1") return;
+      if (row.setAttribute) row.setAttribute("data-act-wired", "1");
+      if (row.hasAttribute && !row.hasAttribute("tabindex")) row.setAttribute("tabindex", "0");
+      if (row.hasAttribute && !row.hasAttribute("aria-expanded")) row.setAttribute("aria-expanded", "false");
+      row.addEventListener("click", function (ev) {
+        var t = ev.target;
+        if (t && t.closest && t.closest("a, button, summary, details, input, select, textarea, label")) return;
+        toggleActDetail(row);
+      });
+      row.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") return;
+        if (ev.target !== row) return;
+        ev.preventDefault();
+        toggleActDetail(row);
+      });
+    });
+  }
+
   function wireCatalogForm() {
     var form = document.getElementById("catalog-filter-form");
     if (!form) return;
@@ -5253,6 +5319,8 @@ function wireGrids(scope) {
       modelOptionLabel: modelOptionLabel,
       modelSelectPick: modelSelectPick,
     modelEnterPick: modelEnterPick,
+    toggleActDetail: toggleActDetail,
+    wireActivityRows: wireActivityRows,
       modelComboPointerIsTap: modelComboPointerIsTap,
       zdrVisible: zdrVisible
     };

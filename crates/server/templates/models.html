@@ -24,30 +24,29 @@
 <p class="muted">No models match your search.</p>
 {% else %}
 <style>
-/* Issue 6 (Slice D): Models table — centered cells, compact rows,
-   sane model column. Scoped to #grid-models; shared grid CSS and the
-   expanded detail row are untouched. */
+/* Issue 6 (Slice D): Models table — compact rows, sane model column.
+   Kebab row buttons own a narrow first column (data-grid-action) so
+   every ⋮ sits in one straight vertical line, vertically centered by
+   the cell's vertical-align:middle; model names (second column) are
+   left-aligned at every width. Other columns keep centered cells. */
 table#grid-models th, table#grid-models td { text-align: center; vertical-align: middle; padding: 1px 6px; line-height: 1.3; }
-table#grid-models td:first-child, table#grid-models th:first-child { text-align: center; }
-#grid-models tbody tr:not(.grid-detail-row) td:first-child, #grid-models thead th:first-child { min-width: 10rem; max-width: 18rem; }
-table#grid-models tbody tr:not(.grid-detail-row) td:first-child code { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#grid-models .row-menu-btn { min-width: 24px; min-height: 24px; padding: 0 2px; }
-/* Mobile: left-align the first column (759px = enhance.css phone
-   breakpoint, mirrored for frame-390); desktop keeps centered above.
-   All widths: flex row inside the first cell centers the kebab button
-   against the name even in wrapped two-line rows. A wrapper span, not
-   td{display:flex}, so the cell stays in table layout. td itself is
-   already vertical-align:middle, centering the row in tall rows. */
-#grid-models tbody tr:not(.grid-detail-row) td:first-child .model-name-cell { display: inline-flex; flex-wrap: wrap; align-items: center; column-gap: 4px; max-width: 100%; vertical-align: middle; }
-#grid-models tbody tr:not(.grid-detail-row) td:first-child .model-name-cell > * { min-width: 0; }
-#grid-models tbody tr:not(.grid-detail-row) td:first-child .model-name-cell code { flex: 0 1 auto; }
-#grid-models .model-name-cell .row-menu-btn { margin-left: 0; vertical-align: middle; }
-@media (max-width: 759px) { table#grid-models td:first-child, table#grid-models th:first-child { text-align: left; } }
-.app-shell.frame-390 table#grid-models td:first-child, .app-shell.frame-390 table#grid-models th:first-child { text-align: left; }
+table#grid-models thead th:first-child, table#grid-models tbody tr:not(.grid-detail-row) td:first-child { width: 32px; min-width: 24px; max-width: 32px; padding: 1px 2px; text-align: center; position: static; left: auto; box-shadow: none; }
+table#grid-models td:nth-child(2), table#grid-models th:nth-child(2) { text-align: left; }
+#grid-models tbody tr:not(.grid-detail-row) td:nth-child(2), #grid-models thead th:nth-child(2) { min-width: 10rem; max-width: 18rem; }
+table#grid-models tbody tr:not(.grid-detail-row) td:nth-child(2) code, table#grid-models tbody tr:not(.grid-detail-row) td:nth-child(2) .tag-free { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+#grid-models .row-menu-btn { min-width: 24px; min-height: 24px; padding: 0 2px; margin-left: 0; vertical-align: middle; }
+/* Expanded detail rows read left-aligned like prose. */
+#grid-models tbody tr.grid-detail-row td { text-align: left; }
+/* Phones scroll inside the wrapper (759px = enhance.css breakpoint,
+   mirrored for frame-390): the name column keeps its wide nowrap
+   room; the kebab column above stays 32px at every width. */
+@media (max-width: 759px) { table#grid-models td:nth-child(2), table#grid-models th:nth-child(2) { min-width: 12rem; max-width: none; } }
+.app-shell.frame-390 table#grid-models td:nth-child(2), .app-shell.frame-390 table#grid-models th:nth-child(2) { min-width: 12rem; max-width: none; }
 </style>
 <div class="grid-wrap" data-grid-scroll tabindex="0">
 <table class="grid" id="grid-models" data-grid>
 <thead><tr>
+<th data-grid-action aria-hidden="true"></th>
 <th data-type="text" data-filter="text">Model</th>
 <th data-type="num" data-filter="min">AA</th>
 <th data-type="num" data-filter="min">TB 4.1</th>
@@ -68,7 +67,8 @@ table#grid-models tbody tr:not(.grid-detail-row) td:first-child code { display: 
 <tbody>
 {% for m in model_rows %}
 <tr>
-<td data-sort="{{ m.model }}" title="{{ m.model }}"><span class="model-name-cell"><code>{{ m.model_short }}</code>{% if m.cooling %} <details class="cool-mark"><summary class="cool-mark-btn" title="{{ m.cooldown_detail }}" aria-label="Cooling down: {{ m.cooldown_detail }}"><svg class="cool-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1M12 5l-2 2M12 5l2 2M12 19l-2-2M12 19l2-2M5 12l2-2M5 12l2 2M19 12l-2-2M19 12l-2 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></summary><span class="cool-detail">{{ m.cooldown_detail }}</span></details>{% endif %}{% if m.free_first %} <span class="tag-free">Free first</span>{% endif %} <button type="button" class="row-menu-btn" aria-label="Show model details" aria-expanded="false"><svg class="row-menu-dots" viewBox="0 0 8 24" width="8" height="24" aria-hidden="true" focusable="false"><circle cx="4" cy="4" r="2.4"/><circle cx="4" cy="12" r="2.4"/><circle cx="4" cy="20" r="2.4"/></svg></button></span></td>
+<td><button type="button" class="row-menu-btn" aria-label="Show model details" aria-expanded="false"><svg class="row-menu-dots" viewBox="0 0 8 24" width="8" height="24" aria-hidden="true" focusable="false"><circle cx="4" cy="4" r="2.4"/><circle cx="4" cy="12" r="2.4"/><circle cx="4" cy="20" r="2.4"/></svg></button></td>
+<td class="grid-name-cell" data-sort="{{ m.model }}" title="{{ m.model }}"><code>{{ m.model_short }}</code>{% if m.cooling %} <details class="cool-mark"><summary class="cool-mark-btn" title="{{ m.cooldown_detail }}" aria-label="Cooling down: {{ m.cooldown_detail }}"><svg class="cool-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1M12 5l-2 2M12 5l2 2M12 19l-2-2M12 19l2-2M5 12l2-2M5 12l2 2M19 12l-2-2M19 12l-2 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></summary><span class="cool-detail">{{ m.cooldown_detail }}</span></details>{% endif %}{% if m.free_first %} <span class="tag-free">Free first</span>{% endif %}</td>
 <td>{% if m.has_aa %}{{ m.aa_label }}{% else %}—{% endif %}</td>
 <td>{% if m.has_tb %}{{ m.tb_label }}{% else %}—{% endif %}</td>
 <td data-sort="{{ m.ctx_label }}">{% if m.ctx_label != "" %}{{ m.ctx_label }}{% else %}—{% endif %}</td>

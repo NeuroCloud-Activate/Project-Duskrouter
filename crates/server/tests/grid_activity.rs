@@ -42,17 +42,22 @@ fn visible_columns_in_spec_order() {
 #[test]
 fn detail_headings_present() {
     let grid = grid_slice();
-    assert!(grid.matches("data-detail").count() >= 6, "at least six detail columns");
-    for h in ["Why", "How it was picked", "What was tried", "Time to first reply", "Router", "Tokens in/out"] {
-        assert!(grid.contains(h), "detail heading {h} present");
+    // Merged Routing column (Why · Judge · How it was picked) replaced the
+    // three separate detail columns; four detail columns remain.
+    assert!(grid.matches("data-detail").count() >= 4, "at least four detail columns");
+    for h in ["Routing", "What was tried", "Time to first reply", "Router", "Tokens in/out", "Overhead"] {
+        assert!(grid.contains(h), "heading {h} present");
     }
     assert!(!grid.contains("Why this difficulty"), "empty prob_note heading gone");
-    // I5: prob_note now carries the judge detail (choice/scores/source/
-    // fallback/latency) — rendered in its own detail column.
+    // Merged Routing cell carries the judge chain; full prob_note rides on
+    // the cell for hover/tap and in the expanded detail row.
+    assert!(grid.contains("row.routing_summary"), "merged routing summary rendered");
     assert!(grid.contains("row.prob_note"), "prob_note judge detail rendered");
-    assert!(grid.contains("row.judge_summary"), "short judge_summary cell rendered");
+    assert!(grid.contains("row.judge_summary"), "short judge_summary in detail row");
     assert!(grid.contains("data-detail-text"), "full judge detail carried for hover/tap");
-    assert!(grid.contains(">Judge<"), "judge detail heading present");
+    assert!(grid.contains(">Routing<"), "merged routing heading present");
+    assert!(!grid.contains(">Judge<"), "separate Judge heading gone");
+    assert!(!grid.contains(">How it was picked<"), "separate How-it-was-picked heading gone");
 }
 
 #[test]
@@ -142,15 +147,20 @@ fn cost_columns_split_list_and_actual() {
 
 #[test]
 fn auto_populated_filters_wired() {
-    // Why / How it was picked are pick-from-data selects (fixed
-    // rule wordings), not hand-typed text boxes.
+    // Merged Routing column is typed text (why/judge/rule wordings vary);
+    // the former Why / How it was picked selects are gone.
     assert!(
-        ACT.contains("<th data-detail data-type=\"text\" data-filter=\"select\">Why</th>"),
-        "Why th select"
+        ACT.contains("<th data-type=\"text\" data-filter=\"text\">Routing</th>"),
+        "Routing th text filter"
     );
     assert!(
-        ACT.contains("<th data-detail data-type=\"text\" data-filter=\"select\">How it was picked</th>"),
-        "How it was picked th select"
+        !ACT.contains(">Why</th>") && !ACT.contains(">How it was picked</th>"),
+        "separate Why / How it was picked columns gone"
+    );
+    // Overhead is a numeric column, no filter.
+    assert!(
+        ACT.contains("<th data-type=\"num\">Overhead</th>"),
+        "Overhead th numeric, no filter"
     );
     // Long free text stays typed.
     assert!(

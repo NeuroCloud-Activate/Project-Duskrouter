@@ -50,6 +50,8 @@
     <div class="tile-grid tiles-2">
       <div class="tile"><span class="stat-label">Judge speed (typical)</span><span class="stat-value">{{ jev_p50 }}</span></div>
       <div class="tile"><span class="stat-label">Judge speed (slow moments)</span><span class="stat-value">{{ jev_p95 }}</span></div>
+      <div class="tile"><span class="stat-label">Routing overhead (typical)</span><span class="stat-value">{{ overhead_p50 }}</span></div>
+      <div class="tile"><span class="stat-label">Routing overhead (slow moments)</span><span class="stat-value">{{ overhead_p95 }}</span></div>
     </div>
     <p class="muted">{{ jev_status_note }}</p>
     <p class="muted">A timeout uses the saved fallback tier - set it under <a href="/gui/routers?tab=decisions#judge-pick-card">Routers → Decisions</a> - so chats never hang.</p>
