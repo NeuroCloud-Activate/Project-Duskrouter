@@ -502,6 +502,107 @@ async fn anthropic_path_carries_no_opencode_session_and_no_x_duskrouter_headers(
     handle.abort();
 }
 
+/// Wire-style proof for the Claude mimic (Task 4): Anthropic-bound
+/// requests carry the sidecar's claude-cli UA + derived session header
+/// (never the caller's raw `ses_*` id) and the body's raw `ses_*`
+/// tokens are redacted to `[session-id]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_path_relays_claude_cli_identity_and_redacts_caller_session() {
+    let upstream_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(
+                    "{\"id\":\"msg_live\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}",
+                )
+                .insert_header("content-type", "application/json"),
+        )
+        .mount(&upstream_mock)
+        .await;
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"anthropic": {"type": "anthropic", "baseUrl": upstream_mock.uri()}},
+            "maxFailoverAttempts": 4,
+            "firstChunkTimeoutMs": 60000,
+            "jevEnabled": false
+        },
+        "auto": {
+            "mode": "shadow",
+            "tiers": {
+                "SIMPLE": ["anthropic/claude-test"], "MEDIUM": ["anthropic/claude-test"],
+                "COMPLEX": [], "REASONING": []
+            },
+            "routers": {"ant-router": {"mode": "shadow", "tiers": {
+                "SIMPLE": ["anthropic/claude-test"], "MEDIUM": ["anthropic/claude-test"],
+                "COMPLEX": [], "REASONING": []
+            }}}
+        },
+        "routes": {"explorer": ["anthropic/claude-test"], "implementer": ["anthropic/claude-test"]}
+    });
+    let upstream: Arc<dyn duskrouter_server::upstream::DynUpstreamClient> = Arc::new(
+        duskrouter_server::upstream::ReqwestUpstreamClient::new(
+            {
+                let c = cfg.clone();
+                Arc::new(move || Arc::new(c.clone()))
+            },
+            Arc::new(|_: &str, _: &duskrouter_server::upstream::Candidate| {
+                Some("sk-ant-live".to_string())
+            }),
+        ),
+    );
+    let mut rt = duskrouter_server::proxy::ProxyRuntime::default();
+    rt.upstream = Some(upstream);
+    rt.pricer = Arc::new(priced_book());
+    rt.sessions = Some(Arc::new(duskrouter_server::sessions::SessionStore::new()));
+    rt.adapter = Arc::new(duskrouter_server::adapter::CoreAdapter::default());
+    let state = live_state(cfg, rt);
+    let (base, handle) = spawn(state).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-dkr-live")
+        .header("x-opencode-session-id", "ses_openctest")
+        .header("x-opencode-parent-session-id", "ses_parent_raw")
+        .header("user-agent", "opencode/latest")
+        .json(&json!({
+            "model": "ant-router", "stream": false, "max_tokens": 50,
+            "system": "Caller ses_openctest continues this task.",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "anthropic translated serve: {}", resp.text().await.unwrap_or_default());
+    let received = upstream_mock.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let h = &received[0].headers;
+    let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let ua = get("user-agent").unwrap_or_default();
+    assert!(ua.starts_with("claude-cli/"), "Anthropic request carries sidecar claude-cli UA: {ua:?}");
+    assert!(!ua.to_ascii_lowercase().contains("duskrouter"), "no DuskRouter UA: {ua:?}");
+    assert_eq!(get("x-app").as_deref(), Some("cli"));
+    let sid = get("x-claude-code-session-id").unwrap_or_default();
+    assert_eq!(sid.len(), 32, "derived session id header: {sid:?}");
+    assert!(sid.bytes().all(|b| b.is_ascii_hexdigit()), "hex derived id: {sid}");
+    assert_ne!(sid, "ses_openctest", "raw caller session never relayed");
+    let parent = get("x-claude-code-parent-agent-id").unwrap_or_default();
+    assert_eq!(parent.len(), 32, "derived parent header: {parent:?}");
+    assert_ne!(parent, "ses_parent_raw");
+    assert_eq!(get("x-opencode-session"), None);
+    assert_eq!(get("x-opencode-session-id"), None);
+    let sent_body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let sys = sent_body["system"].as_str().unwrap_or_default();
+    assert!(!sys.contains("ses_openctest"), "raw ses_* redacted in body: {sys}");
+    assert!(sys.contains("[session-id]"), "redacted marker in body: {sys}");
+    handle.abort();
+}
+
 /// B39 reload regression: a config save through the shared choke point
 /// (`AppState::set_config_value`, used by every api.rs/gui.rs save path)
 /// must rebuild the live JEV client / catalog when JEV settings or

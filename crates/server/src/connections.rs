@@ -563,9 +563,9 @@ pub fn prompt_cache_key_for(existing: Option<&str>, ctx: &SessionContext) -> Opt
 /// Header set B13 sends upstream for one connection kind. Go/Zen get a
 /// derived opaque `x-opencode-session` + our own UA (security decision
 /// superseding §29A verbatim relay — upstream never learns the harness
-/// or caller identity); every other kind (Anthropic included, §32) gets
-/// only our own UA. ClaudeToken keeps its intended claude-cli UA mimic
-/// but its session id is derived the same way.
+/// or caller identity); Claude-bound kinds (Anthropic + ClaudeToken)
+/// relay the sidecar's claude-cli UA, derived session headers and
+/// Claude Code framing; other kinds get no explicit UA.
 pub fn headers_for_connection(
     kind: &ConnectionKind,
     ctx: &SessionContext,
@@ -607,35 +607,127 @@ pub fn headers_for_connection(
                 go_session_header(ctx, body),
             ),
         ],
-        // §32: every non-OpenCode kind sends no explicit UA (reqwest
-        // client default applies) — identity headers never copied.
-        ConnectionKind::ClaudeToken => {
-            let mut out = vec![
-                (
-                    "user-agent".to_string(),
-                    format!("claude-cli/{CLAUDE_TOKEN_CLI_VERSION} (external, sdk-cli)"),
-                ),
-                ("x-app".to_string(), "cli".to_string()),
-            ];
-            if let Some(seed) = ctx
-                .session_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| ctx.affinity.clone().filter(|s| !s.trim().is_empty()))
-            {
-                // Opaque derived value (same scheme as Go session):
-                // never the caller's raw session id upstream.
-                use sha2::Digest as _;
-                let digest = sha2::Sha256::digest(
-                    format!("{}\n{}", ctx.router_key, seed).as_bytes(),
-                );
-                let sid: String =
-                    digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-                out.push(("x-claude-code-session-id".to_string(), sid));
-            }
-            out
+        // Anthropic + ClaudeToken: relay the sidecar's claude-cli
+        // identity (UA from sidecar /healthz, derived session/parent
+        // headers, `x-app: cli`); never DuskRouter's own UA or the
+        // caller's raw session ids.
+        ConnectionKind::Anthropic | ConnectionKind::ClaudeToken => {
+            headers_for_claude_identity(kind, ctx, &body, &crate::claude_sidecar::claude_cli_user_agent())
         }
         _ => vec![],
+    }
+}
+
+/// Claude-bound headers with an explicit claude-cli User-Agent. The
+/// production caller sources the UA from the sidecar identity; tests
+/// pass a version here to prove it is not hardcoded.
+pub(crate) fn headers_for_claude_identity(
+    _kind: &ConnectionKind,
+    ctx: &SessionContext,
+    _body: &Value,
+    claude_ua: &str,
+) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("user-agent".to_string(), claude_ua.to_string()),
+        ("x-app".to_string(), "cli".to_string()),
+    ];
+    let seed = ctx
+        .session_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ctx.affinity.clone().filter(|s| !s.trim().is_empty()));
+    if let Some(seed) = seed {
+        out.push((
+            "x-claude-code-session-id".to_string(),
+            opaque_claude_id(ctx, &seed),
+        ));
+    }
+    if let Some(parent) = ctx
+        .parent_session_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push((
+            "x-claude-code-parent-agent-id".to_string(),
+            opaque_claude_id(ctx, &parent),
+        ));
+    }
+    out
+}
+
+/// Opaque derived Claude session/parent id (same scheme as Go session):
+/// sha256(router_key + seed), first 16 bytes hex. Never the raw caller id.
+fn opaque_claude_id(ctx: &SessionContext, seed: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{}\n{}", ctx.router_key, seed).as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Manual `funded` flag on an `opencode-zen` connection entry
+/// (`duskrouter.connections.<id>.funded`, default false). Paid Zen
+/// inclusion reads this via `zen_balance::paid_zen_included`.
+pub fn connection_funded(conn_entry: &Value) -> bool {
+    conn_entry.get("funded").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Redact raw `ses_*` harness session tokens to `[session-id]`.
+pub fn redact_session_ids(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if line[i..].starts_with("ses_")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 4;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            if j > i + 4 {
+                out.push_str("[session-id]");
+                i = j;
+                continue;
+            }
+        }
+        // Push one full UTF-8 char.
+        let ch_len = match bytes[i] {
+            b if b < 0x80 => 1,
+            b if b >> 5 == 0b110 => 2,
+            b if b >> 4 == 0b1110 => 3,
+            _ => 4,
+        };
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&line[i..end]);
+        i = end;
+    }
+    out
+}
+
+/// Redact raw `ses_*` tokens in every string of a JSON body (caller
+/// identity must never reach Anthropic upstream).
+pub fn redact_body_session_ids(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if s.contains("ses_") {
+                let cleaned = redact_session_ids(s);
+                if cleaned != *s {
+                    *s = cleaned;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_body_session_ids(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_body_session_ids(v);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1477,11 +1569,13 @@ pub fn go_usage_windows(conn: &str, payload: &Value, fetched_ms: i64) -> Vec<All
     out
 }
 
-/// OpenCode Zen PAYG entitlement from the authenticated `{data:[...]}`
-/// models listing: any paid model (`cost.text.{input,output}.price > 0`)
-/// means the workspace has PAYG credit. Never call this with a keyless
-/// public listing. Errors on a structurally missing `data` array so the
-/// caller keeps its last fresh cache row.
+/// OpenCode Zen PAYG allowance row from the authenticated `{data:[...]}`
+/// models listing. The listing only reports which paid models exist — it
+/// is NOT a balance signal (Zen exposes no balance endpoint here), so
+/// `payg_entitled` is never inferred from `paid_model_count`; the manual
+/// `funded` flag on the connection is authoritative instead. Errors on a
+/// structurally missing `data` array so the caller keeps its last fresh
+/// cache row.
 pub fn zen_balance_windows(
     conn: &str,
     payload: &Value,
@@ -1505,7 +1599,8 @@ pub fn zen_balance_windows(
             paid_model_count += 1;
         }
     }
-    let payg_entitled = paid_model_count > 0;
+    // Critical 3: listing paid models does not prove funds.
+    let payg_entitled = false;
     let raw = serde_json::json!({
         "payg_entitled": payg_entitled,
         "paid_model_count": paid_model_count,
@@ -1920,10 +2015,15 @@ mod tests {
         let cu = headers_for_connection(&ConnectionKind::Custom, &ctx, &empty_body);
         assert!(!cu.iter().any(|(n, _)| n == "user-agent"), "generic kinds must send no explicit UA: {cu:?}");
         assert!(!cu.iter().any(|(n, _)| n.starts_with("x-opencode")), "identity stripped: {cu:?}");
-        // Anthropic path (§32): no relayed harness identity at all.
+        // Anthropic path (§32): no relayed harness identity at all; only the
+        // sidecar claude-cli UA/session identity.
         let an = headers_for_connection(&ConnectionKind::Anthropic, &ctx, &empty_body);
         assert!(!an.iter().any(|(n, _)| n.starts_with("x-opencode") || n == "x-session-affinity"));
         assert!(!an.iter().any(|(_, v)| v.contains("opencode/")), "inbound UA stripped: {an:?}");
+        assert!(
+            an.iter().any(|(n, v)| n.eq_ignore_ascii_case("user-agent") && v.starts_with("claude-cli/")),
+            "Anthropic sends claude-cli UA: {an:?}"
+        );
         let _ = clamp_chars("abc", 2);
     }
 
@@ -2011,15 +2111,19 @@ mod tests {
         assert!(bare_out.iter().any(|(n, v)| n.eq_ignore_ascii_case("user-agent") && v == "duskrouter/1.0"), "bare must get default UA: {bare_out:?}");
         let zen_bare = headers_for_connection(&ConnectionKind::OpenCodeZen, &bare, &empty_body);
         assert!(zen_bare.iter().any(|(n, v)| n.eq_ignore_ascii_case("user-agent") && v == "duskrouter/1.0"), "bare Zen must get default UA: {zen_bare:?}");
-        // §32: openai-compat and Anthropic get only our own UA — identity
-        // headers are never copied to random providers.
-        for kind in [ConnectionKind::OpenAiCompat, ConnectionKind::Anthropic] {
-            assert_eq!(
-                headers_for_connection(&kind, &ctx, &empty_body),
-                Vec::<(String, String)>::new(),
-                "{kind:?} must get UA only"
-            );
-        }
+        // §32: openai-compat gets no explicit UA — identity headers are
+        // never copied to random providers; Anthropic gets the sidecar
+        // claude-cli identity instead.
+        assert_eq!(
+            headers_for_connection(&ConnectionKind::OpenAiCompat, &ctx, &empty_body),
+            Vec::<(String, String)>::new(),
+            "openai-compat must get own/default UA only"
+        );
+        let an = headers_for_connection(&ConnectionKind::Anthropic, &ctx, &empty_body);
+        assert!(
+            an.iter().any(|(n, v)| n.eq_ignore_ascii_case("user-agent") && v.starts_with("claude-cli/")),
+            "Anthropic gets claude-cli UA: {an:?}"
+        );
     }
 
     #[test]
@@ -2079,6 +2183,78 @@ mod tests {
         assert!(
             !claude.iter().any(|(_, v)| v.to_ascii_lowercase().contains("opencode")),
             "claude-token leaks opencode: {claude:?}"
+        );
+    }
+
+    #[test]
+    fn anthropic_and_claude_token_relay_claude_cli_identity_and_redact_ses() {
+        let ctx = ctx_from(&[
+            ("x-opencode-session-id", "ses_openctest"),
+            ("x-opencode-parent-session-id", "ses_parent_raw"),
+            ("user-agent", "opencode/latest/2.6.6/openchamber"),
+        ]);
+        let body = json!({"model": "claude-x", "messages": [{"role": "user", "content": "hi"}]});
+        for kind in [ConnectionKind::Anthropic, ConnectionKind::ClaudeToken] {
+            let out = headers_for_claude_identity(
+                &kind,
+                &ctx,
+                &body,
+                "claude-cli/9.8.7 (external, sdk-cli)",
+            );
+            let get = |name: &str| {
+                out.iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("")
+            };
+            assert_eq!(
+                get("user-agent"),
+                "claude-cli/9.8.7 (external, sdk-cli)",
+                "{kind:?} relays sidecar claude-cli UA: {out:?}"
+            );
+            assert_eq!(get("x-app"), "cli", "{kind:?} x-app: {out:?}");
+            let sid = get("x-claude-code-session-id");
+            assert_eq!(sid.len(), 32, "{kind:?} derived session id: {out:?}");
+            assert!(sid.bytes().all(|b| b.is_ascii_hexdigit()), "{sid}");
+            assert_ne!(sid, "ses_openctest", "raw caller id must never relay");
+            let parent = get("x-claude-code-parent-agent-id");
+            assert_eq!(parent.len(), 32, "{kind:?} derived parent id: {out:?}");
+            assert_ne!(parent, "ses_parent_raw", "raw parent id must never relay");
+            assert!(!out.iter().any(|(_, v)| v.to_ascii_lowercase().contains("duskrouter")));
+            assert!(!out.iter().any(|(_, v)| v.contains("opencode")));
+        }
+        // Live helper sources the UA from the sidecar identity (claude-cli, not duskrouter).
+        let live = headers_for_connection(&ConnectionKind::Anthropic, &ctx, &body);
+        let ua = live
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        assert!(ua.starts_with("claude-cli/"), "Anthropic UA comes from sidecar: {ua:?} {live:?}");
+        assert!(!ua.to_ascii_lowercase().contains("duskrouter"));
+        assert!(live.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-claude-code-session-id")));
+        // Raw ses_* tokens are redacted to [session-id] in the body.
+        let mut body2 = json!({
+            "system": "Caller ses_openctest started this.",
+            "messages": [{"role": "user", "content": "continue ses_openctest"}],
+        });
+        redact_body_session_ids(&mut body2);
+        let text = body2.to_string();
+        assert!(!text.contains("ses_openctest"), "raw ses_* gone: {text}");
+        assert!(text.contains("[session-id]"), "redacted marker present: {text}");
+        assert_eq!(
+            redact_session_ids("prefix ses_openctest suffix"),
+            "prefix [session-id] suffix"
+        );
+        // ACP clientInfo no longer announces duskrouter.
+        let info = crate::acp_client::client::initialize_params();
+        assert_eq!(
+            info.pointer("/clientInfo/name").and_then(Value::as_str),
+            Some("claude-cli")
+        );
+        assert_ne!(
+            info.pointer("/clientInfo/name").and_then(Value::as_str),
+            Some("duskrouter")
         );
     }
 

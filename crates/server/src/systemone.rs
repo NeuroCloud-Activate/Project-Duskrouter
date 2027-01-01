@@ -303,9 +303,10 @@ fn row_zen_entitled(
             .collect(),
     };
     ids.iter().any(|cid| {
-        store
-            .and_then(|s| crate::catalog::zen_entitlement_from_store(s, cid, now_ms))
-            == Some(true)
+        crate::zen_balance::manual_funded_conn(doc, cid)
+            || store
+                .and_then(|s| crate::catalog::zen_entitlement_from_store(s, cid, now_ms))
+                == Some(true)
     })
 }
 
@@ -1923,12 +1924,14 @@ pub async fn handle_systemone(
             continue;
         }
         // Upstream body: exactly {model, state, questions} — state
-        // and questions pass through verbatim, never logged.
-        let wire = json!({
+        // and questions pass through verbatim (raw caller ses_* tokens
+        // redacted), never logged.
+        let mut wire = json!({
             "model": target.model,
             "state": state_value,
             "questions": questions,
         });
+        crate::connections::redact_body_session_ids(&mut wire);
         sends += 1;
         let deadline = if walk_alias_style {
             alias_deadline
@@ -2224,6 +2227,44 @@ mod tests {
             "purpose stamped systemone"
         );
         handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn systemone_judge_body_redacts_session_ids() {
+        let mock = MockServer::start().await;
+        let rest_key = crate::rest::target_rest_key(
+            &format!("{}/v1/systemone", mock.uri()),
+            "torchcast-decision-4b-v1.3",
+        );
+        crate::rest::JEV_REST.clear(&rest_key);
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {"tier": {"choice": "SIMPLE"}},
+            })))
+            .mount(&mock)
+            .await;
+        let cfg = cfg_with(&mock.uri(), "torchcast-decision-4b-v1.3");
+        let state = state_for(cfg, ProxyRuntime::default());
+        let (base, handle) = spawn(state).await;
+        let mut body = judge_body("judge", "state from ses_openctest");
+        body.as_object_mut().unwrap().remove("model");
+        let resp = client()
+            .post(format!("{base}/v1/systemone"))
+            .bearer_auth(VALID_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap_or_default());
+        let reqs = mock.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1, "one judge POST");
+        let sent: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let state_sent = sent.get("state").and_then(Value::as_str).unwrap_or("");
+        assert!(state_sent.contains("[session-id]"), "state redacted: {sent}");
+        assert!(!sent.to_string().contains("ses_openctest"), "raw session id leaked: {sent}");
+        handle.abort();
+        crate::rest::JEV_REST.clear(&rest_key);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1541,6 +1541,13 @@ pub fn connection_enabled(conn: &Value) -> bool {
     conn.get("enabled").and_then(Value::as_bool).unwrap_or(true)
 }
 
+/// Per-connection auto-include flag (`duskrouter.connections.<id>.autoIncludeFree`,
+/// default false). Only meaningful on opencode-go connections: when true the
+/// connection's `-free` models join the grouped catalog while it is active.
+pub fn connection_auto_include_free(conn: &Value) -> bool {
+    conn.get("autoIncludeFree").and_then(Value::as_bool).unwrap_or(false)
+}
+
 pub fn seed_share_groups_from_connections(
     doc: &mut Value,
     models_by_conn: &std::collections::BTreeMap<String, Vec<String>>,
@@ -3322,6 +3329,16 @@ if let Some(po) = merged.get("duskrouter").and_then(|v| v.get("priceOverrides"))
             if let Some(en) = obj.get("enabled") {
                 if !en.is_boolean() {
                     return Err(format!("duskrouter.connections.{id}.enabled: must be boolean"));
+                }
+            }
+            if let Some(aif) = obj.get("autoIncludeFree") {
+                if !aif.is_boolean() {
+                    return Err(format!("duskrouter.connections.{id}.autoIncludeFree: must be boolean"));
+                }
+            }
+            if let Some(f) = obj.get("funded") {
+                if !f.is_boolean() {
+                    return Err(format!("duskrouter.connections.{id}.funded: must be boolean"));
                 }
             }
             if let Some(p) = obj.get("plan") {
@@ -5247,6 +5264,45 @@ mod tests {
         let cfg = build_runtime(bad).expect("bad shape reaches validate");
         let err = validate_duskrouter(&cfg).expect_err("non-boolean enabled rejected");
         assert!(err.contains("duskrouter.connections.go.enabled"), "names field: {err}");
+    }
+
+    #[test]
+    fn auto_include_free_connections_option_parses_defaults_false_and_validates() {
+        // Absent -> false.
+        let absent = json!({"duskrouter": {"connections": {"opencode-go": {"type": "opencode-go"}}}});
+        assert!(!connection_auto_include_free(&absent["duskrouter"]["connections"]["opencode-go"]));
+        assert!(!connection_auto_include_free(&json!({})));
+        // autoIncludeFree: true parses through build_runtime and validates.
+        let on = r#"{"duskrouter":{"connections":{"opencode-go":{"type":"opencode-go","autoIncludeFree":true}}}}"#;
+        let cfg = build_runtime(on).expect("autoIncludeFree config parses");
+        let conn = &cfg.duskrouter.connections["opencode-go"];
+        assert!(connection_auto_include_free(conn));
+        validate_duskrouter(&cfg).expect("autoIncludeFree validates");
+        // Non-boolean shape is rejected naming the field.
+        let bad = r#"{"duskrouter":{"connections":{"opencode-go":{"type":"opencode-go","autoIncludeFree":"yes"}}}}"#;
+        let cfg = build_runtime(bad).expect("bad shape reaches validate");
+        let err = validate_duskrouter(&cfg).expect_err("non-boolean autoIncludeFree rejected");
+        assert!(
+            err.contains("duskrouter.connections.opencode-go.autoIncludeFree"),
+            "names field: {err}"
+        );
+    }
+
+    #[test]
+    fn funded_connection_option_defaults_false_and_validates() {
+        let absent = json!({"duskrouter": {"connections": {"zen1": {"type": "opencode-zen"}}}});
+        assert!(!crate::connections::connection_funded(&absent["duskrouter"]["connections"]["zen1"]));
+        let on = r#"{"duskrouter":{"connections":{"zen1":{"type":"opencode-zen","funded":true}}}}"#;
+        let cfg = build_runtime(on).expect("funded config parses");
+        validate_duskrouter(&cfg).expect("funded validates");
+        // Non-boolean shape is rejected naming the field.
+        let bad = r#"{"duskrouter":{"connections":{"zen1":{"type":"opencode-zen","funded":"yes"}}}}"#;
+        let cfg = build_runtime(bad).expect("bad shape reaches validate");
+        let err = validate_duskrouter(&cfg).expect_err("non-boolean funded rejected");
+        assert!(
+            err.contains("duskrouter.connections.zen1.funded"),
+            "names field: {err}"
+        );
     }
 
     #[test]

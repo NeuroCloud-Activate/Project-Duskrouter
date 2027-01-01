@@ -207,6 +207,11 @@ pub trait GuiBackend: Send + Sync + 'static {
     fn allowance(&self, _conn: &str) -> BoxFut<'static, Option<Value>> {
         Box::pin(async { None })
     }
+    /// Stored `credits` meter row (`remaining_pct` + parsed raw_json) for
+    /// free-credit prefill. Default: none.
+    fn credit_meter(&self, _conn: &str) -> BoxFut<'static, Option<Value>> {
+        Box::pin(async { None })
+    }
     /// Active failover cooldowns/benches at render time (GUI cooling icons).
     /// Default: none (no live walker wired).
     fn cooldown_snapshot(&self) -> BoxFut<'static, Vec<crate::failover::CooldownEntry>> {
@@ -2360,10 +2365,13 @@ impl GuiBackend for AppStateBackend {
                         "plan": conn.get("plan").and_then(Value::as_str).unwrap_or(""),
             "declaredModels": declared_models_of(conn),
                         "monthlyPrice": conn.get("monthlyPrice").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0),
+                        "monthlyCap": conn.get("monthlyCap").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0),
+                        "creditUnitUsd": conn.get("creditUnitUsd").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0),
                         "creditCap": conn.get("creditCap").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0),
                         "configured": stored.as_ref().map(|k| !k.is_empty()).unwrap_or(false),
                         "keyHint": key_hint,
                         "enabled": crate::config_store::connection_enabled(conn),
+                        "autoIncludeFree": crate::config_store::connection_auto_include_free(conn),
                     })
                 })
                 .collect()
@@ -2572,6 +2580,17 @@ impl GuiBackend for AppStateBackend {
         };
         crate::catalog::zen_entitlement_from_store(&store, conn, crate::upstream::now_ms() as i64)
             .unwrap_or(false)
+    }
+    fn credit_meter(&self, conn: &str) -> BoxFut<'static, Option<Value>> {
+        let store = self.state.auth_service().map(|s| s.store().clone());
+        let conn = conn.to_string();
+        Box::pin(async move {
+            let store = store?;
+            let rows = tokio::task::spawn_blocking(move || store.allowance_rows(&conn)).await.ok().and_then(|r| r.ok())?;
+            let row = rows.into_iter().find(|r| r.window == "credits")?;
+            let raw = row.raw_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+            Some(json!({"remaining_pct": row.remaining_pct, "raw": raw}))
+        })
     }
     fn allowance(&self, conn: &str) -> BoxFut<'static, Option<Value>> {
         let store = self.state.auth_service().map(|s| s.store().clone());
@@ -3499,6 +3518,9 @@ pub struct ProviderCardView {
     /// Per-connection enabled flag (`duskrouter.connections.<id>.enabled`,
     /// default true). Disabled providers stay listed but serve nothing.
     pub enabled: bool,
+    /// OpenCode Go only: auto-include the connection's `-free` models in the
+    /// grouped catalog (`duskrouter.connections.<id>.autoIncludeFree`).
+    pub auto_include_free: bool,
     pub is_go: bool,
     pub is_ninfer: bool,
     pub is_openrouter: bool,
@@ -6163,6 +6185,30 @@ pub fn local_default_declared_models(kind: &str) -> &'static str {
     if kind.eq_ignore_ascii_case("swift") { SWIFT_MODEL } else { "" }
 }
 
+/// Monthly free-credit USD prefill from data already known for the
+/// connection: a stored `creditCap` wins (rendered elsewhere), else the
+/// `monthlyCap` credits × `creditUnitUsd` basis analytics uses, else the
+/// plan fee the credits meter reports. Nothing known -> None (never an
+/// invented price).
+pub fn credit_cap_prefill(p: &Value, meter: Option<&Value>) -> Option<String> {
+    if p.get("creditCap").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).is_some() {
+        return None;
+    }
+    let fmt = |v: f64| format!("{}", (v * 100.0).round() / 100.0);
+    if let (Some(cap), Some(unit)) = (
+        p.get("monthlyCap").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0),
+        p.get("creditUnitUsd").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0),
+    ) {
+        return Some(fmt(cap * unit));
+    }
+    let fee = meter
+        .and_then(|m| m.get("raw"))
+        .and_then(|r| r.get("fee_usd"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    Some(fmt(fee))
+}
+
 pub fn default_url_for_kind(kind: &str) -> &'static str {
     match kind {
         "openai-compat-go" | "opencode-go" | "go" => "https://opencode.ai/inference/go",
@@ -6312,6 +6358,11 @@ pub struct ProviderExtras {
     /// Latest recorded Test / model-fetch outcome (JSON: ok, checked_ms,
     /// cause, key_hint, key_saved_ms). Drives the row readiness label.
     pub test_record: Option<Value>,
+    /// Stored `credits` meter row (`{remaining_pct, raw}`) for creditCap prefill.
+    pub credit_meter: Option<Value>,
+    /// Models discovered from the provider's engine (/models, via the live
+    /// catalog) for pre-filling the custom-address "Models served" field.
+    pub discovered_models: Vec<String>,
 }
 
 pub fn provider_model_counts(cat: &[Value], live_ids: &[String]) -> BTreeMap<String, usize> {
@@ -6391,6 +6442,8 @@ impl Default for ProviderExtras {
             last_used_label: String::new(),
             usage_30d_label: String::new(),
             test_record: None,
+            credit_meter: None,
+            discovered_models: Vec::new(),
         }
     }
 }
@@ -6767,10 +6820,16 @@ pub fn build_provider_cards_with_extras(
             let name = vstr(p, "name");
             let base_url = vstr(p, "baseUrl");
             let plan = vstr(p, "plan");
-            let credit_cap = p.get("creditCap").and_then(Value::as_f64).map(|v| format!("{v}")).unwrap_or_default();
+            let credit_cap = p.get("creditCap").and_then(Value::as_f64).map(|v| format!("{v}"))
+                .or_else(|| credit_cap_prefill(p, extras.get(&id).and_then(|e| e.credit_meter.as_ref())))
+                .unwrap_or_default();
             let key_hint = p.get("keyHint").and_then(Value::as_str).unwrap_or("");
             let configured = p.get("configured").and_then(Value::as_bool).unwrap_or(false);
             let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let auto_include_free = p
+                .get("autoIncludeFree")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let display_name = name_map
                 .get(&id)
                 .cloned()
@@ -6946,7 +7005,6 @@ pub fn build_provider_cards_with_extras(
             };
             let loc = provider_location_label(&base_url);
             let kind_label = if loc.is_empty() { kind_label(&kind, &id) } else { loc.to_string() };
-        let declared_models = declared_models_of(p).join(", ");
             let updated_label: String = {
                 let entry = allowance_by_id.get(&id).and_then(|o| o.as_ref());
                 let mut times: Vec<i64> = Vec::new();
@@ -6969,6 +7027,19 @@ pub fn build_provider_cards_with_extras(
             let extra = extras.get(&card_id);
             let base_url_options = url_options_for_kind(&kind, &base_url);
             let base_url_is_custom = base_url_options.is_empty();
+            // One model per line; a custom/local provider with nothing declared
+            // yet prefills from the engine's discovered models (catalog rows),
+            // staying blank when discovery has none (engine down).
+            let mut declared_list = declared_models_of(p);
+            let shows_models = base_url_is_custom || kind.eq_ignore_ascii_case("swift");
+            if declared_list.is_empty() && shows_models {
+                if let Some(ex) = extra {
+                    if !ex.discovered_models.is_empty() {
+                        declared_list = ex.discovered_models.clone();
+                    }
+                }
+            }
+            let declared_models = declared_list.join("\n");
             let badge_label = provider_badge_label(&display_name, &kind_label);
             ProviderCardView {
                 id,
@@ -6994,6 +7065,7 @@ pub fn build_provider_cards_with_extras(
                 has_saved_key: configured && !key_hint.is_empty(),
                 configured,
                 enabled,
+                auto_include_free,
                 is_go,
                 is_ninfer,
                 is_openrouter,
@@ -10057,6 +10129,7 @@ async fn build_wizard_sel(
                 has_saved_key: false,
                 configured: false,
                 enabled: true,
+                auto_include_free: false,
                 is_go: tile.kind.eq_ignore_ascii_case("opencode-go"),
                 is_ninfer: false,
                 is_openrouter: tile.kind.eq_ignore_ascii_case("openrouter"),
@@ -13200,6 +13273,14 @@ async fn build_provider_cards_full(
     let model_counts = provider_model_counts(&cat, &live_ids);
     let ineligible_counts = provider_ineligible_counts(&cat);
     let latest_updated = latest_catalog_updated_ms(&cat);
+    let mut discovered_by_conn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in &cat {
+        let c = vstr(r, "conn");
+        let m = vstr(r, "model");
+        if c.is_empty() || m.is_empty() { continue; }
+        let list = discovered_by_conn.entry(c).or_default();
+        if !list.iter().any(|x| x == &m) { list.push(m); }
+    }
     for id in providers.iter().map(|p| vstr(p, "id")) {
         if id.is_empty() { continue; }
         let entry = amap.get(&id).and_then(|o| o.as_ref());
@@ -13257,6 +13338,8 @@ async fn build_provider_cards_full(
             },
             usage_30d_label: provider_30d_label_from_summary(&summary30, &id),
             test_record,
+            credit_meter: backend.credit_meter(&id).await,
+            discovered_models: discovered_by_conn.get(&id).cloned().unwrap_or_default(),
         };
         let lower = id.to_ascii_lowercase();
         if lower.contains("openrouter") {
@@ -16116,7 +16199,9 @@ pub fn usage_preview_rows_with_actuals(
         let list = by_model.entry(norm).or_default();
         if !list.iter().any(|(c, _)| c == &conn) { list.push((conn, r)); }
     }
-    let mut out: Vec<UsagePreviewRow> = Vec::new();
+    // One row per distinct model per tier (same model id + effort listed on
+    // several providers collapses into one row naming every provider).
+    let mut grouped: BTreeMap<(String, String, String), Vec<UsagePreviewRow>> = BTreeMap::new();
     for (tier_idx, tier) in TIER_NAMES.iter().enumerate() {
         for (row_idx, line) in router_tier_lines(router_obj, tier).iter().enumerate() {
             for (cell_idx, cell) in line.cells.iter().enumerate() {
@@ -16128,6 +16213,7 @@ pub fn usage_preview_rows_with_actuals(
                 let base_model = base.rsplit_once('/').map(|(_, m)| m).unwrap_or(base);
                 let norm = crate::config_store::normalized_model_key(base_model);
                 let model_id = base_model.to_ascii_lowercase();
+                let eff_suffix = if effort.is_empty() { String::new() } else { format!("#{effort}") };
                 let candidates: Vec<(String, Option<&Value>)> = if !cell.provider.is_empty() {
                     vec![(cell.provider.clone(), by_conn_model.get(&(cell.provider.clone(), norm.clone())).copied())]
                 } else {
@@ -16163,7 +16249,6 @@ pub fn usage_preview_rows_with_actuals(
                             None => None,
                         }
                     };
-                    let eff_suffix = if effort.is_empty() { String::new() } else { format!("#{effort}") };
                     let ref_str = if provider.is_empty() {
                         format!("{base}{eff_suffix}")
                     } else {
@@ -16184,11 +16269,11 @@ pub fn usage_preview_rows_with_actuals(
                         }
                     } else {
                         match cost {
-                            Some(v) => format!("${v:.4} /1k est."),
+                            Some(v) => format!("${:.4} /1k est.", cost.unwrap_or(0.0)),
                             None => "Cost unknown (config order)".to_string(),
                         }
                     };
-                    out.push(UsagePreviewRow {
+                    grouped.entry((tier.to_string(), model_id.clone(), eff_suffix.clone())).or_default().push(UsagePreviewRow {
                         tier: tier.to_string(),
                         provider: prov_label,
                         ref_str,
@@ -16207,6 +16292,26 @@ pub fn usage_preview_rows_with_actuals(
     }
     let class_rank = |c: &str| match c { "free" => 0usize, "subscription" => 1, _ => 2 };
     let tier_rank = |t: &str| TIER_NAMES.iter().position(|x| *x == t).unwrap_or(9);
+    // Collapse each model's provider rows: the cheapest available provider
+    // decides class/cost/order/note; every distinct provider label is listed.
+    let mut out: Vec<UsagePreviewRow> = Vec::new();
+    for (_, mut cands) in grouped {
+        cands.sort_by(|a, b| {
+            a.exhausted.cmp(&b.exhausted)
+                .then_with(|| a.cost.is_none().cmp(&b.cost.is_none()))
+                .then_with(|| a.cost.unwrap_or(f64::MAX).total_cmp(&b.cost.unwrap_or(f64::MAX)))
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        let mut row = cands[0].clone();
+        let mut providers: Vec<String> = Vec::new();
+        for c in &cands {
+            if !providers.iter().any(|p| p == &c.provider) { providers.push(c.provider.clone()); }
+        }
+        row.provider = providers.join(", ");
+        // A model is only skipped offline when it has no available provider.
+        if !cands.iter().any(|c| !c.exhausted) { row.exhausted = true; }
+        out.push(row);
+    }
     // Grouped per tier: tier header order, then cheapest known cost first
     // (unknown last, exhausted after available), config order breaks ties.
     out.sort_by(|a, b| {
@@ -16431,6 +16536,26 @@ mod lane_rj_tests {
         let html = usage_preview_html(&rows);
         assert!(html.contains("data-tier=\"SIMPLE\"") && html.contains("data-tier=\"MEDIUM\""), "one block per tier");
         assert!(html.contains("#1") && html.contains("#2"), "in-tier rank restarts per tier");
+        // One row per distinct model per tier: the same model listed on
+        // several providers collapses into one row naming every provider.
+        let cfg2 = json!({"duskrouter": {"connections": {
+            "a": {"type": "opencode-go"}, "b": {"type": "opencode-go"}, "c": {"type": "custom"}
+        }}});
+        let catalog2 = vec![
+            json!({"conn": "a", "model": "shared", "inputPerM": 1.0, "outputPerM": 2.0}),
+            json!({"conn": "b", "model": "shared", "inputPerM": 1.0, "outputPerM": 2.0}),
+            json!({"conn": "c", "model": "shared", "inputPerM": 1.0, "outputPerM": 2.0}),
+            json!({"conn": "c", "model": "solo", "inputPerM": 4.0, "outputPerM": 8.0}),
+        ];
+        let router2 = json!({"tiers": {"SIMPLE": ["a/shared", "b/shared", "c/shared", "c/solo"]}});
+        let rows2 = usage_preview_rows(&cfg2, &catalog2, &BTreeMap::new(), &conn_names_map(&[]), &router2);
+        assert_eq!(rows2.len(), 2, "distinct models only, not one row per provider: {rows2:?}");
+        let shared = rows2.iter().find(|r| r.model_base == "shared").unwrap();
+        assert!(shared.provider.contains("a") && shared.provider.contains("b") && shared.provider.contains("c"), "all serving providers listed once: {}", shared.provider);
+        assert_eq!(shared.provider.split(", ").count(), 3, "one entry per serving provider: {}", shared.provider);
+        let html2 = usage_preview_html(&rows2);
+        assert!(html2.contains("#1") && html2.contains("#2"), "two distinct rows ranked");
+        assert_eq!(html2.matches(">shared<").count(), 1, "shared model label rendered once: {html2}");
     }
 
     #[test]
@@ -16749,6 +16874,37 @@ async fn providers_update_post(backend: State<Shared>, req: Request<Body>) -> Re
                     }
                 }
                 if changed_enabled {
+                    if let Err(e) = backend.save_config(doc).await {
+                        let msg = e.message.clone();
+                        let tpl = build_providers(&backend, &pc.headers, false, &msg, true, false, false, "", "", "", None).await;
+                        return render_html(&tpl, e.status());
+                    }
+                }
+            }
+            // Go provider rows: autoIncludeFree toggle. The hidden marker
+            // proves the form posted, so unchecked removes the key (default
+            // false); non-Go connections ignore the field.
+            if form_has(&pc.pairs, "auto_include_free_present") {
+                let want = form_has(&pc.pairs, "autoIncludeFree");
+                let mut doc = backend.config().await;
+                if doc.get("duskrouter").and_then(Value::as_object).is_none() { doc["duskrouter"] = json!({}); }
+                if doc["duskrouter"].get("connections").and_then(Value::as_object).is_none() { doc["duskrouter"]["connections"] = json!({}); }
+                let mut changed = false;
+                if let Some(conn) = doc["duskrouter"]["connections"].get_mut(&id) {
+                    if crate::connections::connection_entry_is_go(&id, conn)
+                        && crate::config_store::connection_auto_include_free(conn) != want
+                    {
+                        if let Some(obj) = conn.as_object_mut() {
+                            if want {
+                                obj.insert("autoIncludeFree".to_string(), json!(true));
+                            } else {
+                                obj.remove("autoIncludeFree");
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
                     if let Err(e) = backend.save_config(doc).await {
                         let msg = e.message.clone();
                         let tpl = build_providers(&backend, &pc.headers, false, &msg, true, false, false, "", "", "", None).await;
@@ -21899,6 +22055,67 @@ async fn decision_tab_renders_active_judge_and_questions() {
         );
         assert_eq!(cards[0].declared_models, "swift-qwen4-35b", "card seeded from declared models");
         assert!(cards[0].base_url_is_custom, "custom kind typed address");
+    }
+
+    #[test]
+    fn declared_models_are_one_per_line_and_prefill_from_discovery() {
+        // Saved declared models render one per line for the textarea.
+        let cards = build_provider_cards(
+            &[json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.1.10:8765/v1", "declaredModels": ["swift-qwen4-35b", "phi-4"]})],
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(cards[0].declared_models, "swift-qwen4-35b\nphi-4", "one model per line");
+        // Empty declared list on a custom/local provider prefills from the
+        // models discovered off the engine (/models -> catalog rows).
+        let mut extras = BTreeMap::new();
+        extras.insert("local".to_string(), ProviderExtras {
+            discovered_models: vec!["llama-3-8b".to_string(), "qwen-coder".to_string()],
+            ..Default::default()
+        });
+        let cards = build_provider_cards_with_extras(
+            &[json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.1.10:8765/v1"})],
+            &BTreeMap::new(), None, None, &BTreeMap::new(), "balanced", crate::keys::now_ms(), &extras,
+        );
+        assert!(cards[0].base_url_is_custom, "custom provider");
+        assert_eq!(cards[0].declared_models, "llama-3-8b\nqwen-coder", "discovery prefill one per line");
+        // A saved declared list wins over discovery (user edits stay).
+        let cards = build_provider_cards_with_extras(
+            &[json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.1.10:8765/v1", "declaredModels": ["mine"]})],
+            &BTreeMap::new(), None, None, &BTreeMap::new(), "balanced", crate::keys::now_ms(), &extras,
+        );
+        assert_eq!(cards[0].declared_models, "mine", "declared list not overwritten");
+        // Known hosted providers keep their declared field untouched by discovery.
+        let mut extras2 = BTreeMap::new();
+        extras2.insert("openrouter".to_string(), ProviderExtras {
+            discovered_models: vec!["openai/gpt-x".to_string()],
+            ..Default::default()
+        });
+        let cards = build_provider_cards_with_extras(
+            &[json!({"id": "openrouter", "name": "OpenRouter", "type": "openrouter", "baseUrl": "https://openrouter.ai/api/v1"})],
+            &BTreeMap::new(), None, None, &BTreeMap::new(), "balanced", crate::keys::now_ms(), &extras2,
+        );
+        assert!(!cards[0].base_url_is_custom, "hosted provider");
+        assert_eq!(cards[0].declared_models, "", "hosted provider not pre-filled from catalog");
+        // Local Swift kind (known default address, so no typed-address field)
+        // still shows Models served and prefills from engine discovery.
+        let mut extras3 = BTreeMap::new();
+        extras3.insert("swift".to_string(), ProviderExtras {
+            discovered_models: vec!["qwen4-35b".to_string(), "llama-3".to_string()],
+            ..Default::default()
+        });
+        let cards = build_provider_cards_with_extras(
+            &[json!({"id": "swift", "name": "Swift (local)", "type": "swift", "baseUrl": "http://192.168.1.10:8090/v1"})],
+            &BTreeMap::new(), None, None, &BTreeMap::new(), "balanced", crate::keys::now_ms(), &extras3,
+        );
+        assert!(!cards[0].base_url_is_custom, "swift keeps its address pick-list");
+        assert_eq!(cards[0].declared_models, "qwen4-35b\nllama-3", "swift discovery prefill");
+        // Engine down (no discovered models): field stays as-is (blank).
+        let cards = build_provider_cards_with_extras(
+            &[json!({"id": "local", "name": "Local", "type": "custom", "baseUrl": "http://192.168.1.10:8765/v1"})],
+            &BTreeMap::new(), None, None, &BTreeMap::new(), "balanced", crate::keys::now_ms(), &BTreeMap::new(),
+        );
+        assert_eq!(cards[0].declared_models, "", "no discovery -> left blank");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27441,6 +27658,80 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
     }
 
     #[test]
+    fn credit_cap_prefill_uses_known_plan_data_only() {
+        // Stored creditCap wins (rendered as-is); no prefill needed.
+        assert_eq!(credit_cap_prefill(&json!({"creditCap": 12.5}), Some(&json!({"raw": {"fee_usd": 22.0}}))), None);
+        // Existing config basis: monthlyCap credits x creditUnitUsd.
+        assert_eq!(
+            credit_cap_prefill(&json!({"monthlyCap": 10000.0, "creditUnitUsd": 0.001}), None),
+            Some("10".to_string()),
+            "10000 credits x $0.001 = $10 cap, same basis analytics free_credit_grant uses"
+        );
+        // Else the fee ElevenLabs reports on the credits meter (plan cost).
+        assert_eq!(
+            credit_cap_prefill(&json!({}), Some(&json!({"remaining_pct": 0.88, "raw": {"fee_usd": 22.0, "tier": "creator"}}))),
+            Some("22".to_string()),
+            "known plan purchase cost fills the USD field"
+        );
+        // Nothing known: stays blank, never an invented price.
+        assert_eq!(credit_cap_prefill(&json!({}), Some(&json!({"remaining_pct": 0.88, "raw": {"fee_usd": 0.0}}))), None);
+        assert_eq!(credit_cap_prefill(&json!({}), None), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn elevenlabs_credit_cap_prefills_from_credits_meter_fee() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {"elevenlabs": {"type": "elevenlabs", "name": "ElevenLabs", "baseUrl": "https://api.elevenlabs.io/v1"}}}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed elevenlabs config");
+        let store = state.auth_service().unwrap().store().clone();
+        let now = crate::keys::now_ms();
+        store.record_allowance(vec![crate::store::AllowanceRow {
+            conn: "elevenlabs".to_string(),
+            window: "credits".to_string(),
+            used_pct: None,
+            remaining_pct: Some(0.88),
+            reset_ms: None,
+            fetched_ms: Some(now),
+            raw_json: Some(json!({"character_limit": 10000.0, "character_count": 1200.0, "tier": "creator", "fee_usd": 22.0}).to_string()),
+        }]).expect("record credits meter");
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let page = client.get(format!("{base}/gui/providers")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        let at = page.find("name=\"creditCap\"").expect("creditCap field rendered");
+        let snip = &page[at..page.len().min(at + 200)];
+        assert!(snip.contains("value=\"22\""), "Monthly free credit prefilled from credits meter fee: {snip}");
+        // The field stays editable: a typed value saves and round-trips as-is.
+        let resp = client.post(format!("{base}/gui/providers/update")).header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf={csrf}&id=elevenlabs&name=ElevenLabs&type=elevenlabs&baseUrl={}&creditCap=15", url_encode("https://api.elevenlabs.io/v1")))
+            .send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 303, "typed creditCap saves");
+        let page2 = client.get(format!("{base}/gui/providers")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        let at2 = page2.find("name=\"creditCap\"").unwrap();
+        assert!(page2[at2..page2.len().min(at2 + 200)].contains("value=\"15\""), "typed value overrides prefill");
+    }
+
+    #[test]
+    fn wizard_sharing_ranking_rows_have_vertical_spacing() {
+        // Item 1: the three checkbox rows in the wizard's Sharing & ranking
+        // fieldset stack with space between them instead of sitting flush.
+        let css = include_str!("../assets/enhance.css");
+        let rule = css
+            .lines()
+            .find(|l| l.contains(".dw-wizard-fieldset label"))
+            .unwrap_or("");
+        assert!(
+            rule.contains("margin-bottom") && !rule.contains("margin: 0 var(--space-3) 0 0"),
+            "wizard fieldset rows carry vertical spacing: {rule}"
+        );
+        assert!(rule.contains("height: auto") && rule.contains("max-height: none"), "rows grow instead of fixed touch height: {rule}");
+        let wiz = include_str!("../templates/wizard.html");
+        assert!(wiz.contains("fieldset class=\"dw-wizard-fieldset\""), "wizard fieldset class present");
+    }
+
+    #[test]
     fn provider_ready_label_maps_acp_and_key_states() {
         // (kept body below)
         assert_eq!(provider_ready_label("Ready", true, false, true), "Ready");
@@ -31212,6 +31503,43 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             .await
             .unwrap();
         assert_eq!(no_csrf.status().as_u16(), 403, "CSRF enforced on creditCap save");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_auto_include_free_toggle_saves_for_go_only() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {
+            "opencode-go": {"type": "opencode-go", "name": "OpenCode Go", "baseUrl": "https://opencode.ai/inference/go"},
+            "custom-x": {"type": "custom", "name": "Custom", "baseUrl": "http://127.0.0.1:9"}
+        }}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed provider config");
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let post = |conn: &str, ty: &str, checked: bool| {
+            let (client, base, cookie, csrf) = (client.clone(), base.clone(), cookie.clone(), csrf.clone());
+            let (conn, ty) = (conn.to_string(), ty.to_string());
+            async move {
+                let check = if checked { "&autoIncludeFree=1" } else { "" };
+                client.post(format!("{base}/gui/providers/update"))
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(format!("_csrf={csrf}&id={conn}&name=N&type={ty}&auto_include_free_present=1{check}"))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let read = || -> Value { serde_json::from_str(&std::fs::read_to_string(_dir.path().join("config.json")).unwrap()).unwrap() };
+        assert_eq!(post("opencode-go", "opencode-go", true).await.status().as_u16(), 303, "checked autoIncludeFree saves");
+        assert_eq!(read()["duskrouter"]["connections"]["opencode-go"]["autoIncludeFree"], json!(true));
+        let page = client.get(format!("{base}/gui/providers")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(page.contains("name=\"autoIncludeFree\" value=\"1\" checked"), "Go row toggle reflects saved true");
+        assert_eq!(post("opencode-go", "opencode-go", false).await.status().as_u16(), 303);
+        assert!(read()["duskrouter"]["connections"]["opencode-go"].get("autoIncludeFree").is_none(), "unchecked removes key (default false)");
+        assert_eq!(post("custom-x", "custom", true).await.status().as_u16(), 303);
+        assert!(read()["duskrouter"]["connections"]["custom-x"].get("autoIncludeFree").is_none(), "non-Go row ignores the toggle");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

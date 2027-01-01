@@ -177,6 +177,50 @@ function okFetch(counter) {
     console.log("T5 ok (conflict reload, status: " + st + ")");
   }
 
+  // T6: a successful provider save refreshes the affected card in place
+  // (status/config update without a manual page reload).
+  {
+    let gets = 0, posts = 0;
+    function rowHtml(id, statusText) {
+      return '<details class="row-card provider-details" id="provider-' + id + '" data-conn="' + id + '">' +
+        '<summary class="row-summary"><span class="row-title">Local</span><span class="row-status">' + statusText + "</span></summary>" +
+        '<details class="disclosure" open><summary>Settings</summary>' +
+        '<form method="post" action="/gui/providers/update" class="provider-settings-form" data-autosave data-autosave-delayed="true" data-config-revision="r1" id="provider-settings-' + id + '">' +
+        '<input type="hidden" name="config_revision" value="r1">' +
+        '<p class="autosave-status"><span data-autosave-status>All saved</span></p>' +
+        '<label>Display name<input name="name" type="text" value="Local"></label>' +
+        '<input type="hidden" name="id" value="' + id + '"></form></details></details>';
+    }
+    const oldPage = rowHtml("local", "Test to check");
+    const freshPage = rowHtml("local", "Ready");
+    const fetchImpl = async (url, opts) => {
+      if (opts && opts.method === "POST") {
+        posts++;
+        return { status: 200, text: async () => '{"ok":true,"msg":"Saved","rev":"r2"}' };
+      }
+      gets++;
+      return { status: 200, text: async () => (posts > 0 ? freshPage : oldPage) };
+    };
+    const { w, doc } = makePage(oldPage, fetchImpl);
+    await sleep(150); // let jsdom's initial pageshow refresh settle before the save
+    gets = 0;
+    const cardBefore = doc.getElementById("provider-local");
+    assert.ok(cardBefore, "T6: provider card present before save");
+    assert.equal(cardBefore.querySelector(".row-status").textContent, "Test to check", "T6: status before save");
+    const inp = doc.querySelector("#provider-settings-local input[name='name']");
+    inp.value = "Local Renamed";
+    fire(w, inp, "input");
+    fire(w, inp, "focusout");
+    await sleep(1100);
+    assert.equal(posts, 1, "T6: save posted once");
+    assert.ok(gets >= 1, "T6: successful save re-fetched the providers page");
+    const cardAfter = doc.getElementById("provider-local");
+    assert.equal(cardAfter.querySelector(".row-status").textContent, "Ready", "T6: card status updated in place without reload");
+    assert.equal(cardAfter.querySelector("input[name='name']").value, "Local", "T6: card shows saved config from fresh render");
+    assert.ok(cardAfter.querySelector("details.disclosure").open, "T6: card stays open after refresh");
+    console.log("T6 ok (provider card refreshes in place after save)");
+  }
+
   console.log("provider-row.test.cjs: all checks passed");
   // The fake page keeps app.js's status poll running; end the run.
   process.exit(0);

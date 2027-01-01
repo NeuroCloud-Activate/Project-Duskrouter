@@ -23,6 +23,128 @@ const DEFAULT_MODELS: [&str; 3] = ["sonnet", "opus", "haiku"];
 const MAX_CODE_LEN: usize = 512;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// Claude Code CLI identity reported by the sidecar's `/healthz`
+/// (`claudeVersion`, optional `userAgent`/`systemFraming`). The
+/// sidecar is the Claude Code binary, so its reported identity is
+/// relayed to Anthropic rather than fabricated here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeCliIdentity {
+    pub version: String,
+    pub user_agent: String,
+    pub system_framing: Option<String>,
+}
+
+impl ClaudeCliIdentity {
+    /// Parse identity fields from a sidecar `/healthz` body. Returns
+    /// `None` when no version is reported (never invents one).
+    pub fn from_health(health: &Value) -> Option<Self> {
+        let raw = ["claudeVersion", "claude_version"]
+            .iter()
+            .find_map(|k| health.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let token = raw.split_whitespace().next().unwrap_or(raw);
+        let version = token.trim_start_matches("claude-cli/").trim();
+        if version.is_empty() {
+            return None;
+        }
+        let user_agent = health
+            .get("userAgent")
+            .or_else(|| health.get("user_agent"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("claude-cli/{version} (external, sdk-cli)"));
+        let system_framing = health
+            .get("systemFraming")
+            .or_else(|| health.get("system_framing"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(Self {
+            version: version.to_string(),
+            user_agent,
+            system_framing,
+        })
+    }
+}
+
+static CLI_IDENTITY: std::sync::OnceLock<std::sync::RwLock<Option<ClaudeCliIdentity>>> =
+    std::sync::OnceLock::new();
+
+fn identity_slot() -> &'static std::sync::RwLock<Option<ClaudeCliIdentity>> {
+    CLI_IDENTITY.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Cache the sidecar's reported claude-cli identity from `/healthz`.
+pub fn remember_identity(health: &Value) {
+    if let Some(id) = ClaudeCliIdentity::from_health(health) {
+        *identity_slot().write().unwrap_or_else(|p| p.into_inner()) = Some(id);
+    }
+}
+
+/// Sidecar-reported claude-cli identity, when `/healthz` has reported one.
+pub fn sidecar_identity() -> Option<ClaudeCliIdentity> {
+    identity_slot()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// User-Agent relayed to Anthropic-bound requests: the sidecar's
+/// reported claude-cli UA when known, else the pinned fallback
+/// version (never DuskRouter's own UA).
+pub fn claude_cli_user_agent() -> String {
+    sidecar_identity()
+        .map(|i| i.user_agent)
+        .unwrap_or_else(|| {
+            format!(
+                "claude-cli/{} (external, sdk-cli)",
+                crate::connections::CLAUDE_TOKEN_CLI_VERSION
+            )
+        })
+}
+
+/// Version relayed to the ACP initialize `clientInfo` and Anthropic UA.
+pub fn claude_cli_version() -> String {
+    sidecar_identity()
+        .map(|i| i.version)
+        .unwrap_or_else(|| crate::connections::CLAUDE_TOKEN_CLI_VERSION.to_string())
+}
+
+/// Claude Code system framing reported by the sidecar (when present).
+pub fn claude_cli_system_framing() -> Option<String> {
+    sidecar_identity().and_then(|i| i.system_framing)
+}
+
+/// Populate the cached claude-cli identity from the sidecar `/healthz`
+/// outside the GUI handlers (startup, chat, ACP init). Skips the
+/// network when identity is already cached or no sidecar URL is set.
+pub async fn ensure_identity() -> Option<ClaudeCliIdentity> {
+    if let Some(id) = sidecar_identity() {
+        return Some(id);
+    }
+    if !std::env::var("DUSKROUTER_CLAUDE_SIDECAR_URL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let health = SidecarClient::from_env().healthz().await.ok()?;
+    remember_identity(&health);
+    sidecar_identity()
+}
+
+#[cfg(test)]
+pub(crate) static IDENTITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_identity_for_test() {
+    *identity_slot().write().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 /// HTTP client for the internal claude-sidecar API. Base URL and bridge
 /// secret path come only from env/files — never from a request (SSRF).
 #[derive(Clone)]
@@ -373,6 +495,7 @@ async fn claude_status(State((state, client)): State<Shared>, headers: HeaderMap
     }
     match client.healthz().await {
         Ok(health) => {
+            remember_identity(&health);
             // Sidecar /healthz can report logged_in:false even when logged in;
             // a persisted sidecar connection is also proof of connection.
             let persisted = crate::gui::load_merged_doc(&state)
@@ -389,6 +512,14 @@ async fn claude_status(State((state, client)): State<Shared>, headers: HeaderMap
             for key in ["auth_method", "limited", "limited_until_et", "remedy"] {
                 if let Some(v) = health.get(key) {
                     out.insert(key.to_string(), safe_status_field(v));
+                }
+            }
+            // Relay the sidecar's claude-cli identity (UA/version/framing).
+            if let Some(id) = sidecar_identity() {
+                out.insert("claudeVersion".to_string(), json!(id.version));
+                out.insert("userAgent".to_string(), json!(id.user_agent));
+                if let Some(framing) = id.system_framing {
+                    out.insert("systemFraming".to_string(), json!(framing));
                 }
             }
             (StatusCode::OK, Json(Value::Object(out))).into_response()
@@ -459,7 +590,10 @@ async fn claude_login_code(State((state, client)): State<Shared>, headers: Heade
             .into_response();
     }
     let models = match client.healthz().await {
-        Ok(h) => sidecar_models(&h),
+        Ok(h) => {
+            remember_identity(&h);
+            sidecar_models(&h)
+        }
         Err(_) => DEFAULT_MODELS.iter().map(|s| s.to_string()).collect(),
     };
     if let Err((status, msg)) = persist_connection(&state, &client, &models) {
@@ -486,7 +620,18 @@ async fn claude_login_abandon(State((state, client)): State<Shared>, headers: He
 }
 
 pub fn routes(state: crate::AppState) -> Router {
-    router_with_client(state, SidecarClient::from_env())
+    let client = SidecarClient::from_env();
+    // Capture the claude-cli identity at startup, not only from the GUI
+    // handlers, so relayed UA/framing are populated before the first turn.
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let c = client.clone();
+        handle.spawn(async move {
+            if let Ok(h) = c.healthz().await {
+                remember_identity(&h);
+            }
+        });
+    }
+    router_with_client(state, client)
 }
 
 fn router_with_client(state: crate::AppState, client: SidecarClient) -> Router {
@@ -561,6 +706,7 @@ mod tests {
             "auth_method": "oauth",
             "models": models,
             "limited": false,
+            "claudeVersion": "2.1.354",
         }))
         .into_response()
     }
@@ -833,6 +979,8 @@ mod tests {
 
     #[tokio::test]
     async fn healthz_needs_no_secret_and_login_start_sends_secret_header() {
+        let _guard = IDENTITY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_identity_for_test();
         let h = Harness::new().await;
         let c = h.http();
         let cookie = format!("session={}", h.sid);
@@ -847,6 +995,13 @@ mod tests {
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["logged_in"], json!(false), "healthz logged_in passed through: {body}");
         assert_eq!(body["models"], json!(["sonnet", "opus", "haiku"]), "healthz models passed through");
+        assert_eq!(body["claudeVersion"], json!("2.1.354"), "sidecar claude-cli version relayed: {body}");
+        assert_eq!(
+            body["userAgent"],
+            json!("claude-cli/2.1.354 (external, sdk-cli)"),
+            "sidecar claude-cli UA relayed: {body}"
+        );
+        assert!(claude_cli_user_agent().starts_with("claude-cli/2.1.354"), "cached sidecar UA used");
         let recs = records(&h.mock);
         let hz = recs.iter().find(|r| r.1 == "/healthz").expect("healthz called");
         assert!(hz.2.is_none(), "healthz must not carry the bridge secret");

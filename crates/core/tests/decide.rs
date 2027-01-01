@@ -761,6 +761,39 @@ fn share_zero_weight_exhausted_never_picked() {
 }
 
 #[test]
+fn share_go_free_zero_weight_not_free_first_picked() {
+    // A Go `-free` ref listed in free_refs whose stamped weight is 0.0
+    // (exhausted) must not enter the free-first partition: the healthy
+    // paid sibling wins at the cache level, not the -free row.
+    let ladder = vec![
+        mr("opencode-go", "deepseek-v4.1-flash-free", None, Some(1.0)),
+        mr("openrouter", "deepseek-v4.1-flash", None, Some(1.0)),
+    ];
+    let groups = vec![vec![
+        "opencode-go/deepseek-v4.1-flash-free".to_string(),
+        "openrouter/deepseek-v4.1-flash".to_string(),
+    ]];
+    let w = weights(&[("opencode-go/deepseek-v4.1-flash-free", 0.0), ("openrouter", 1.0)]);
+    let pick = autorouter_core_impl::cache::choose_rung_share(
+        &ladder,
+        None,
+        &[],
+        &groups,
+        &w,
+        &["opencode-go/deepseek-v4.1-flash-free".to_string()],
+        &HashMap::new(),
+        1,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        pick,
+        Some(&ladder[1]),
+        "exhausted (0.0) Go -free ref is not free-first picked"
+    );
+}
+
+#[test]
 fn share_ungrouped_weights_ignored_byte_identical() {
     let mut i = share_base();
     i.share_tier_groups = vec![vec![], vec![], vec![], vec![]];

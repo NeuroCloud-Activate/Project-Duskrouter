@@ -226,6 +226,9 @@ fn catalog_eligible_from_rows(
     if caps.get("eligible").and_then(Value::as_bool) == Some(false) {
         return false;
     }
+    if crate::catalog::zen_row_restricted(&caps) {
+        return false;
+    }
     // tierfix: a present catalog row with no ineligibility signal
     // (NULL/absent caps, or caps without `api`) stays eligible, matching
     // the no-row case and the failover walk gate. Live refreshes write
@@ -4518,6 +4521,36 @@ mod tests {
         assert!(
             catalog_eligible_from_rows(&rows, "custom-gw", "deepseek-v4.1-flash"),
             "row with api must stay eligible"
+        );
+    }
+
+    #[test]
+    fn paid_zen_row_without_funds_is_catalog_ineligible() {
+        let caps = "{\"api\":\"chat-completions\",\"eligible\":true,\"zenRequiresBalance\":true}";
+        let rows = vec![catalog_row("opencode-zen", "paid-chat", Some(caps))];
+        assert!(
+            !catalog_eligible_from_rows(&rows, "opencode-zen", "paid-chat"),
+            "unfunded paid Zen ref must be catalog-ineligible"
+        );
+        let now = crate::upstream::now_ms();
+        let funded = serde_json::json!({
+            "api": "chat-completions",
+            "eligible": true,
+            "zenRequiresBalance": true,
+            "zenEntitled": true,
+            "zenEntitledAt": now
+        })
+        .to_string();
+        let rows = vec![catalog_row("opencode-zen", "paid-chat", Some(&funded))];
+        assert!(
+            catalog_eligible_from_rows(&rows, "opencode-zen", "paid-chat"),
+            "freshly entitled paid Zen ref stays catalog-eligible"
+        );
+        let manual = "{\"api\":\"chat-completions\",\"eligible\":true,\"zenRequiresBalance\":true,\"zenManualFunded\":true}";
+        let rows = vec![catalog_row("opencode-zen", "paid-chat", Some(manual))];
+        assert!(
+            catalog_eligible_from_rows(&rows, "opencode-zen", "paid-chat"),
+            "manual funded paid Zen ref stays catalog-eligible"
         );
     }
 

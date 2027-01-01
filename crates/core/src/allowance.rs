@@ -539,9 +539,11 @@ pub fn ref_weight_for(
 /// ("free"/"paid"; anything else counts as unset), else provider
 /// `opencode` or a modelID ending `-free` is free. A provider marked
 /// Go (type/connectionType `opencode-go`, named Go plan, or
-/// `opencode-go` id prefix) is never free by heuristic — the bare
-/// `opencode` id as a type-Go second account must deficit-share by
-/// paid weights, not free-first pin (explicit kind still wins).
+/// `opencode-go` id prefix) is plan-metered, never free-first — except
+/// its `-free` models, which stay free-first on a Go account; the bare
+/// `opencode` id as a type-Go second account deficit-shares paid models
+/// by paid weights (explicit `kind` still wins, including `kind: "paid"`
+/// forcing a `-free` model paid).
 pub fn is_free_ref_parts(provider: &str, model: &str, providers: Option<&Value>) -> bool {
     if provider.is_empty() || model.is_empty() {
         return false;
@@ -573,11 +575,10 @@ pub fn is_free_ref_parts(provider: &str, model: &str, providers: Option<&Value>)
         || matches!(plan.as_str(), "go" | "go-plus" | "go-teams")
         || provider.starts_with("opencode-go");
     if is_go {
-        // Go quota models are plan-metered, never free-first: a
-        // `-free` model name on a Go account must still split by
-        // allowance like every other Go ref (M4). Explicit
-        // `kind: "free"` above still wins.
-        return false;
+        // Go quota models are plan-metered, never free-first, except
+        // `-free` models which are free-first on a Go account (explicit
+        // `kind` above still wins; `kind: "paid"` stays paid).
+        return model.ends_with("-free");
     }
     provider == "opencode" || model.ends_with("-free")
 }
@@ -728,4 +729,32 @@ pub fn env_var_for_provider(provider: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_account_free_models_are_free_first_unless_explicit_paid() {
+        let go = json!({"goacct": {"type": "opencode-go", "plan": "go"}});
+        assert!(
+            is_free_ref_parts("goacct", "deepseek-v4.1-flash-free", Some(&go)),
+            "Go-account -free model is free-first"
+        );
+        let paid = json!({"goacct": {"type": "opencode-go", "plan": "go", "kind": "paid"}});
+        assert!(
+            !is_free_ref_parts("goacct", "deepseek-v4.1-flash-free", Some(&paid)),
+            "explicit kind:paid still wins"
+        );
+        let other = json!({"other": {"type": "custom"}});
+        assert!(
+            is_free_ref_parts("other", "some-model-free", Some(&other)),
+            "non-Go -free model stays free-first"
+        );
+        assert!(
+            !is_free_ref_parts("goacct", "deepseek-v4.1-flash", Some(&go)),
+            "non-free Go model stays metered"
+        );
+    }
 }

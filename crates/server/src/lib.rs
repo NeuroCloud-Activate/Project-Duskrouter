@@ -54,6 +54,7 @@ pub mod store;
 pub mod systemone;
 pub mod upstream;
 pub mod weight_view;
+pub mod zen_balance;
 
 struct StateInner {
     ready: AtomicBool,
@@ -690,6 +691,7 @@ impl AppState {
             catalog::CatalogService::new(store.clone(), connections).with_key_resolver(key_for),
         );
         wire_declared_models(&catalog, &merged);
+    wire_zen_funds(&catalog, &merged);
         // Deploy blocker 1: purge legacy headless secrets + stored
         // Claude refresh tokens before serving (never exported again).
         let purged = svc.purge_legacy_claude_secrets();
@@ -2060,6 +2062,12 @@ fn wire_declared_models(catalog: &catalog::CatalogService, doc: &serde_json::Val
     }
 }
 
+/// Push manual `funded: true` Zen connection ids into the catalog so
+/// paid Zen rows are included by default for funded accounts.
+fn wire_zen_funds(catalog: &catalog::CatalogService, doc: &serde_json::Value) {
+    catalog.set_zen_manual_funded(crate::zen_balance::funded_zen_conn_ids(doc));
+}
+
 fn build_live_engine(
     doc: &serde_json::Value,
     svc: &Arc<auth::AuthService>,
@@ -2100,6 +2108,7 @@ fn build_live_engine(
         catalog::CatalogService::new(store.clone(), connections).with_key_resolver(key_for),
     );
     wire_declared_models(&catalog, doc);
+    wire_zen_funds(&catalog, doc);
     // Item 5: seed bridge rows on every engine build, not only at
     // startup -- a rebuilt engine (config save adding the bridge)
     // must not serve direct picks from an empty catalog.

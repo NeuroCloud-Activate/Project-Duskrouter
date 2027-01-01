@@ -325,6 +325,10 @@ pub struct CatalogService {
     /// every refresh (`apiSource:"config"` rows) so a `/models` 404
     /// never wipes them. Empty/absent = nothing declared.
     declared_models: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// Manual `funded: true` Zen connection ids (plan Task 5): paid Zen
+    /// rows are included by default for these connections regardless of
+    /// the live balance signal.
+    zen_manual_funded: Arc<Mutex<HashSet<String>>>,
     /// E2: pinned fetch clients cached per (host, resolved addrs)
     /// pin — the SSRF pin is per-URL-resolution, so a client built
     /// for one host/addrs set must never serve another. Repeated
@@ -352,6 +356,7 @@ impl CatalogService {
             claude_meter_last_attempt: Arc::new(Mutex::new(HashMap::new())),
             post_refresh_hook: Arc::new(Mutex::new(None)),
             declared_models: Arc::new(Mutex::new(HashMap::new())),
+            zen_manual_funded: Arc::new(Mutex::new(HashSet::new())),
             pinned_clients: Arc::new(Mutex::new(HashMap::new())),
             pinned_client_builds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -379,6 +384,68 @@ impl CatalogService {
         } else {
             slot.insert(conn_id.to_string(), out);
         }
+    }
+
+    /// Push the manual `funded: true` Zen connection ids (plan Task 5).
+    /// Stored catalog rows for those connections are stamped entitled
+    /// immediately and carry a static manual override so they do not
+    /// decay past the 240 s balance freshness window; rows for removed
+    /// ids are reset to non-entitled immediately.
+    pub fn set_zen_manual_funded(&self, ids: HashSet<String>) {
+        let now = Self::now_ms();
+        let previous: HashSet<String> = self
+            .zen_manual_funded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for id in &ids {
+            if let Ok(mut rows) = self.store.catalog_rows_for_conn(id) {
+                apply_zen_entitlement(&mut rows, true, true, now);
+                let _ = self.store.upsert_catalog(rows);
+            }
+        }
+        // Clear rows for any Zen connection no longer in the funded set
+        // (including persisted manual stamps from an earlier run).
+        let mut clear_ids: HashSet<String> = previous.difference(&ids).cloned().collect();
+        for id in self.connection_ids() {
+            if !ids.contains(&id) && self.connection_kind(&id) == Some(ConnectionKind::OpenCodeZen) {
+                clear_ids.insert(id);
+            }
+        }
+        for id in clear_ids {
+            if let Ok(mut rows) = self.store.catalog_rows_for_conn(&id) {
+                let any_manual = rows.iter().any(|r| {
+                    r.caps_extra_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|c| c.get("zenManualFunded").and_then(Value::as_bool))
+                        == Some(true)
+                });
+                if any_manual {
+                    apply_zen_entitlement(&mut rows, false, false, now);
+                    let _ = self.store.upsert_catalog(rows);
+                }
+            }
+        }
+        *self
+            .zen_manual_funded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = ids;
+        self.candidate_memo
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn store_ref(&self) -> &Store {
+        self.store.as_ref()
+    }
+
+    fn zen_manual_funded(&self, conn_id: &str) -> bool {
+        self.zen_manual_funded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(conn_id)
     }
 
     /// Slice A: declared served models currently pushed for `conn_id`
@@ -1157,6 +1224,7 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
         rows: Vec<CatalogRow>,
     ) -> Result<usize> {
         let declared = self.declared_models(&conn.id);
+        let zen_manual = self.zen_manual_funded(&conn.id);
         Self::finish_refresh_with(
             &self.store,
             &self.price_book,
@@ -1164,6 +1232,7 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
             &self.key_rejected,
             &self.candidate_memo,
             &declared,
+            zen_manual,
             conn,
             payload_text,
             rows,
@@ -1181,6 +1250,7 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
         rows: Vec<CatalogRow>,
     ) -> Result<usize> {
         let declared = self.declared_models(&conn.id);
+        let zen_manual = self.zen_manual_funded(&conn.id);
         let store = self.store.clone();
         let price_book = self.price_book.clone();
         let manual_overrides = self.manual_overrides.clone();
@@ -1195,6 +1265,7 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
                 &key_rejected,
                 &candidate_memo,
                 &declared,
+                zen_manual,
                 &conn,
                 &payload_text,
                 rows,
@@ -1216,6 +1287,7 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
         key_rejected: &Arc<Mutex<HashSet<String>>>,
         candidate_memo: &Arc<Mutex<HashMap<(String, String), (Option<crate::upstream::Candidate>, std::time::Instant)>>>,
         declared: &[String],
+        zen_manual_funded: bool,
         conn: &ConnectionConfig,
         payload_text: &str,
         rows: Vec<CatalogRow>,
@@ -1388,8 +1460,11 @@ let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
         }
         if conn.kind == ConnectionKind::OpenCodeZen {
             let now = Self::now_ms();
-            let entitled = zen_entitlement_from_store(store, &conn.id, now).unwrap_or(false);
-            apply_zen_entitlement(&mut rows, entitled, now);
+            let entitled = crate::zen_balance::effective_funded(
+                zen_manual_funded,
+                zen_entitlement_from_store(store, &conn.id, now),
+            );
+            apply_zen_entitlement(&mut rows, entitled, zen_manual_funded, now);
         }
         let count = rows.len();
         let fresh_models: std::collections::HashSet<String> =
@@ -2136,10 +2211,16 @@ impl CatalogService {
                 let store = self.store.clone();
                 let cid = conn_id.to_string();
                 let now = Self::now_ms();
+                let manual = self.zen_manual_funded(conn_id);
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = store.clear_allowance(&cid);
                     if let Ok(mut rows) = store.catalog_rows_for_conn(&cid) {
-                        apply_zen_entitlement(&mut rows, false, now);
+                        apply_zen_entitlement(
+                            &mut rows,
+                            crate::zen_balance::effective_funded(manual, Some(false)),
+                            manual,
+                            now,
+                        );
                         let _ = store.upsert_catalog(rows);
                     }
                 })
@@ -2231,8 +2312,12 @@ impl CatalogService {
                         go_usage_windows(conn_id, &payload, Self::now_ms())
                     };
                     let count = rows.len();
+                    let zen_manual = conn.kind == ConnectionKind::OpenCodeZen
+                        && self.zen_manual_funded(conn_id);
                     let zen_entitled = if conn.kind == ConnectionKind::OpenCodeZen {
-                        rows.first().and_then(|r| r.remaining_pct).unwrap_or(0.0) >= 1.0
+                        let balance =
+                            Some(rows.first().and_then(|r| r.remaining_pct).unwrap_or(0.0) >= 1.0);
+                        crate::zen_balance::effective_funded(zen_manual, balance)
                     } else {
                         false
                     };
@@ -2253,7 +2338,7 @@ impl CatalogService {
                         let now = Self::now_ms();
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Ok(mut rows) = store.catalog_rows_for_conn(&cid) {
-                                apply_zen_entitlement(&mut rows, zen_entitled, now);
+                                apply_zen_entitlement(&mut rows, zen_entitled, zen_manual, now);
                                 let _ = store.upsert_catalog(rows);
                             }
                         })
@@ -2290,9 +2375,15 @@ impl CatalogService {
                 let store = self.store.clone();
                 let cid = conn_id.to_string();
                 let now = Self::now_ms();
+                let manual = self.zen_manual_funded(conn_id);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut rows) = store.catalog_rows_for_conn(&cid) {
-                        apply_zen_entitlement(&mut rows, false, now);
+                        apply_zen_entitlement(
+                            &mut rows,
+                            crate::zen_balance::effective_funded(manual, Some(false)),
+                            manual,
+                            now,
+                        );
                         let _ = store.upsert_catalog(rows);
                     }
                 })
@@ -3105,9 +3196,14 @@ fn free_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// True when a non-free Zen catalog row lacks a fresh positive `zen_balance` entitlement.
+/// True when a non-free Zen catalog row lacks entitlement. A manual
+/// `funded: true` override (`zenManualFunded`) is static and never
+/// decays; the balance-derived entitlement requires a fresh stamp.
 pub fn zen_row_restricted(caps: &Value) -> bool {
     if caps.get("zenRequiresBalance").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if caps.get("zenManualFunded").and_then(Value::as_bool) == Some(true) {
         return false;
     }
     let entitled = caps.get("zenEntitled").and_then(Value::as_bool) == Some(true);
@@ -3119,7 +3215,8 @@ pub fn zen_row_restricted(caps: &Value) -> bool {
 }
 
 /// Fresh positive/negative Zen entitlement from the stored `zen_balance`
-/// allowance row (`None` when absent or older than the freshness window).
+/// allowance row (`None` when absent, older than the freshness window,
+/// or derived from the model listing rather than a balance endpoint).
 pub(crate) fn zen_entitlement_from_store(store: &crate::store::Store, conn_id: &str, now_ms: i64) -> Option<bool> {
     let rows = store.allowance_rows(conn_id).ok()?;
     let row = rows.iter().find(|r| r.window == "zen_balance")?;
@@ -3128,18 +3225,31 @@ pub(crate) fn zen_entitlement_from_store(store: &crate::store::Store, conn_id: &
         return None;
     }
     let raw: Value = serde_json::from_str(row.raw_json.as_deref()?).ok()?;
+    // Listing-derived rows (`paid_model_count`) prove the account has
+    // keys, not funds (Critical 3): never a funding signal.
+    if raw.get("paid_model_count").is_some() {
+        return None;
+    }
     raw.get("payg_entitled").and_then(Value::as_bool)
 }
 
-/// Stamp `zenEntitled`/`zenEntitledAt` into non-free Zen row caps.
-pub(crate) fn apply_zen_entitlement(rows: &mut [CatalogRow], entitled: bool, now_ms: i64) {
+/// Stamp `zenEntitled`/`zenEntitledAt` (and the static manual override
+/// flag) into non-free Zen row caps.
+pub(crate) fn apply_zen_entitlement(
+    rows: &mut [CatalogRow],
+    entitled: bool,
+    manual: bool,
+    now_ms: i64,
+) {
     for row in rows.iter_mut() {
         let Some(caps_str) = row.caps_extra_json.as_deref() else { continue };
         let Ok(mut caps) = serde_json::from_str::<Value>(caps_str) else { continue };
         if caps.get("zenRequiresBalance").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        caps["zenEntitled"] = Value::Bool(entitled);
+        let effective = manual || entitled;
+        caps["zenManualFunded"] = Value::Bool(manual);
+        caps["zenEntitled"] = Value::Bool(effective);
         caps["zenEntitledAt"] = serde_json::json!(now_ms);
         row.caps_extra_json = Some(caps.to_string());
     }
@@ -4092,6 +4202,10 @@ pub fn candidate_for_row(row: &CatalogRow) -> crate::upstream::Candidate {
     } else {
         eligible
     };
+    // Critical 2: a paid Zen row without current funds must not become
+    // a router/share/aux candidate even when the catalog row itself is
+    // otherwise eligible.
+    let eligible = eligible && !zen_row_restricted(&caps);
     meta.insert("eligible".to_string(), serde_json::json!(eligible));
     meta.insert("apiUnknown".to_string(), serde_json::json!(api_unknown));
     let api_source = caps
@@ -4125,6 +4239,61 @@ pub fn candidate_for_row(row: &CatalogRow) -> crate::upstream::Candidate {
         api,
         meta,
     }
+}
+
+/// Critical 2: true when `cand` names a paid (non-free) model on an
+/// `opencode-zen` connection that is not currently funded. Catalog rows
+/// are authoritative when present; config-built router/trial candidates
+/// without a row fall back to the config `funded` flag / balance gate.
+pub fn candidate_zen_restricted(
+    catalog: Option<&CatalogService>,
+    config: &Value,
+    cand: &crate::upstream::Candidate,
+) -> bool {
+    let provider = cand.r.provider.as_str();
+    let conn_entry = config
+        .get("duskrouter")
+        .and_then(|d| d.get("connections"))
+        .and_then(|c| c.get(provider));
+    let kind = conn_entry
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .map(ConnectionKind::parse)
+        .or_else(|| catalog.and_then(|c| c.connection_kind(provider)));
+    if kind != Some(ConnectionKind::OpenCodeZen) {
+        return false;
+    }
+    let manual = catalog.is_some_and(|c| c.zen_manual_funded(provider))
+        || crate::zen_balance::manual_funded_conn(config, provider);
+    if manual {
+        return false;
+    }
+    let funded = catalog.is_some_and(|c| {
+        crate::zen_balance::paid_zen_included(
+            config,
+            provider,
+            Some(c.store_ref()),
+            free_now_ms(),
+        )
+    });
+    if funded {
+        return false;
+    }
+    if let Some(c) = catalog {
+        if let Some(row) = c
+            .catalog_page(&cand.r.model, Some(provider), 50)
+            .into_iter()
+            .find(|r| r.model == cand.r.model)
+        {
+            let caps: Value = row
+                .caps_extra_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            return zen_row_restricted(&caps);
+        }
+    }
+    !zen_model_is_free(&cand.r.model, None, None)
 }
 
 #[cfg(test)]
@@ -8079,9 +8248,9 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let rows = store.allowance_rows("opencode-zen").unwrap();
         assert_eq!(rows.len(), 1, "one zen_balance row: {rows:?}");
         assert_eq!(rows[0].window, "zen_balance");
-        assert_eq!(rows[0].remaining_pct, Some(1.0), "paid models => entitled");
+        assert_eq!(rows[0].remaining_pct, Some(0.0), "paid model listing is not funding evidence");
         let raw: Value = serde_json::from_str(rows[0].raw_json.as_deref().unwrap()).unwrap();
-        assert_eq!(raw["payg_entitled"], json!(true));
+        assert_eq!(raw["payg_entitled"], json!(false));
         assert_eq!(raw["paid_model_count"], json!(1));
 
         // Only free models => not entitled.
@@ -8180,13 +8349,250 @@ async fn claude_token_no_usage_token_falls_back_and_tolerates_403() {
         let key_for: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
             Arc::new(|id: &str| (id == "opencode-zen").then(|| "sk-zen-test-key".to_string()));
         let svc = service_with(store.clone(), vec![conn2]).with_key_resolver(key_for);
+        svc.set_zen_manual_funded(
+            crate::zen_balance::funded_zen_conn_ids(&json!({
+                "duskrouter": {"connections": {"opencode-zen": {"type": "opencode-zen", "funded": true}}}
+            })),
+        );
         assert_eq!(svc.refresh_allowance("opencode-zen").await.unwrap(), 1);
         let stored = store.catalog_rows_for_conn("opencode-zen").unwrap();
         let paid = stored.iter().find(|r| r.model == "paid-chat").unwrap();
-        assert!(direct_row_ok(paid), "fresh entitlement unlocks paid row: {}", row_caps(paid));
+        assert!(direct_row_ok(paid), "manual funded unlocks paid row: {}", row_caps(paid));
         let free = stored.iter().find(|r| r.model == "free-chat-free").unwrap();
         assert!(!crate::catalog::zen_row_restricted(&row_caps(free)), "free row never balance-restricted");
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn zen_free_rows_direct_eligible_and_reachable_while_paid_gated() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        let payload = json!({"data": [
+            {"id":"deepseek-v4.1-flash", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}},
+            {"id":"deepseek-v4.1-flash-free", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+            {"id":"muse-ember-1.1-free", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        let free_ds = rows.iter().find(|r| r.model == "deepseek-v4.1-flash-free").unwrap();
+        let free_muse = rows.iter().find(|r| r.model == "muse-ember-1.1-free").unwrap();
+        let paid = rows.iter().find(|r| r.model == "deepseek-v4.1-flash").unwrap();
+        assert!(!free_ds.opencode_only, "Zen -free model must not be forced opencode_only");
+        assert!(!free_muse.opencode_only, "Zen -free model must not be forced opencode_only");
+        assert!(direct_row_ok(free_ds), "Zen -free row direct-eligible: {}", row_caps(free_ds));
+        assert!(direct_row_ok(free_muse), "Zen -free row direct-eligible: {}", row_caps(free_muse));
+        assert!(!direct_row_ok(paid), "unfunded paid Zen stays gated: {}", row_caps(paid));
+        store.upsert_catalog(rows).unwrap();
+        let svc = CatalogService::new(store.clone(), vec![conn]);
+        let zen_models = svc.models_by_conn().remove("opencode-zen").unwrap_or_default();
+        assert!(
+            zen_models.contains(&"deepseek-v4.1-flash-free".to_string()),
+            "models_by_conn must include Zen deepseek -free: {zen_models:?}"
+        );
+        assert!(
+            zen_models.contains(&"muse-ember-1.1-free".to_string()),
+            "models_by_conn must include Zen muse -free: {zen_models:?}"
+        );
+        assert!(
+            !zen_models.contains(&"deepseek-v4.1-flash".to_string()),
+            "unfunded paid Zen stays out of models_by_conn: {zen_models:?}"
+        );
+        let mut ids = std::collections::HashSet::new();
+        ids.insert("opencode-zen".to_string());
+        svc.set_zen_manual_funded(ids);
+        let funded = svc.models_by_conn().remove("opencode-zen").unwrap_or_default();
+        assert!(
+            funded.contains(&"deepseek-v4.1-flash".to_string()),
+            "funded Zen includes paid row: {funded:?}"
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn zen_manual_funded_flag_unlocks_paid_rows_by_default() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        let payload = json!({"data": [
+            {"id":"paid-chat","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}},
+            {"id":"free-chat-free","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        let rows = parse_models_payload(&conn, &payload, 42);
+        store.upsert_catalog(rows).unwrap();
+        let paid_before = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "paid-chat")
+            .unwrap();
+        assert!(!direct_row_ok(&paid_before), "unfunded paid zen excluded");
+        let svc = CatalogService::new(store.clone(), vec![conn]);
+        let mut ids = std::collections::HashSet::new();
+        ids.insert("opencode-zen".to_string());
+        svc.set_zen_manual_funded(ids);
+        let paid_after = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "paid-chat")
+            .unwrap();
+        assert!(
+            direct_row_ok(&paid_after),
+            "manual funded flag includes paid zen by default: {}",
+            row_caps(&paid_after)
+        );
+        let free_after = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "free-chat-free")
+            .unwrap();
+        assert!(
+            !crate::catalog::zen_row_restricted(&row_caps(&free_after)),
+            "free row is never balance-restricted"
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zen_paid_listing_does_not_fund_without_manual_flag() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn0 = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        let payload = json!({"data": [
+            {"id":"paid-chat","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}},
+            {"id":"free-chat-free","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        store
+            .upsert_catalog(parse_models_payload(&conn0, &payload, 42))
+            .unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id":"paid-chat","cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}}]
+            })))
+            .mount(&mock)
+            .await;
+        let mut conn = conn0.clone();
+        conn.meter_url = Some(format!("{}/v1/models", mock.uri()));
+        conn.meter_fallback_url = None;
+        let key_for: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+            Arc::new(|id: &str| (id == "opencode-zen").then(|| "sk-zen-test-key".to_string()));
+        let svc = service_with(store.clone(), vec![conn]).with_key_resolver(key_for);
+        assert_eq!(svc.refresh_allowance("opencode-zen").await.unwrap(), 1);
+        let paid_raw = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "paid-chat")
+            .unwrap();
+        assert!(
+            zen_row_restricted(&row_caps(&paid_raw)),
+            "keyed paid listing must not fund paid Zen without funded:true: {}",
+            row_caps(&paid_raw)
+        );
+        assert!(!direct_row_ok(&paid_raw), "unfunded paid Zen stays excluded");
+        let doc = json!({"duskrouter":{"connections":{"opencode-zen":{"type":"opencode-zen","funded":true}}}});
+        svc.set_zen_manual_funded(crate::zen_balance::funded_zen_conn_ids(&doc));
+        let paid = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "paid-chat")
+            .unwrap();
+        assert!(direct_row_ok(&paid), "funded:true includes paid Zen: {}", row_caps(&paid));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn zen_manual_funded_override_is_static_and_resets_on_unfund() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let conn = connection_defaults("opencode-zen", &ConnectionKind::OpenCodeZen);
+        let payload = json!({"data": [
+            {"id":"paid-chat","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}},
+            {"id":"free-chat-free","type":"chat","context_length":64000,"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        store.upsert_catalog(parse_models_payload(&conn, &payload, 42)).unwrap();
+        let svc = CatalogService::new(store.clone(), vec![conn]);
+        let mut ids = std::collections::HashSet::new();
+        ids.insert("opencode-zen".to_string());
+        svc.set_zen_manual_funded(ids);
+        // Age the entitlement stamp past the 240s freshness window.
+        let mut aged = store.catalog_rows_for_conn("opencode-zen").unwrap();
+        for r in aged.iter_mut().filter(|r| r.model == "paid-chat") {
+            let mut caps = row_caps(r);
+            caps["zenEntitledAt"] = json!(free_now_ms() - 300_000);
+            r.caps_extra_json = Some(caps.to_string());
+        }
+        store.upsert_catalog(aged).unwrap();
+        let paid = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "paid-chat")
+            .unwrap();
+        assert!(
+            direct_row_ok(&paid),
+            "manual funded override must not decay past 240s: {}",
+            row_caps(&paid)
+        );
+        // funded true -> false: previously stamped rows become non-entitled immediately.
+        svc.set_zen_manual_funded(std::collections::HashSet::new());
+        let paid = store
+            .catalog_rows_for_conn("opencode-zen")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model == "paid-chat")
+            .unwrap();
+        assert!(
+            zen_row_restricted(&row_caps(&paid)),
+            "unfunding must restrict previously stamped rows: {}",
+            row_caps(&paid)
+        );
+        assert!(!direct_row_ok(&paid));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn candidate_for_row_marks_unfunded_paid_zen_ineligible() {
+        let caps = json!({
+            "api": "chat-completions",
+            "apiSource": "provider",
+            "apiUnknown": false,
+            "eligible": true,
+            "zenRequiresBalance": true
+        });
+        let row = CatalogRow {
+            conn: "opencode-zen".into(),
+            model: "paid-chat".into(),
+            context_window: Some(64_000),
+            max_output_tokens: Some(8192),
+            dialect: Some("openai".into()),
+            caps_extra_json: Some(caps.to_string()),
+            ..Default::default()
+        };
+        let cand = candidate_for_row(&row);
+        assert!(
+            !crate::failover::candidate_eligible(&cand),
+            "unfunded paid Zen catalog candidate must be ineligible: {:?}",
+            cand.meta
+        );
+        let mut entitled = row.clone();
+        let mut ecaps = caps;
+        ecaps["zenEntitled"] = json!(true);
+        ecaps["zenEntitledAt"] = json!(free_now_ms());
+        entitled.caps_extra_json = Some(ecaps.to_string());
+        let cand2 = candidate_for_row(&entitled);
+        assert!(
+            crate::failover::candidate_eligible(&cand2),
+            "freshly entitled paid Zen catalog candidate stays eligible: {:?}",
+            cand2.meta
+        );
     }
 
     #[test]

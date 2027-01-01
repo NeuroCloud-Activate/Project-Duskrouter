@@ -523,19 +523,13 @@ pub fn exhaustion_response(
     if !errors.is_empty()
         && errors.iter().all(|e| crate::failover::is_retired_model_failure(e))
     {
-        // Direct single-model pick (and fully-retired ladders): the
-        // caller sees the provider's own retired-model message.
-        let message = errors
-            .last()
-            .map(|e| e.message.clone())
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "model unavailable".into());
+        // Never echo scrubbed provider text (it can name the model id).
         return ProxyError {
             status: 404,
             retry_after: None,
             code: "model_unavailable",
             ty: "invalid_request_error",
-            message,
+            message: "model unavailable".into(),
             should_retry_false: true,
         };
     }
@@ -1516,6 +1510,8 @@ fn advertised_catalog_pass(
                 if key.is_empty()
                     || crate::grouping::model_split(&grouping, &key)
                     || !crate::grouping::provider_groupable(config, &grouping, conn)
+                        && !(model.trim().ends_with("-free")
+                            && crate::grouping::auto_include_free_conn(config, &grouping, conn))
                 {
                     continue;
                 }
@@ -2308,6 +2304,11 @@ async fn handle_chat_dialect(
         // §30 (B15 catalog candidates): caps eligible=false /
         // unknown-api catalog candidates never walk.
         .filter(|c| crate::failover::candidate_eligible(c))
+        // Critical 2: paid Zen models (router tier / share / trial / aux)
+        // never walk while the Zen connection is unfunded.
+        .filter(|c| {
+            !crate::catalog::candidate_zen_restricted(runtime.catalog.as_deref(), &config, c)
+        })
         .collect();
     if had_candidates && candidates.is_empty() {
         let (api_label, hint) = match client_dialect {
@@ -2361,44 +2362,27 @@ async fn handle_chat_dialect(
     // (Task 20/T16 seam) over the Task 7 fit helpers, before sending.
     let prior = None::<&crate::context_fit::UsageSnapshot>;
     let est = crate::context_fit::estimate_input_tokens(&body, prior);
-    let has_images = crate::context_fit::has_images(&body);
     let modality_req = crate::context_fit::modality_requirements(&body);
-    if !resolved.is_direct {
-        if let Some(code) = modality_rejection(&candidates, est, &modality_req) {
-            let message = crate::context_fit::rejection_message(code, &modality_req);
-            let err = UpstreamError::at(400, ErrorClass::BadRequest, &message);
-            record_request_failure_row(
-                &runtime, &ctx, &body, &config, &resolved, &requested_model,
-                false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
-            );
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                code,
-                &message,
-            );
-        }
-    } else if let Some(code) = crate::catalog::vision_rejection(&candidates, &body, est) {
-        // (see the post-insert re-gate below for why the routed
-        // case needs a second, identical rejection pass)
-        // Direct picks stay direct: only the legacy window/vision
-        // gate applies (never rerouted, never modality-blocked) —
-        // context-too-large still surfaces plainly.
-        if code == crate::context_fit::CONTEXT_TOO_LARGE_CODE {
-            let message = "request exceeds every candidate context window";
-            let err = UpstreamError::at(400, ErrorClass::BadRequest, message);
-            record_request_failure_row(
-                &runtime, &ctx, &body, &config, &resolved, &requested_model,
-                false, "", None, grant.key_id.clone(), None,
-                &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
-            );
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                code,
-                message,
-            );
+    if resolved.is_direct {
+        if let Some(code) = crate::catalog::vision_rejection(&candidates, &body, est) {
+            // Direct picks stay direct: only the legacy window/vision
+            // gate applies (never rerouted, never modality-blocked) —
+            // context-too-large still surfaces plainly.
+            if code == crate::context_fit::CONTEXT_TOO_LARGE_CODE {
+                let message = "request exceeds every candidate context window";
+                let err = UpstreamError::at(400, ErrorClass::BadRequest, message);
+                record_request_failure_row(
+                    &runtime, &ctx, &body, &config, &resolved, &requested_model,
+                    false, "", None, grant.key_id.clone(), None,
+                    &[], std::slice::from_ref(&err), 0, None, &crate::adapter::RequestAnalysis::default(), None, false, None, &[],
+                );
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    code,
+                    message,
+                );
+            }
         }
     }
     let Some(upstream) = runtime.upstream.clone() else {
@@ -2797,6 +2781,9 @@ async fn handle_chat_dialect(
                         crate::grouping::grouped_members(&config, &by_conn, &key).unwrap_or_default();
                     for (conn, model) in members {
                         if let Some(mut mc) = catalog.candidate(&conn, &model) {
+                            if !crate::failover::candidate_eligible(&mc) {
+                                continue;
+                            }
                             mc.r.variant = cand.r.variant.clone();
                             if seen.insert(crate::adapter::ref_key_of(&mc.r)) { expanded.push(mc); }
                         }
@@ -7665,6 +7652,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exhaustion_response_retired_model_message_is_generic() {
+        let raw = "Model opencode-go/deepseek-v4.1-flash-free isn't included in OpenCode Go. Passes from $5 at InferDex.";
+        let errors = vec![UpstreamError {
+            status: Some(404),
+            retry_after_s: None,
+            class: ErrorClass::ModelUnavailable,
+            message: raw.into(),
+            pre_commit: true,
+        }];
+        assert!(crate::failover::is_retired_model_failure(&errors[0]));
+        let mapped = exhaustion_response(&errors, false, false);
+        assert_eq!(mapped.status, 404);
+        assert_eq!(mapped.code, "model_unavailable");
+        assert_eq!(mapped.ty, "invalid_request_error");
+        assert!(mapped.should_retry_false);
+        assert!(!mapped.message.contains(raw));
+        assert!(!mapped.message.contains("opencode-go"));
+        assert!(!mapped.message.contains("deepseek-v4.1-flash-free"));
+        assert!(!mapped.message.contains("InferDex"));
+        assert!(!mapped.message.contains("Passes from $5"));
+    }
+
     fn two_conn_state(url_a: &str, url_b: &str) -> crate::AppState {
         let config = json!({
             "version": 1,
@@ -11816,6 +11826,342 @@ mod tests {
         log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         retired: std::collections::HashSet<String>,
     }
+
+    fn minimal_rt_state(
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        cfg: Value,
+        store: Arc<crate::store::Store>,
+        catalog_svc: Arc<crate::catalog::CatalogService>,
+    ) -> crate::AppState {
+        let mut rt = ProxyRuntime::default();
+        rt.upstream = Some(Arc::new(RecUpstream {
+            log,
+            retired: std::collections::HashSet::new(),
+        }) as Arc<dyn DynUpstreamClient>);
+        rt.sessions = Some(Arc::new(crate::sessions::SessionStore::new()));
+        rt.adapter = Arc::new(crate::adapter::CoreAdapter::default());
+        rt.store = Some(store);
+        rt.catalog = Some(catalog_svc.clone());
+        rt.adapter.set_catalog(catalog_svc);
+        let state = crate::AppState::new();
+        state.set_proxy_runtime(rt);
+        state
+            .with_config_value(cfg)
+            .with_api_keys(vec![KeyEntry {
+                key: VALID_KEY.into(),
+                grant: Grant::unrestricted(Some("k1".into()), true),
+            }])
+            .with_csrf_token("csrf-test-token")
+    }
+
+    /// Critical 2: a router tier naming opencode-zen/<paid-model> must be
+    /// excluded when unfunded and served when funded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zen_paid_router_tier_served_only_when_funded() {
+        for funded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(crate::store::Store::open(dir.path()).unwrap());
+            let caps = json!({
+                "api": "chat-completions",
+                "apiSource": "provider",
+                "apiUnknown": false,
+                "eligible": true,
+                "zenRequiresBalance": true
+            });
+            store
+                .upsert_catalog(vec![crate::store::CatalogRow {
+                    conn: "opencode-zen".into(),
+                    model: "paid-model".into(),
+                    context_window: Some(200_000),
+                    max_output_tokens: Some(8192),
+                    dialect: Some("openai".into()),
+                    caps_extra_json: Some(caps.to_string()),
+                    ..Default::default()
+                }])
+                .unwrap();
+            let ladder = vec!["opencode-zen/paid-model"];
+            let cfg = json!({
+                "version": 1,
+                "duskrouter": {
+                    "jevEnabled": false,
+                    "connections": {
+                        "opencode-zen": {"type": "opencode-zen", "baseUrl": "https://example.invalid", "funded": funded}
+                    },
+                    "maxFailoverAttempts": 1,
+                    "firstChunkTimeoutMs": 60000
+                },
+                "auto": {
+                    "mode": "enforce",
+                    "tiers": {"SIMPLE": ladder, "MEDIUM": ladder, "COMPLEX": ladder, "REASONING": ladder},
+                    "routers": {"zen-router": {
+                        "mode": "enforce",
+                        "tiers": {"SIMPLE": ladder, "MEDIUM": ladder, "COMPLEX": ladder, "REASONING": ladder}
+                    }}
+                }
+            });
+            let conn = {
+                let mut c = crate::connections::connection_defaults(
+                    "opencode-zen",
+                    &crate::connections::ConnectionKind::OpenCodeZen,
+                );
+                c.base_url = "https://example.invalid".into();
+                c
+            };
+            let catalog_svc = Arc::new(crate::catalog::CatalogService::new(store.clone(), vec![conn]));
+            if funded {
+                catalog_svc.set_zen_manual_funded(crate::zen_balance::funded_zen_conn_ids(&cfg));
+            }
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let state = minimal_rt_state(log.clone(), cfg, store, catalog_svc);
+            let (base, handle) = spawn(state).await;
+            let resp = client()
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(VALID_KEY)
+                .json(&json!({
+                    "model": "zen-router",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let _ = resp.text().await;
+            handle.abort();
+            let sends = log.lock().unwrap().clone();
+            if funded {
+                assert_eq!(status, 200, "funded paid Zen router tier must serve");
+                assert_eq!(sends, vec!["opencode-zen/paid-model"], "funded served candidate");
+            } else {
+                assert_ne!(status, 200, "unfunded paid Zen router tier must not serve");
+                assert!(sends.is_empty(), "unfunded paid Zen must not reach upstream: {sends:?}");
+            }
+        }
+    }
+
+    /// Zen finding: unticked Zen + autoIncludeFree reaches /v1/models and
+    /// grouped keys reach the Zen -free candidates free-first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_include_free_zen_reaches_v1_models_and_grouped_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(dir.path()).unwrap());
+        let mut zen_conn = crate::connections::connection_defaults(
+            "opencode-zen",
+            &crate::connections::ConnectionKind::OpenCodeZen,
+        );
+        zen_conn.base_url = "https://example.invalid".into();
+        let payload = json!({"data": [
+            {"id":"deepseek-v4.1-flash-free", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+            {"id":"muse-ember-1.1-free", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+            {"id":"deepseek-v4.1-flash", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0.042},"output":{"price":0.084}}}}
+        ]});
+        let mut rows = crate::catalog::parse_models_payload(
+            &zen_conn,
+            &payload,
+            crate::upstream::now_ms() as i64,
+        );
+        let caps = json!({
+            "api": "chat-completions",
+            "apiSource": "provider",
+            "apiUnknown": false,
+            "eligible": true,
+            "contextAssumed": false
+        });
+        rows.push(crate::store::CatalogRow {
+            conn: "openai-paid".into(),
+            model: "deepseek-v4.1-flash".into(),
+            context_window: Some(200_000),
+            max_output_tokens: Some(8192),
+            dialect: Some("openai".into()),
+            caps_extra_json: Some(caps.to_string()),
+            ..Default::default()
+        });
+        store.upsert_catalog(rows).unwrap();
+        let cfg = json!({
+            "version": 1,
+            "duskrouter": {
+                "jevEnabled": false,
+                "connections": {
+                    "opencode-zen": {"type": "opencode-zen", "baseUrl": "https://example.invalid", "autoIncludeFree": true},
+                    "openai-paid": {"type": "custom", "baseUrl": "https://example.invalid"}
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": ["openai-paid"]},
+                "maxFailoverAttempts": 1,
+                "firstChunkTimeoutMs": 60000
+            },
+            "auto": {
+                "mode": "enforce",
+                "tiers": {"SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": []}
+            }
+        });
+        let mut paid_conn = crate::connections::connection_defaults(
+            "openai-paid",
+            &crate::connections::ConnectionKind::OpenAiCompat,
+        );
+        paid_conn.base_url = "https://example.invalid".into();
+        let catalog_svc = Arc::new(crate::catalog::CatalogService::new(
+            store.clone(),
+            vec![zen_conn, paid_conn],
+        ));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = minimal_rt_state(log.clone(), cfg, store, catalog_svc);
+        let (base, handle) = spawn(state).await;
+        let models: Value = client()
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(VALID_KEY)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let data = models["data"].as_array().expect("models data");
+        let ds = data
+            .iter()
+            .find(|o| o["id"] == "deepseek-v4.1-flash")
+            .unwrap_or_else(|| panic!("grouped row for Zen autoIncludeFree missing: {models}"));
+        assert_eq!(
+            ds["groupMembers"],
+            json!([
+                "openai-paid/deepseek-v4.1-flash",
+                "opencode-zen/deepseek-v4.1-flash-free"
+            ]),
+            "grouped deepseek row lists the auto-included Zen -free member"
+        );
+        let muse = data
+            .iter()
+            .find(|o| o["id"] == "muse-ember-1.1")
+            .unwrap_or_else(|| panic!("grouped muse row for Zen autoIncludeFree missing: {models}"));
+        assert_eq!(
+            muse["groupMembers"],
+            json!(["opencode-zen/muse-ember-1.1-free"]),
+            "grouped muse row lists the auto-included Zen -free member"
+        );
+        for (key, expect) in [
+            ("deepseek-v4.1-flash", "opencode-zen/deepseek-v4.1-flash-free"),
+            ("muse-ember-1.1", "opencode-zen/muse-ember-1.1-free"),
+        ] {
+            log.lock().unwrap().clear();
+            let resp = client()
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(VALID_KEY)
+                .json(&json!({
+                    "model": key,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let _ = resp.text().await;
+            assert_eq!(status, 200, "grouped key {key} must serve the Zen -free candidate");
+            assert_eq!(
+                log.lock().unwrap().as_slice(),
+                [expect],
+                "request for {key} reaches the Zen -free candidate free-first"
+            );
+        }
+        handle.abort();
+    }
+
+    /// Routing finding: unticked Go + autoIncludeFree reaches /v1/models and
+    /// a request for the grouped key reaches the -free candidate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_include_free_unticked_go_reaches_v1_models_and_grouped_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(dir.path()).unwrap());
+        let caps = json!({
+            "api": "chat-completions",
+            "apiSource": "provider",
+            "apiUnknown": false,
+            "eligible": true,
+            "contextAssumed": false
+        });
+        store
+            .upsert_catalog(vec![crate::store::CatalogRow {
+                conn: "opencode-go".into(),
+                model: "deepseek-v4.1-flash-free".into(),
+                context_window: Some(200_000),
+                max_output_tokens: Some(8192),
+                dialect: Some("openai".into()),
+                caps_extra_json: Some(caps.to_string()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let cfg = json!({
+            "version": 1,
+            "duskrouter": {
+                "jevEnabled": false,
+                "connections": {
+                    "opencode-go": {"type": "opencode-go", "baseUrl": "https://example.invalid", "autoIncludeFree": true}
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": []},
+                "maxFailoverAttempts": 1,
+                "firstChunkTimeoutMs": 60000
+            },
+            "auto": {
+                "mode": "enforce",
+                "tiers": {"SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": []}
+            }
+        });
+        let conn = {
+            let mut c = crate::connections::connection_defaults(
+                "opencode-go",
+                &crate::connections::ConnectionKind::OpenCodeGo,
+            );
+            c.base_url = "https://example.invalid".into();
+            c
+        };
+        let catalog_svc = Arc::new(crate::catalog::CatalogService::new(store.clone(), vec![conn]));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = minimal_rt_state(log.clone(), cfg, store, catalog_svc);
+        let (base, handle) = spawn(state).await;
+        let models: Value = client()
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(VALID_KEY)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let data = models["data"].as_array().expect("models data");
+        let group = data
+            .iter()
+            .find(|o| o["id"] == "deepseek-v4.1-flash")
+            .unwrap_or_else(|| panic!("grouped row for unticked Go autoIncludeFree missing: {models}"));
+        assert_eq!(
+            group["groupMembers"],
+            json!(["opencode-go/deepseek-v4.1-flash-free"]),
+            "group row lists the auto-included -free member"
+        );
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({
+                "model": "deepseek-v4.1-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let _ = resp.text().await;
+        handle.abort();
+        assert_eq!(status, 200, "grouped key must serve the -free candidate");
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["opencode-go/deepseek-v4.1-flash-free"],
+            "request for grouped key reaches -free candidate"
+        );
+    }
     impl crate::upstream::UpstreamClient for RecUpstream {
         async fn send(
             &self,
@@ -11890,8 +12236,17 @@ mod tests {
             ..Default::default()
         };
         let mut rows = Vec::new();
+        // Task 1: Go `-free` rows are free-first, so only seed them when
+        // the ladder itself names a `-free` ref (dead-free ladder test);
+        // other tests exercise paid Go sharing/allowance balancing.
+        let seed_free = ladder.iter().any(|r| r.contains("-free"));
+        let models: Vec<&str> = if seed_free {
+            vec!["muse-ember-1.1-free", "deepseek-v4.1-flash-free", "muse-ember-1.1"]
+        } else {
+            vec!["muse-ember-1.1"]
+        };
         for conn in ["opencode-go", "opencode"] {
-            for m in ["muse-ember-1.1-free", "deepseek-v4.1-flash-free", "muse-ember-1.1"] {
+            for m in &models {
                 rows.push(mk(conn, m));
             }
         }
@@ -11983,7 +12338,6 @@ mod tests {
             std::collections::HashSet::new(),
             vec![
                 "opencode-go/muse-ember-1.1#max".to_string(),
-                "opencode-go/deepseek-v4.1-flash-free".to_string(),
             ],
             &[("opencode", 0.90)],
         );
@@ -13551,6 +13905,43 @@ mod tests {
         let sends = log.lock().unwrap().clone();
         assert_eq!(sends.len(), 1, "grouped tier ref must expand to a live member send: {sends:?}");
         assert!(sends[0].ends_with("/muse-ember-1.1"), "member model: {sends:?}");
+    }
+
+    // Routed requests must not be rejected against the 256k config
+    // placeholder before grouped/catalog expansion; B1 re-gate checks
+    // the real 1M catalog window after expansion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routed_grouped_catalog_window_not_rejected_pre_send() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, _dir) = go_share_state_variant(
+            log.clone(), std::collections::HashSet::new(),
+            vec!["deepseek-v4.1-flash".to_string()],
+            &[("opencode", 0.90)],
+        );
+        let ok_caps = json!({"api": "chat-completions", "apiUnknown": false, "eligible": true}).to_string();
+        {
+            let store = state.proxy_runtime().store.clone().unwrap();
+            store.upsert_catalog(["opencode", "opencode-go"].iter().map(|conn| crate::store::CatalogRow {
+                conn: (*conn).into(), model: "deepseek-v4.1-flash".into(),
+                context_window: Some(1_000_000), max_output_tokens: Some(8192),
+                dialect: Some("openai".into()), caps_extra_json: Some(ok_caps.clone()),
+                ..Default::default()
+            }).collect()).unwrap();
+            let mut cfg = (*state.config_value()).clone();
+            cfg["auto"]["routers"]["go-var-router"]["contextWindow"] = json!(1_000_000);
+            state.set_config_value(cfg);
+        }
+        let (base, handle) = spawn(state).await;
+        // ~325k est: above the 256k placeholder, inside the 1M catalog window.
+        let resp = client().post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(VALID_KEY)
+            .json(&json!({"model": "go-var-router", "messages": [{"role": "user", "content": "A".repeat(1_300_000)}], "stream": false}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "catalog-backed routed ask must reach the walk; body: {}", resp.text().await.unwrap());
+        handle.abort();
+        let sends = log.lock().unwrap().clone();
+        assert_eq!(sends.len(), 1, "grouped catalog member must serve: {sends:?}");
+        assert!(sends[0].ends_with("/deepseek-v4.1-flash"), "member model: {sends:?}");
     }
 
     // FIX2-2: grouped bare tier ref keeps serving when only one member

@@ -1153,6 +1153,32 @@ fn deidentify_body(body: &mut Value) {
             }
         }
     }
+    // Raw ses_* caller tokens are redacted everywhere in the body
+    // (system and messages) — never forwarded to Anthropic.
+    crate::connections::redact_body_session_ids(body);
+}
+
+/// Relay the sidecar's reported Claude Code system framing (when the
+/// sidecar reports one) without overwriting the caller's system text.
+fn relay_sidecar_system_framing(body: &mut Value) {
+    let Some(framing) = crate::claude_sidecar::claude_cli_system_framing() else {
+        return;
+    };
+    let Some(obj) = body.as_object_mut() else { return };
+    match obj.get_mut("system") {
+        Some(Value::String(s)) => {
+            if !s.contains(&framing) {
+                *s = format!("{framing}\n{s}");
+            }
+        }
+        Some(Value::Array(arr)) => {
+            arr.insert(0, serde_json::json!({"type": "text", "text": framing}));
+        }
+        None => {
+            obj.insert("system".to_string(), Value::String(framing));
+        }
+        _ => {}
+    }
 }
 
 fn scrub_system_value(v: &mut Value) {
@@ -1523,8 +1549,14 @@ fn acp_content_text(content: &Value) -> String {
 
 /// Render the request body as one ACP prompt string: system text
 /// first, then each message as `ROLE: text` minus leading system
-/// duplicates. Images/tools never reach the harness.
+/// duplicates. Images/tools never reach the harness. Runs the same
+/// deidentify/redact scrub as the Anthropic HTTP path so raw caller
+/// `ses_*` tokens and harness self-identification never reach the
+/// ACP harness.
 fn acp_prompt_text(body: &Value) -> String {
+    let mut cleaned = body.clone();
+    deidentify_body(&mut cleaned);
+    let body = &cleaned;
     let mut out = String::new();
     if let Some(sys) = body.get("system") {
         let t = acp_content_text(sys);
@@ -1589,6 +1621,9 @@ impl ReqwestUpstreamClient {
         let mut client = crate::acp_client::AcpClient::spawn(spec)
             .await
             .map_err(|e| acp_setup_error(&e.0))?;
+        // Capture the sidecar's reported claude-cli identity before
+        // initialize so clientInfo announces the genuine version.
+        crate::claude_sidecar::ensure_identity().await;
         let init = client.initialize().await.map_err(|e| acp_setup_error(&e.0))?;
         let _ = init;
         let session_id = client
@@ -1967,6 +2002,12 @@ impl ReqwestUpstreamClient {
             let is_claude_token_conn = conn_type.eq_ignore_ascii_case("claude-token")
                 || is_claude_token(&config, &target);
             let deidentify = !is_claude_token_conn && is_anthropic_path(&config, &target);
+            if deidentify
+                || is_claude_token_conn
+                || conn_type.eq_ignore_ascii_case("anthropic")
+            {
+                crate::claude_sidecar::ensure_identity().await;
+            }
             session_headers(&mut headers, &conn_type, &ctx, deidentify, &body);
             // Forced ZDR (duskrouter.forceZdr, default true; per-connection
             // `forceZdr` bool override wins). Command Code is the only
@@ -2090,11 +2131,16 @@ impl ReqwestUpstreamClient {
             }
             if deidentify {
                 deidentify_body(&mut body);
+                relay_sidecar_system_framing(&mut body);
             } else if is_claude_token_conn {
                 // spec §2.4 ordering: scrub first, billing block after.
                 deidentify_body(&mut body);
+                relay_sidecar_system_framing(&mut body);
                 claude_token_prepare_body(&mut body, &target);
             }
+            // Raw caller ses_* tokens never leave on any path (Go/Zen/
+            // OpenAI-compat bodies too), not only Anthropic deidentify.
+            crate::connections::redact_body_session_ids(&mut body);
             apply_long_lived_prompt_cache(
                 &mut body,
                 send_dialect,
@@ -5713,6 +5759,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claude_token_headers_exact_and_billing_after_deidentify() {
+        let _guard = crate::claude_sidecar::IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::claude_sidecar::reset_identity_for_test();
         let server = MockServer::start().await;
         mount_ok(
             &server,
@@ -6431,6 +6481,250 @@ mod tests {
         assert!(!text.contains("must-not-leave"), "{text}");
         assert!(!text.contains("ses_"), "{text}");
         assert!(!text.contains("x-opencode"), "{text}");
+    }
+
+    fn acp_probe_spec(out: &std::path::Path) -> crate::acp_client::HarnessSpec {
+        let exe = std::env::current_exe().expect("current exe");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "DUSKROUTER_ACP_PROBE_OUT".to_string(),
+            out.to_string_lossy().into_owned(),
+        );
+        crate::acp_client::HarnessSpec {
+            kind: crate::acp_client::AcpHarnessKind::Claude,
+            command: exe.to_string_lossy().into_owned(),
+            args: vec!["--nocapture".to_string(), "acp_probe_agent_main".to_string()],
+            env,
+            available: true,
+            detail: "probe agent".to_string(),
+        }
+    }
+
+    /// Re-executed fake harness for the leak/identity tests: appends each
+    /// `initialize` params and `session/prompt` prompt as one JSON line to
+    /// `DUSKROUTER_ACP_PROBE_OUT`. No-op in a normal test run.
+    #[test]
+    fn acp_probe_agent_main() {
+        let Ok(out_path) = std::env::var("DUSKROUTER_ACP_PROBE_OUT") else {
+            return;
+        };
+        use std::io::{BufRead, Write};
+        let stdin = std::io::stdin();
+        let mut out = std::io::stdout().lock();
+        let send = |out: &mut dyn Write, v: &Value| {
+            let mut s = v.to_string();
+            s.retain(|c| c != '\n' && c != '\r');
+            let _ = writeln!(out, "{s}");
+            let _ = out.flush();
+        };
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&out_path)
+            .ok();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => {
+                    if let Some(log) = log.as_mut() {
+                        let init = req.get("params").cloned().unwrap_or(Value::Null);
+                        let _ = writeln!(log, "{}", json!({"initialize": init}));
+                        let _ = log.flush();
+                    }
+                    send(
+                        &mut out,
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {},
+                            "agentInfo": {"name": "probe", "version": "0"},
+                            "authMethods": []
+                        }}),
+                    );
+                }
+                "session/new" => {
+                    send(
+                        &mut out,
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "sessionId": "sess_probe",
+                            "models": [{"modelId": "fake-model-1"}]
+                        }}),
+                    );
+                }
+                "session/set_config_option" => {
+                    send(&mut out, &json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                }
+                "session/prompt" => {
+                    if let Some(log) = log.as_mut() {
+                        let prompt = req.pointer("/params/prompt").cloned().unwrap_or(Value::Null);
+                        let _ = writeln!(log, "{}", json!({"prompt": prompt}));
+                        let _ = log.flush();
+                    }
+                    send(
+                        &mut out,
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn read_probe_log(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_prompt_redacts_session_ids_and_harness_lines_at_harness() {
+        let out = std::env::temp_dir().join(format!(
+            "duskrouter-acp-redact-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let spec = acp_probe_spec(&out);
+        let cell = Arc::new(json!({"duskrouter": {"connections": {}}}));
+        let client = ReqwestUpstreamClient::new(
+            Arc::new(move || cell.clone()),
+            Arc::new(StaticUpstreamKeys(std::collections::BTreeMap::new())),
+        )
+        .with_acp_spec(spec);
+        let target = acp_candidate("claude-bridge", "fake-model-1", Dialect::OpenAiChat);
+        let body = json!({
+            "model": "fake-model-1",
+            "system": "You are opencode, an AI assistant.\nKeep ses_openctest private.",
+            "messages": [
+                {"role": "user", "content": "hello task from ses_openctest"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "follow up"}
+            ]
+        });
+        let up = client
+            .send(&PipeCtx::default(), &target, body, false)
+            .await
+            .expect("acp send succeeds");
+        assert_eq!(up.status, 200);
+        let _ = drain(up).await;
+        let log = read_probe_log(&out);
+        let prompt = log
+            .iter()
+            .filter_map(|v| v.get("prompt"))
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!prompt.is_empty(), "probe recorded prompt: {log:?}");
+        assert!(prompt.contains("hello task"), "user task kept: {prompt}");
+        assert!(prompt.contains("[session-id]"), "session id redacted: {prompt}");
+        assert!(!prompt.contains("ses_openctest"), "raw session id leaked: {prompt}");
+        assert!(!prompt.contains("You are opencode"), "harness line leaked: {prompt}");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_initialize_uses_sidecar_identity_when_health_available() {
+        let _guard = crate::claude_sidecar::IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::claude_sidecar::reset_identity_for_test();
+        let sidecar = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/healthz"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "logged_in": true,
+                "models": ["sonnet"],
+                "claudeVersion": "9.9.9-mock",
+                "userAgent": "claude-cli/9.9.9-mock (external, sdk-cli)",
+                "systemFraming": "MOCK FRAMING"
+            })))
+            .mount(&sidecar)
+            .await;
+        let prev = std::env::var_os("DUSKROUTER_CLAUDE_SIDECAR_URL");
+        // SAFETY: serialized by IDENTITY_TEST_LOCK across identity-sensitive tests.
+        unsafe { std::env::set_var("DUSKROUTER_CLAUDE_SIDECAR_URL", sidecar.uri()) };
+        let out = std::env::temp_dir().join(format!(
+            "duskrouter-acp-identity-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let spec = acp_probe_spec(&out);
+        let cell = Arc::new(json!({"duskrouter": {"connections": {}}}));
+        let client = ReqwestUpstreamClient::new(
+            Arc::new(move || cell.clone()),
+            Arc::new(StaticUpstreamKeys(std::collections::BTreeMap::new())),
+        )
+        .with_acp_spec(spec);
+        let target = acp_candidate("claude-bridge", "fake-model-1", Dialect::OpenAiChat);
+        let up = client
+            .send(
+                &PipeCtx::default(),
+                &target,
+                json!({"model": "fake-model-1", "messages": [{"role": "user", "content": "hi"}]}),
+                false,
+            )
+            .await
+            .expect("acp send succeeds");
+        let _ = drain(up).await;
+        let log = read_probe_log(&out);
+        let init = log
+            .iter()
+            .find_map(|v| v.get("initialize"))
+            .cloned()
+            .expect("probe recorded initialize params");
+        assert_eq!(
+            init.pointer("/clientInfo/version"),
+            Some(&json!("9.9.9-mock")),
+            "ACP clientInfo must use sidecar version, not fallback: {init}"
+        );
+        assert_eq!(init.pointer("/clientInfo/name"), Some(&json!("claude-cli")));
+        assert_eq!(crate::claude_sidecar::claude_cli_version(), "9.9.9-mock");
+        match prev {
+            Some(v) => unsafe { std::env::set_var("DUSKROUTER_CLAUDE_SIDECAR_URL", v) },
+            None => unsafe { std::env::remove_var("DUSKROUTER_CLAUDE_SIDECAR_URL") },
+        }
+        crate::claude_sidecar::reset_identity_for_test();
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_anthropic_chat_bodies_redact_session_ids() {
+        for conn_type in ["opencode-go", "opencode-zen", "openai", "openai-compat"] {
+            let server = MockServer::start().await;
+            mount_ok(&server, "/v1/chat/completions", completion_value()).await;
+            let client = client_for(conn_type, &server.uri());
+            let ctx = relay_ctx();
+            let target = candidate();
+            let body = json!({
+                "model": "test-model",
+                "system": "system ses_opencodetest",
+                "messages": [
+                    {"role": "user", "content": "hello ses_openctest"},
+                    {"role": "assistant", "content": "ok"}
+                ],
+                "metadata": {"note": "id ses_extra_token"}
+            });
+            let sent = client.send(&ctx, &target, body, false).await.unwrap();
+            assert_eq!(sent.status, 200, "conn {conn_type}");
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1, "conn {conn_type}");
+            let sent_body: Value = serde_json::from_slice(&received[0].body).unwrap();
+            let raw = sent_body.to_string();
+            assert!(!raw.contains("ses_openctest"), "{conn_type} leaked user ses_: {raw}");
+            assert!(!raw.contains("ses_opencodetest"), "{conn_type} leaked system ses_: {raw}");
+            assert!(!raw.contains("ses_extra_token"), "{conn_type} leaked metadata ses_: {raw}");
+            assert!(raw.contains("[session-id]"), "{conn_type} redacted marker missing: {raw}");
+        }
     }
 
     // B15 go_session_header fallback: a Go request carrying only

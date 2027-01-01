@@ -344,9 +344,11 @@ fn balanced_weight_soon_expiring_preferred_tightest_caps_unknown_no_boost() {
     assert!(spent_w <= 0.02 * 2.0 + 1e-9 && spent_w < later_w * 0.2, "tightest caps spent (<=2x tightest, still near-zero): {spent_w} vs later {later_w}");
     assert!((balanced_headroom_weight(&no_reset, NOW_MS).unwrap() - 0.5).abs() < 1e-9);
     assert_eq!(balanced_headroom_weight(&soon, NOW_MS + 300_000), None, "stale = unknown");
-    // Go `-free` model on a Go provider is quota, not free-first.
+    // Go account `-free` models are free-first; non-free Go models stay
+    // metered. Explicit `kind: "paid"` still wins.
     let go_prov = json!({"opencode-go": {"type": "opencode-go", "plan": "go"}});
-    assert!(!is_free_ref("opencode-go/model-free", Some(&go_prov)));
+    assert!(is_free_ref("opencode-go/model-free", Some(&go_prov)));
+    assert!(!is_free_ref("opencode-go/model", Some(&go_prov)));
 }
 
 #[test]

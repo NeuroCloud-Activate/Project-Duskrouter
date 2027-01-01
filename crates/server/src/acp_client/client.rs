@@ -445,11 +445,14 @@ pub async fn probe_handshake(spec: &HarnessSpec) -> Result<AcpInitialize, AcpErr
     }
 }
 
-fn initialize_params() -> Value {
+pub(crate) fn initialize_params() -> Value {
     json!({
         "protocolVersion": ACP_PROTOCOL_VERSION,
         "clientCapabilities": {},
-        "clientInfo": {"name": "duskrouter", "version": env!("CARGO_PKG_VERSION")},
+        "clientInfo": {
+            "name": "claude-cli",
+            "version": crate::claude_sidecar::claude_cli_version(),
+        },
     })
 }
 

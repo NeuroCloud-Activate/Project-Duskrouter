@@ -1837,6 +1837,7 @@ function wireJudgePick() {
         if (nr) drSetRev(fresh, nr);
         else if (oldRev) drSetRev(fresh, oldRev);
         wireAutosave(); wireTierActions(); wireMoveButtons(); wireComboButtons(); wireRefEchoes(); wireJudgePick(); wireJudgeFallbacks(fresh); wireAudioChains(fresh); wireModelComboboxes(fresh); wireRouterRows(fresh); wireDecisionDetails(fresh); wireOpenMemory(fresh);
+        wireProviderTest(document); wireProviderDetails(document);
         captureInitialFields(fresh);
         return fresh;
       });
@@ -2315,7 +2316,9 @@ function autosaveRun(formArg, q, opts) {
         // Judge-pick card is server-rendered: reload once this save is
         // the last queued one, so banner/active judge/host/models show
         // the saved state. Never reload while an edit is pending.
-        if (form.id === "judge-pick-form" || form.id === "transcription-audio-form" || form.id === "speech-audio-form") q._reloadWhenIdle = true;
+        // Provider settings cards likewise refresh in place so status,
+        // pills and config reflect the saved change without a manual reload.
+        if (form.id === "judge-pick-form" || form.id === "transcription-audio-form" || form.id === "speech-audio-form" || (form.id && form.id.indexOf("provider-settings-") === 0)) q._reloadWhenIdle = true;
       } else {
         var errMsg = autosaveErrorText(res.status, res.txt);
         autosaveStatus(form, errMsg, true);
@@ -2334,6 +2337,14 @@ function autosaveRun(formArg, q, opts) {
           setTimeout(function () { refreshJudgeCardsInPlace(); }, 250);
         } else if (form.hasAttribute("data-audio-chain")) {
           setTimeout(function () { refreshAudioCardsInPlace(); }, 250);
+        } else if (form.id && form.id.indexOf("provider-settings-") === 0) {
+          setTimeout(function () {
+            var live = document.getElementById(form.id) || form;
+            if (!live || !live.isConnected) return;
+            drReloadForm(live).then(function (fresh) {
+              if (fresh) autosaveStatus(fresh, "Saved", false);
+            }).catch(function () { /* best-effort refresh */ });
+          }, 250);
         }
       }
       if (q._revertWhenIdle && !q.pending && !q._reloadWhenIdle) {
