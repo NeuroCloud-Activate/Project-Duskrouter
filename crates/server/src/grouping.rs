@@ -9,7 +9,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config_store::normalized_model_key;
-use crate::connections::ConnectionKind;
 
 /// Parsed `duskrouter.grouping`. Absent object ⇒ autoGroup on,
 /// pay-as-you-go excluded (the user default).
@@ -166,9 +165,9 @@ pub fn model_split(g: &GroupingConfig, key: &str) -> bool {
     g.split_models.iter().any(|x| x == key)
 }
 
-/// An active OpenCode Go connection opted into `autoIncludeFree`
-/// contributes its `-free` catalog rows to groups/routing even when the
-/// provider is not ticked for Auto-group.
+/// An active OpenCode connection (Go account or Zen) opted into
+/// `autoIncludeFree` contributes its `-free` catalog rows to groups/routing
+/// even when the provider is not ticked for Auto-group.
 pub fn auto_include_free_conn(doc: &Value, g: &GroupingConfig, conn: &str) -> bool {
     if g.exclude_providers.iter().any(|x| x == conn) {
         return false;
@@ -181,7 +180,7 @@ pub fn auto_include_free_conn(doc: &Value, g: &GroupingConfig, conn: &str) -> bo
     };
     crate::config_store::connection_enabled(entry)
         && crate::config_store::connection_auto_include_free(entry)
-        && crate::connections::connection_entry_is_go(conn, entry)
+        && crate::connections::connection_entry_is_opencode(conn, entry)
 }
 
 /// Group id listed/served for a normalized key: the key itself
@@ -562,7 +561,7 @@ pub fn grouped_catalog_rows(
             }
         }
     }
-    // Auto-include: an active Go connection opted into `autoIncludeFree`
+    // Auto-include: an active OpenCode connection opted into `autoIncludeFree`
     // contributes its `-free` catalog rows even when the provider is not
     // ticked; appended before the member sort so order inside a group
     // stays alphabetical.
@@ -619,6 +618,7 @@ pub fn grouped_catalog_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::ConnectionKind;
     use serde_json::json;
 
     fn doc_with(grouping: Value) -> Value {
@@ -1073,5 +1073,35 @@ mod tests {
         // not a strict group.
         doc["duskrouter"]["dynamicWeighting"] = json!({"autoGroupProviders": ["opencode"]});
         assert!(grouped_keys(&doc, &by_conn).is_empty(), "unticked custom -free provider is excluded from the group");
+    }
+
+    #[test]
+    fn auto_include_free_honours_connection_type_and_plan_markers() {
+        for (id, entry) in [
+            ("go-ct", json!({"connectionType": "opencode-go", "autoIncludeFree": true})),
+            ("go-plan", json!({"plan": "go", "autoIncludeFree": true})),
+            ("zen-ct", json!({"connectionType": "opencode-zen", "autoIncludeFree": true})),
+        ] {
+            let doc = json!({
+                "duskrouter": {
+                    "connections": {id.clone(): entry},
+                    "grouping": {},
+                    "dynamicWeighting": {"autoGroupProviders": []},
+                }
+            });
+            let mut by_conn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            by_conn.insert(id.to_string(), vec!["deepseek-v4.1-flash-free".into()]);
+            let rows = grouped_catalog_rows(&doc, &by_conn);
+            let row = rows
+                .iter()
+                .find(|r| r["ref"] == "deepseek-v4.1-flash")
+                .unwrap_or_else(|| panic!("{id}: autoIncludeFree adds the -free row"));
+            assert_eq!(row["groupMembers"], json!([format!("{id}/deepseek-v4.1-flash-free")]));
+            assert_eq!(
+                grouped_members(&doc, &by_conn, "deepseek-v4.1-flash"),
+                Some(vec![(id.to_string(), "deepseek-v4.1-flash-free".to_string())]),
+                "{id}: grouped_members resolves the auto-included member"
+            );
+        }
     }
 }

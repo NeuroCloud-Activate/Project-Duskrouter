@@ -1496,6 +1496,10 @@ fn advertised_catalog_pass(
         strict_by_key.insert(g.key.clone(), crate::grouping::ModelGroup { key: g.key.clone(), members: g.members.clone() });
     }
     let grouping = crate::grouping::grouping_of(config);
+    let auto_included_free = |conn: &str, model: &str| {
+        model.trim().ends_with("-free")
+            && crate::grouping::auto_include_free_conn(config, &grouping, conn)
+    };
     if grouping.auto_group {
         // Singleton groupable keys from the same normalized walk the
         // strict groups use, minus strict-group keys and splits.
@@ -1523,7 +1527,11 @@ fn advertised_catalog_pass(
                 // non-advertised member never joins a grouped
                 // bare key; an explicit conn/model true override
                 // is picked up by the individual-rows pass below.
-                if !crate::config_store::provider_advertised(config, conn) {
+                // Auto-included `-free` rows stay listed regardless
+                // of advertisedProviders (the allowlist is not a gate).
+                if !crate::config_store::provider_advertised(config, conn)
+                    && !auto_included_free(conn, model)
+                {
                     continue;
                 }
                 let pair = (conn.clone(), model.clone());
@@ -1546,6 +1554,7 @@ fn advertised_catalog_pass(
                     .filter(|(conn, model)| {
                         crate::config_store::direct_row_advertised(config, conn, model)
                             || crate::config_store::provider_advertised(config, conn)
+                            || auto_included_free(conn, model)
                     })
                     .cloned()
                     .collect();
@@ -1676,6 +1685,11 @@ fn collapse_grouped_objects(
     if groups.is_empty() {
         return out;
     }
+    let group_cfg = crate::grouping::grouping_of(config);
+    let auto_included_free = |conn: &str, model: &str| {
+        model.trim().ends_with("-free")
+            && crate::grouping::auto_include_free_conn(config, &group_cfg, conn)
+    };
     let grouped_keys: std::collections::HashSet<String> =
         groups.iter().map(|g| g.key.clone()).collect();
     // Member ids to drop (grouped members listed once above as group).
@@ -1753,7 +1767,8 @@ fn collapse_grouped_objects(
                 .find(|r| r.model == *model)
                 && crate::catalog::direct_row_ok(&row)
                 && !is_embedding_row(&row)
-                && crate::config_store::direct_row_advertised(config, conn, model)
+                && (crate::config_store::direct_row_advertised(config, conn, model)
+                    || auto_included_free(conn, model))
             {
                 rep = Some(row);
                 break;
@@ -1767,7 +1782,8 @@ fn collapse_grouped_objects(
             .members
             .iter()
             .filter(|(c, m)| {
-                crate::config_store::direct_row_advertised(config, c, m)
+                (crate::config_store::direct_row_advertised(config, c, m)
+                    || auto_included_free(c, m))
                     && !is_embedding_member(&catalog, c, m)
             })
             .map(|(c, m)| format!("{c}/{m}"))
@@ -12066,6 +12082,111 @@ mod tests {
                 "request for {key} reaches the Zen -free candidate free-first"
             );
         }
+        handle.abort();
+    }
+
+    /// advertisedProviders is an advertisement allowlist, not a gate: an
+    /// auto-included `-free` member (strict group or singleton) stays in
+    /// /v1/models even when its provider is excluded from the allowlist.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_include_free_zen_rows_stay_listed_outside_advertised_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(dir.path()).unwrap());
+        let mut zen_conn = crate::connections::connection_defaults(
+            "opencode-zen",
+            &crate::connections::ConnectionKind::OpenCodeZen,
+        );
+        zen_conn.base_url = "https://example.invalid".into();
+        let payload = json!({"data": [
+            {"id":"deepseek-v4.1-flash-free", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+            {"id":"muse-ember-1.1-free", "type":"chat", "context_length":200000,
+             "cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]});
+        let mut rows = crate::catalog::parse_models_payload(
+            &zen_conn,
+            &payload,
+            crate::upstream::now_ms() as i64,
+        );
+        let caps = json!({
+            "api": "chat-completions",
+            "apiSource": "provider",
+            "apiUnknown": false,
+            "eligible": true,
+            "contextAssumed": false
+        });
+        rows.push(crate::store::CatalogRow {
+            conn: "openai-paid".into(),
+            model: "deepseek-v4.1-flash".into(),
+            context_window: Some(200_000),
+            max_output_tokens: Some(8192),
+            dialect: Some("openai".into()),
+            caps_extra_json: Some(caps.to_string()),
+            ..Default::default()
+        });
+        store.upsert_catalog(rows).unwrap();
+        let cfg = json!({
+            "version": 1,
+            "duskrouter": {
+                "jevEnabled": false,
+                "advertisedProviders": ["openai-paid"],
+                "connections": {
+                    "opencode-zen": {"type": "opencode-zen", "baseUrl": "https://example.invalid", "autoIncludeFree": true},
+                    "openai-paid": {"type": "custom", "baseUrl": "https://example.invalid"}
+                },
+                "grouping": {},
+                "dynamicWeighting": {"autoGroupProviders": ["openai-paid"]},
+                "maxFailoverAttempts": 1,
+                "firstChunkTimeoutMs": 60000
+            },
+            "auto": {
+                "mode": "enforce",
+                "tiers": {"SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": []}
+            }
+        });
+        let mut paid_conn = crate::connections::connection_defaults(
+            "openai-paid",
+            &crate::connections::ConnectionKind::OpenAiCompat,
+        );
+        paid_conn.base_url = "https://example.invalid".into();
+        let catalog_svc = Arc::new(crate::catalog::CatalogService::new(
+            store.clone(),
+            vec![zen_conn, paid_conn],
+        ));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = minimal_rt_state(log, cfg, store, catalog_svc);
+        let (base, handle) = spawn(state).await;
+        let models: Value = client()
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(VALID_KEY)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let data = models["data"].as_array().expect("models data");
+        let ds = data
+            .iter()
+            .find(|o| o["id"] == "deepseek-v4.1-flash")
+            .unwrap_or_else(|| panic!("strict group missing outside advertisedProviders: {models}"));
+        assert_eq!(
+            ds["groupMembers"],
+            json!([
+                "openai-paid/deepseek-v4.1-flash",
+                "opencode-zen/deepseek-v4.1-flash-free"
+            ]),
+            "auto-included Zen -free member stays in strict group despite advertisedProviders"
+        );
+        let muse = data
+            .iter()
+            .find(|o| o["id"] == "muse-ember-1.1")
+            .unwrap_or_else(|| panic!("auto-included singleton missing outside advertisedProviders: {models}"));
+        assert_eq!(
+            muse["groupMembers"],
+            json!(["opencode-zen/muse-ember-1.1-free"]),
+            "auto-included Zen -free singleton stays listed despite advertisedProviders"
+        );
         handle.abort();
     }
 

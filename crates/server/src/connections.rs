@@ -784,60 +784,65 @@ pub fn effective_share_go_accounts(
     configured.unwrap_or(serves_same_model)
 }
 
-/// Whether a merged-config connection entry is a Go account. Type
-/// wins: a present `type` decides (`opencode-go`, trimmed/casefolded
-/// via [`ConnectionKind::parse`]); only when the entry carries no
-/// usable type does the legacy id-prefix / plan behaviour apply.
-/// This recognises the second Go account (id `opencode`, type
-/// `opencode-go`, no plan) while an explicit non-Go type on a legacy
-/// prefix id is not Go.
-pub fn connection_entry_is_go(id: &str, entry: &Value) -> bool {
-    let ty = entry.get("type").and_then(Value::as_str).unwrap_or("").trim();
-    if !ty.is_empty() {
-        return ConnectionKind::parse(ty).is_go();
+/// Unified OpenCode family for connection `id` + merged-config entry
+/// (see [`autorouter_core_impl::allowance::opencode_kind`]).
+pub fn connection_entry_kind(
+    id: &str,
+    entry: &Value,
+) -> autorouter_core_impl::allowance::OpencodeKind {
+    autorouter_core_impl::allowance::opencode_kind(id, Some(entry))
+}
+
+/// [`connection_entry_kind`] for the server's provider metadata JSON
+/// (which carries a precomputed `opencodeKind` tag because its `type`
+/// defaults for display); falls back to classifying the object itself.
+pub fn provider_json_opencode_kind(
+    id: &str,
+    p: &Value,
+) -> autorouter_core_impl::allowance::OpencodeKind {
+    use autorouter_core_impl::allowance::OpencodeKind;
+    match p.get("opencodeKind").and_then(Value::as_str) {
+        Some(tag) => OpencodeKind::from_tag(tag),
+        None => connection_entry_kind(id, p),
     }
-    id.starts_with("opencode-go")
+}
+
+pub fn provider_json_is_go(id: &str, p: &Value) -> bool {
+    provider_json_opencode_kind(id, p) == autorouter_core_impl::allowance::OpencodeKind::Go
+}
+
+pub fn provider_json_is_opencode(id: &str, p: &Value) -> bool {
+    provider_json_opencode_kind(id, p).is_opencode()
+}
+
+/// Whether a merged-config connection entry is a Go account, using the
+/// shared [`autorouter_core_impl::allowance::opencode_kind`] rule
+/// (`type`, `connectionType`, Go plan, or `opencode-go` prefix).
+pub fn connection_entry_is_go(id: &str, entry: &Value) -> bool {
+    connection_entry_kind(id, entry) == autorouter_core_impl::allowance::OpencodeKind::Go
+}
+
+/// Whether a merged-config connection entry is OpenCode (Go or Zen).
+pub fn connection_entry_is_opencode(id: &str, entry: &Value) -> bool {
+    connection_entry_kind(id, entry).is_opencode()
 }
 
 /// [`connection_entry_is_go`] for a connection id in a merged config
-/// document (`duskrouter.connections[id]`). Absent connection: the
-/// legacy id-prefix rule alone decides.
+/// document (`duskrouter.connections[id]`). Absent connection: only the
+/// id-prefix rule applies.
 pub fn config_connection_is_go(config: &Value, id: &str) -> bool {
     match config.pointer("/duskrouter/connections").and_then(|c| c.get(id)) {
         Some(entry) => connection_entry_is_go(id, entry),
-        None => id.starts_with("opencode-go"),
+        None => autorouter_core_impl::allowance::opencode_kind(id, None)
+            == autorouter_core_impl::allowance::OpencodeKind::Go,
     }
 }
 
-/// Whether an allowance-doc provider entry marks a Go account. Type
-/// wins (`type`/`connectionType`); legacy fallback is a present
-/// named Go `plan`, then the `opencode-go` id prefix. Stampers
-/// write the `type` marker so a type-Go connection with no plan
-/// field is still recognised; plan-less legacy docs keep working.
+/// Whether an allowance-doc provider entry marks a Go account (same
+/// shared classifier as [`connection_entry_is_go`]).
 pub fn allowance_provider_is_go(provider: &str, entry: Option<&Value>) -> bool {
-    if let Some(e) = entry {
-        let ty = e
-            .get("type")
-            .or_else(|| e.get("connectionType"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if !ty.is_empty() {
-            return ConnectionKind::parse(ty).is_go();
-        }
-        if e.get("plan")
-            .and_then(Value::as_str)
-            .is_some_and(|p| {
-                matches!(
-                    p.trim().to_ascii_lowercase().as_str(),
-                    "go" | "go-plus" | "go-teams"
-                )
-            })
-        {
-            return true;
-        }
-    }
-    provider.starts_with("opencode-go")
+    autorouter_core_impl::allowance::opencode_kind(provider, entry)
+        == autorouter_core_impl::allowance::OpencodeKind::Go
 }
 
 /// Whether a usage entry's key was rejected (auth failed), so it
@@ -848,8 +853,8 @@ pub fn usage_key_rejected(entry: &Value) -> bool {
         || entry.get("status").and_then(Value::as_str) == Some("auth_failed")
 }
 
-/// Go connection ids in a merged config (`duskrouter.connections` type
-/// `opencode-go`; legacy id prefix only when type absent), in config
+/// Go connection ids in a merged config (`duskrouter.connections`),
+/// using the shared [`connection_entry_is_go`] classifier, in config
 /// order.
 pub fn go_connection_ids(config: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -3369,5 +3374,31 @@ mod tests {
         let mut bad2 = base.clone();
         bad2["duskrouter"]["dynamicWeighting"] = json!({"lastResortProviders": [3]});
         assert!(validate_dynamic_weighting(&bad2).unwrap_err().contains("lastResortProviders"));
+    }
+
+    #[test]
+    fn plan_or_connection_type_markers_count_as_go_everywhere() {
+        for (id, entry) in [
+            ("acct-ct", json!({"connectionType": "opencode-go"})),
+            ("acct-plan", json!({"plan": "go"})),
+            ("acct-plus", json!({"plan": "go-plus"})),
+            ("acct-teams", json!({"plan": "go-teams"})),
+        ] {
+            assert!(connection_entry_is_go(id, &entry), "{id}: connection entry is Go");
+            assert!(
+                allowance_provider_is_go(id, Some(&entry)),
+                "{id}: allowance provider is Go"
+            );
+            let cfg = json!({"duskrouter": {"connections": {id: entry}}});
+            assert!(config_connection_is_go(&cfg, id), "{id}: config connection is Go");
+            assert_eq!(go_connection_ids(&cfg), vec![id.to_string()], "{id}: listed as Go connection");
+        }
+        assert!(
+            !connection_entry_is_go(
+                "opencode-go-legacy",
+                &json!({"type": "custom", "plan": "go"})
+            ),
+            "explicit non-Go type still wins over plan and legacy prefix"
+        );
     }
 }

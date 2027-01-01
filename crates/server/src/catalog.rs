@@ -3552,10 +3552,9 @@ fn parse_models_payload_entries(
             _ => (Some(conn.kind.default_api().to_string()), "connection", false, true),
         };
 
-        let opencode_only = bflag(field(entry, &["opencode_only", "opencodeOnly"])).unwrap_or(false)
-            || (conn.kind == crate::connections::ConnectionKind::OpenCodeZen
-                && (model.to_ascii_lowercase().contains("free")
-                    || bflag(entry.get("free")).unwrap_or(false)));
+        // Zen `-free` rows reach routing via autoIncludeFree (paid Zen stays
+        // gated by `zenRequiresBalance`); only an explicit flag hides a row.
+        let opencode_only = bflag(field(entry, &["opencode_only", "opencodeOnly"])).unwrap_or(false);
         let dialect = if conn.kind == crate::connections::ConnectionKind::Anthropic
             || api.as_deref().is_some_and(crate::upstream::is_messages_api)
         {

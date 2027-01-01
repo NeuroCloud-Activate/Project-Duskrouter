@@ -535,11 +535,73 @@ pub fn ref_weight_for(
     Some(head * go_plan_factor(&plan, model, limits))
 }
 
+/// OpenCode connection family for the shared Go/Zen classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpencodeKind {
+    None,
+    Go,
+    Zen,
+}
+
+impl OpencodeKind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Go => "go",
+            Self::Zen => "zen",
+            Self::None => "",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Self {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "go" => Self::Go,
+            "zen" => Self::Zen,
+            _ => Self::None,
+        }
+    }
+
+    pub fn is_opencode(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Unified OpenCode Go/Zen classification (allowance free-kind, server
+/// Go helpers, GUI toggles, auto-include): explicit `type` wins, then
+/// `connectionType`; absent both, a named Go plan (`go`/`go-plus`/
+/// `go-teams`) or an `opencode-go`/`opencode-zen` id prefix decides.
+pub fn opencode_kind(provider: &str, entry: Option<&Value>) -> OpencodeKind {
+    let marker = |key: &str| {
+        entry
+            .and_then(|e| e.get(key))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    for key in ["type", "connectionType"] {
+        if let Some(ty) = marker(key) {
+            return match ty.as_str() {
+                "opencode-go" | "go" => OpencodeKind::Go,
+                "opencode-zen" | "zen" => OpencodeKind::Zen,
+                _ => OpencodeKind::None,
+            };
+        }
+    }
+    if marker("plan").is_some_and(|p| matches!(p.as_str(), "go" | "go-plus" | "go-teams")) {
+        return OpencodeKind::Go;
+    }
+    if provider.starts_with("opencode-go") {
+        return OpencodeKind::Go;
+    }
+    if provider.starts_with("opencode-zen") {
+        return OpencodeKind::Zen;
+    }
+    OpencodeKind::None
+}
+
 /// Free-kind derivation core: explicit `providers[id].kind` wins
 /// ("free"/"paid"; anything else counts as unset), else provider
 /// `opencode` or a modelID ending `-free` is free. A provider marked
-/// Go (type/connectionType `opencode-go`, named Go plan, or
-/// `opencode-go` id prefix) is plan-metered, never free-first — except
+/// Go by [`opencode_kind`] is plan-metered, never free-first — except
 /// its `-free` models, which stay free-first on a Go account; the bare
 /// `opencode` id as a type-Go second account deficit-shares paid models
 /// by paid weights (explicit `kind` still wins, including `kind: "paid"`
@@ -548,33 +610,17 @@ pub fn is_free_ref_parts(provider: &str, model: &str, providers: Option<&Value>)
     if provider.is_empty() || model.is_empty() {
         return false;
     }
-    let entry = providers
+    let entry_val = providers
         .and_then(plain_obj)
-        .and_then(|m| m.get(provider))
-        .and_then(plain_obj);
+        .and_then(|m| m.get(provider));
+    let entry = entry_val.and_then(plain_obj);
     let kind = entry.and_then(|e| e.get("kind")).and_then(Value::as_str);
     match kind {
         Some("free") => return true,
         Some("paid") => return false,
         _ => {}
     }
-    let ty = entry
-        .and_then(|e| e.get("type").or_else(|| e.get("connectionType")))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let plan = entry
-        .and_then(|e| e.get("plan"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let is_go = ty == "opencode-go"
-        || ty == "go"
-        || matches!(plan.as_str(), "go" | "go-plus" | "go-teams")
-        || provider.starts_with("opencode-go");
-    if is_go {
+    if opencode_kind(provider, entry_val) == OpencodeKind::Go {
         // Go quota models are plan-metered, never free-first, except
         // `-free` models which are free-first on a Go account (explicit
         // `kind` above still wins; `kind: "paid"` stays paid).
@@ -755,6 +801,42 @@ mod tests {
         assert!(
             !is_free_ref_parts("goacct", "deepseek-v4.1-flash", Some(&go)),
             "non-free Go model stays metered"
+        );
+    }
+
+    #[test]
+    fn unified_opencode_classifier_accepts_plan_connection_type_and_prefix() {
+        let by_conn_type = json!({"connectionType": "opencode-go"});
+        let by_plan = json!({"plan": "go-plus"});
+        let by_zen = json!({"connectionType": "opencode-zen"});
+        assert_eq!(opencode_kind("acct", Some(&by_conn_type)), OpencodeKind::Go);
+        assert_eq!(opencode_kind("acct", Some(&by_plan)), OpencodeKind::Go);
+        assert_eq!(opencode_kind("acct", Some(&by_zen)), OpencodeKind::Zen);
+        assert_eq!(opencode_kind("opencode-go-a", None), OpencodeKind::Go);
+        assert_eq!(opencode_kind("opencode-zen-a", None), OpencodeKind::Zen);
+        assert_eq!(
+            opencode_kind(
+                "opencode-go-legacy",
+                Some(&json!({"type": "custom", "plan": "go"}))
+            ),
+            OpencodeKind::None,
+            "explicit non-OpenCode type wins over plan and id prefix"
+        );
+        assert!(
+            is_free_ref_parts(
+                "acct",
+                "m-free",
+                Some(&json!({"acct": {"connectionType": "opencode-go"}}))
+            ),
+            "connectionType-only Go keeps -free free-first"
+        );
+        assert!(
+            !is_free_ref_parts(
+                "acct",
+                "m-paid",
+                Some(&json!({"acct": {"plan": "go"}}))
+            ),
+            "plan-only Go keeps paid models metered"
         );
     }
 }

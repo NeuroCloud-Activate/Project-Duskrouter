@@ -72,8 +72,8 @@
       <input type="hidden" name="type" value="{{ p.kind }}">
       <input type="hidden" name="enabled_form_present" value="1">
       <label class="check-label"><input type="checkbox" name="enabled" value="1"{% if p.enabled %} checked{% endif %}> Enabled (off = this provider serves nothing; saved keys are kept)</label>
-      {% if p.is_go %}<input type="hidden" name="auto_include_free_present" value="1">
-      <label class="check-label"><input type="checkbox" name="autoIncludeFree" value="1"{% if p.auto_include_free %} checked{% endif %}> Auto-include Zen free models (-free) for this Go account</label>{% endif %}
+      {% if p.is_opencode %}<input type="hidden" name="auto_include_free_present" value="1">
+      <label class="check-label"><input type="checkbox" name="autoIncludeFree" value="1"{% if p.auto_include_free %} checked{% endif %}> Auto-include free models (-free) for this connection</label>{% endif %}
       {% if p.plan_options.len() > 0 %}<label class="provider-field"><span>{{ p.plan_label }}</span>
         <select name="plan">
           {% for o in p.plan_options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}

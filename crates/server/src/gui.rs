@@ -2372,6 +2372,7 @@ impl GuiBackend for AppStateBackend {
                         "keyHint": key_hint,
                         "enabled": crate::config_store::connection_enabled(conn),
                         "autoIncludeFree": crate::config_store::connection_auto_include_free(conn),
+                        "opencodeKind": crate::connections::connection_entry_kind(id, conn).tag(),
                     })
                 })
                 .collect()
@@ -3518,10 +3519,11 @@ pub struct ProviderCardView {
     /// Per-connection enabled flag (`duskrouter.connections.<id>.enabled`,
     /// default true). Disabled providers stay listed but serve nothing.
     pub enabled: bool,
-    /// OpenCode Go only: auto-include the connection's `-free` models in the
-    /// grouped catalog (`duskrouter.connections.<id>.autoIncludeFree`).
+    /// OpenCode (Go or Zen): auto-include the connection's `-free` models in
+    /// the grouped catalog (`duskrouter.connections.<id>.autoIncludeFree`).
     pub auto_include_free: bool,
     pub is_go: bool,
+    pub is_opencode: bool,
     pub is_ninfer: bool,
     pub is_openrouter: bool,
     pub is_claude_token: bool,
@@ -6860,7 +6862,8 @@ pub fn build_provider_cards_with_extras(
             };
             let served_evidence = served_by_conn.get(&id).copied().unwrap_or(0) > 0;
             let lower_id = format!("{} {}", id.to_ascii_lowercase(), base_url.to_ascii_lowercase());
-            let is_go = crate::connections::connection_entry_is_go(&id, p);
+            let is_go = crate::connections::provider_json_is_go(&id, p);
+            let is_opencode = crate::connections::provider_json_is_opencode(&id, p);
             let is_ninfer = lower_id.contains("ninfer");
             let is_openrouter = lower_id.contains("openrouter");
             let is_claude_token = kind.eq_ignore_ascii_case("claude-token");
@@ -7067,6 +7070,7 @@ pub fn build_provider_cards_with_extras(
                 enabled,
                 auto_include_free,
                 is_go,
+                is_opencode,
                 is_ninfer,
                 is_openrouter,
                 is_claude_token,
@@ -9886,7 +9890,7 @@ async fn allowance_map_for(backend: &Shared, providers: &[Value]) -> BTreeMap<St
     let mut out = BTreeMap::new();
     for p in providers {
         let id = vstr(p, "id");
-        if crate::connections::connection_entry_is_go(&id, p) {
+        if crate::connections::provider_json_is_go(&id, p) {
             out.insert(id.clone(), backend.allowance(&id).await);
         }
     }
@@ -10131,6 +10135,8 @@ async fn build_wizard_sel(
                 enabled: true,
                 auto_include_free: false,
                 is_go: tile.kind.eq_ignore_ascii_case("opencode-go"),
+                is_opencode: tile.kind.eq_ignore_ascii_case("opencode-go")
+                    || tile.kind.eq_ignore_ascii_case("opencode-zen"),
                 is_ninfer: false,
                 is_openrouter: tile.kind.eq_ignore_ascii_case("openrouter"),
                 is_claude_token: tile.kind.eq_ignore_ascii_case("claude-token"),
@@ -16891,7 +16897,7 @@ async fn providers_update_post(backend: State<Shared>, req: Request<Body>) -> Re
                 if doc["duskrouter"].get("connections").and_then(Value::as_object).is_none() { doc["duskrouter"]["connections"] = json!({}); }
                 let mut changed = false;
                 if let Some(conn) = doc["duskrouter"]["connections"].get_mut(&id) {
-                    if crate::connections::connection_entry_is_go(&id, conn)
+                    if crate::connections::connection_entry_is_opencode(&id, conn)
                         && crate::config_store::connection_auto_include_free(conn) != want
                     {
                         if let Some(obj) = conn.as_object_mut() {
@@ -17041,7 +17047,7 @@ async fn providers_go_share_post(backend: State<Shared>, req: Request<Body>) -> 
     let providers = backend.providers().await;
     let go_count = providers.iter().filter(|p| {
         let id = vstr(p, "id");
-        crate::connections::connection_entry_is_go(&id, p)
+        crate::connections::provider_json_is_go(&id, p)
     }).count();
     let requested = pc.field("shareGoAccounts") == "1";
     let effective = requested && go_count >= 2;
@@ -31540,6 +31546,57 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(read()["duskrouter"]["connections"]["opencode-go"].get("autoIncludeFree").is_none(), "unchecked removes key (default false)");
         assert_eq!(post("custom-x", "custom", true).await.status().as_u16(), 303);
         assert!(read()["duskrouter"]["connections"]["custom-x"].get("autoIncludeFree").is_none(), "non-Go row ignores the toggle");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_auto_include_free_toggle_covers_zen_and_untyped_go() {
+        let (_dir, state) = authed_state();
+        let doc = json!({"version": 1, "duskrouter": {"connections": {
+            "zen-acct": {"type": "opencode-zen", "name": "Zen", "baseUrl": "https://opencode.ai/inference"},
+            "go-ct": {"connectionType": "opencode-go", "name": "Go CT"},
+            "go-plan": {"plan": "go", "name": "Go Plan"},
+            "custom-x": {"type": "custom", "name": "Custom", "baseUrl": "http://127.0.0.1:9"}
+        }}});
+        persist_doc(&state, &doc).map_err(|e| e.message).expect("seed provider config");
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, &csrf);
+        let post = |conn: &str, checked: bool| {
+            let (client, base, cookie, csrf) = (client.clone(), base.clone(), cookie.clone(), csrf.clone());
+            let conn = conn.to_string();
+            async move {
+                let check = if checked { "&autoIncludeFree=1" } else { "" };
+                client.post(format!("{base}/gui/providers/update"))
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(format!("_csrf={csrf}&id={conn}&name=N&auto_include_free_present=1{check}"))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let read = || -> Value { serde_json::from_str(&std::fs::read_to_string(_dir.path().join("config.json")).unwrap()).unwrap() };
+        let page = client.get(format!("{base}/gui/providers")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(
+            page.matches("name=\"autoIncludeFree\"").count(),
+            3,
+            "zen and untyped Go connection cards render the toggle; custom does not"
+        );
+        for conn in ["zen-acct", "go-ct", "go-plan"] {
+            assert_eq!(post(conn, true).await.status().as_u16(), 303, "checked autoIncludeFree saves for {conn}");
+            assert_eq!(read()["duskrouter"]["connections"][conn]["autoIncludeFree"], json!(true), "{conn} autoIncludeFree saved");
+        }
+        let page = client.get(format!("{base}/gui/providers")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(
+            page.matches("name=\"autoIncludeFree\" value=\"1\" checked").count(),
+            3,
+            "saved toggles render checked"
+        );
+        assert_eq!(post("zen-acct", false).await.status().as_u16(), 303);
+        assert!(read()["duskrouter"]["connections"]["zen-acct"].get("autoIncludeFree").is_none(), "unchecked removes zen autoIncludeFree");
+        assert_eq!(post("custom-x", true).await.status().as_u16(), 303);
+        assert!(read()["duskrouter"]["connections"]["custom-x"].get("autoIncludeFree").is_none(), "non-OpenCode row ignores the toggle");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
