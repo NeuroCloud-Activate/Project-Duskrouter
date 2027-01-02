@@ -4553,20 +4553,9 @@ function formatNumThreshold(n) {
       return phoneKeepIndices(cols);
     }
     function hidePhoneExtraCols() {
-      if (isScrollGrid) {
-        cols.forEach(function (col, i) {
-          var th = ths[i];
-          if (th) th.hidden = false;
-          var tb = table.querySelector(":scope > tbody");
-          if (!tb) return;
-          tb.querySelectorAll(":scope > tr").forEach(function (tr) {
-            if (tr.classList && (tr.classList.contains("grid-detail-row") || tr.classList.contains("act-detail"))) return;
-            var td = tr.querySelectorAll(":scope > td")[i];
-            if (td) td.hidden = false;
-          });
-        });
-        return;
-      }
+      // Scroll grids never hide columns (server renders none hidden):
+      // the old branch looped every column x row just to re-show them.
+      if (isScrollGrid) return;
       var phone = phoneNarrow();
       var keep = phoneKeepIdx();
       cols.forEach(function (col, i) {
@@ -4621,11 +4610,19 @@ function formatNumThreshold(n) {
     }
     (function sizeCols() {
       var colEls = table.querySelectorAll(":scope > colgroup col");
+      // Activity is fixed-layout (see #grid-activity in app.css): every
+      // column needs a real width or fixed layout shares equally and
+      // clips. Shares sum to 100%; the template colgroup carries the
+      // same widths so first paint aligns before this runs.
+      var activityWidths = id === "grid-activity"
+        ? ["6%", "4%", "10%", "5%", "5%", "6%", "4%", "6%", "6%", "5%", "8%", "4%", "9%", "8%", "7%", "7%"]
+        : null;
       var vi = 0;
       cols.forEach(function (c, ci) {
         if (c.detail && !isScrollGrid) return;
         var colEl = colEls[vi++];
         if (!colEl) return;
+        if (activityWidths && activityWidths[ci]) colEl.style.width = activityWidths[ci];
         // First column: no pinned width, auto-fit sizes it to content.
         if (ci === 0) {
           colEl.className = (c.label === "Time") ? "grid-col-first grid-col-time" : "grid-col-first";
@@ -4712,6 +4709,17 @@ function formatNumThreshold(n) {
       var visible = applyGridState(all, cols, state);
       var frag = document.createDocumentFragment();
       visible.forEach(function (r) { frag.appendChild(r.el); if (r.detailEl) frag.appendChild(r.detailEl); });
+      if (isScrollGrid || id === "grid-activity") {
+        // Reset BEFORE detaching rows, clearing via the full row list so
+        // an open row filtered out of `visible` also loses its state.
+        all.forEach(function (r) {
+          if (r.el && r.el.classList && r.el.classList.contains("act-row-open")) {
+            r.el.classList.remove("act-row-open");
+            r.el.setAttribute("aria-expanded", "false");
+          }
+        });
+        liveTbody.__actOpenRow = null;
+      }
       Array.prototype.slice.call(tbody.childNodes).forEach(function (n) { if (n !== detailRow) tbody.removeChild(n); });
       tbody.insertBefore(frag, detailRow);
 
@@ -4745,7 +4753,13 @@ function formatNumThreshold(n) {
       renderActiveFilters(visible.length, all.length);
       var panel = wrap && wrap.parentNode ? wrap.parentNode.querySelector(':scope > [data-grid-toolbar][data-grid-for="' + id + '"] [data-grid-filters]') : null;
       var focusBeforeRebuild = gridFocusKeyOf(document.activeElement);
-      populateFilterOptions(table, panel, cols, all);
+      // Activity renders the whole range (10k+ rows): rebuilding every
+      // distinct-value dropdown on every render is O(rows x filter
+      // cols). Build them lazily when Filters opens (listener below);
+      // a restored-open panel still populates here.
+      if (id !== "grid-activity" || !panel || !panel.hidden) {
+        populateFilterOptions(table, panel, cols, all);
+      }
       restoreGridFocus(wrap && wrap.parentNode, focusBeforeRebuild && focusBeforeRebuild.id === id ? focusBeforeRebuild : null);
       syncSortButtons(table, state);
     }
@@ -4991,6 +5005,15 @@ function formatNumThreshold(n) {
       newPanel.hidden = !state.filtersOpen;
       var fbtn = toolbar.querySelector(".grid-filters-btn");
       if (fbtn) fbtn.setAttribute("aria-expanded", state.filtersOpen ? "true" : "false");
+      // Lazy Activity filter options (see render()): build on open.
+      // Registered after buildToolbar's toggle, so panel.hidden is
+      // already updated when this runs.
+      if (id === "grid-activity" && fbtn) {
+        fbtn.addEventListener("click", function () {
+          var pn = toolbar.querySelector("[data-grid-filters]");
+          if (pn && !pn.hidden) populateFilterOptions(table, pn, cols, rowsData());
+        });
+      }
       toolbar.querySelectorAll("[data-grid-filter]").forEach(function (inp) {
         var k = inp.getAttribute("data-grid-col") + ":" + inp.getAttribute("data-grid-filter");
         var typed = state.filters._typed && state.filters._typed[k];
@@ -5128,19 +5151,28 @@ function formatNumThreshold(n) {
 // ids wrap at separators, never mid-word (CSS caps the column at 58vw).
 function addBreakHints(root) {
   if (!root || !root.querySelectorAll) return;
-  root.querySelectorAll("table.grid > tbody > tr > td:first-child, table.grid > tbody > tr > td:nth-child(3), table.grid > tbody > tr > td:nth-child(6)").forEach(function (td) {
-    if (td.querySelector("wbr")) return;
-    var nodes = Array.prototype.slice.call(td.childNodes);
-    nodes.forEach(function (n) {
-      if (n.nodeType !== 3 || !n.nodeValue) return;
-      var parts = n.nodeValue.split(/([\/:\-])/g);
-      if (parts.length < 2) return;
-      var frag = document.createDocumentFragment();
-      parts.forEach(function (p) {
-        if (p) frag.appendChild(document.createTextNode(p));
-        if (p === "/" || p === "-" || p === ":") frag.appendChild(document.createElement("wbr"));
+  // The Activity grid keeps cells nowrap at every width, so a <wbr> hint
+  // never shows there; skipping it avoids rewriting 3 cells per row on
+  // the whole-range page. Other scroll grids keep their hints.
+  var tables = [];
+  if (root.tagName === "TABLE" && root.classList && root.classList.contains("grid")) tables.push(root);
+  else root.querySelectorAll("table.grid").forEach(function (t) { tables.push(t); });
+  tables.forEach(function (t) {
+    if (t.id === "grid-activity") return;
+    t.querySelectorAll(":scope > tbody > tr > td:first-child, :scope > tbody > tr > td:nth-child(3), :scope > tbody > tr > td:nth-child(6)").forEach(function (td) {
+      if (td.querySelector("wbr")) return;
+      var nodes = Array.prototype.slice.call(td.childNodes);
+      nodes.forEach(function (n) {
+        if (n.nodeType !== 3 || !n.nodeValue) return;
+        var parts = n.nodeValue.split(/([\/:\-])/g);
+        if (parts.length < 2) return;
+        var frag = document.createDocumentFragment();
+        parts.forEach(function (p) {
+          if (p) frag.appendChild(document.createTextNode(p));
+          if (p === "/" || p === "-" || p === ":") frag.appendChild(document.createElement("wbr"));
+        });
+        td.replaceChild(frag, n);
       });
-      td.replaceChild(frag, n);
     });
   });
 }
@@ -5189,37 +5221,166 @@ function wireGrids(scope) {
     return null;
   }
   function toggleActDetail(row) {
-    var detail = actDetailForRow(row);
-    if (!detail) return false;
-    detail.hidden = !detail.hidden;
-    var open = !detail.hidden;
-    if (row.setAttribute) row.setAttribute("aria-expanded", open ? "true" : "false");
-    if (row.classList) row.classList.toggle("act-row-open", open);
-    return open;
+    if (!row) return false;
+    var tbody = row.closest ? row.closest("tbody") : null;
+    var href = row.getAttribute ? row.getAttribute("data-group-href") : null;
+    var isGroup = !!(href && href.indexOf("/gui/activity/group?") === 0);
+    if (!isGroup || !tbody) {
+      // Legacy/plain rows: toggle an adjacent server-rendered detail.
+      var detail = actDetailForRow(row);
+      if (!detail) return false;
+      detail.hidden = !detail.hidden;
+      var open = !detail.hidden;
+      if (row.setAttribute) row.setAttribute("aria-expanded", open ? "true" : "false");
+      if (row.classList) row.classList.toggle("act-row-open", open);
+      if (tbody) tbody.__actOpenRow = open ? row : null;
+      return open;
+    }
+    // One reusable detail row per tbody, created lazily on first open.
+    var detailTr = tbody.__actDetailTr || null;
+    var detailTd = tbody.__actDetailTd || null;
+    if (!detailTr || !detailTd) {
+      detailTr = tbody.querySelector(":scope > tr.act-detail");
+      if (!detailTr) {
+        var table = tbody.closest ? tbody.closest("table") : null;
+        var ncols = table ? (table.querySelectorAll(":scope > thead > tr > th").length || 16) : 16;
+        detailTr = document.createElement("tr");
+        detailTr.className = "act-detail";
+        detailTr.hidden = true;
+        detailTd = document.createElement("td");
+        detailTd.className = "act-detail-cell";
+        detailTd.setAttribute("colspan", String(ncols));
+        detailTd.style.whiteSpace = "normal";
+        detailTr.appendChild(detailTd);
+      } else {
+        detailTd = detailTr.querySelector(":scope > td") || detailTr.firstElementChild;
+      }
+      tbody.__actDetailTr = detailTr;
+      tbody.__actDetailTd = detailTd;
+    }
+    function closeSharedRow(r, tr) {
+      r.__actError = false;
+      if (r.classList) r.classList.remove("act-row-open");
+      if (r.setAttribute) r.setAttribute("aria-expanded", "false");
+      if (tbody.__actOpenRow === r) tbody.__actOpenRow = null;
+      if (tr) {
+        tr.hidden = true;
+        if (tr.parentNode) tr.parentNode.removeChild(tr);
+      }
+    }
+    if (tbody.__actOpenRow === row && row.getAttribute && row.getAttribute("aria-expanded") === "true") {
+      if (row.__actError) {
+        // Error state: tapping again retries the fetch instead of closing.
+        row.__actError = false;
+      } else {
+        closeSharedRow(row, detailTr);
+        return false;
+      }
+    }
+    var prev = tbody.__actOpenRow;
+    if (prev && prev !== row) {
+      prev.__actError = false;
+      if (prev.classList) prev.classList.remove("act-row-open");
+      if (prev.setAttribute) prev.setAttribute("aria-expanded", "false");
+    }
+    if (row.classList) row.classList.add("act-row-open");
+    if (row.setAttribute) row.setAttribute("aria-expanded", "true");
+    tbody.__actOpenRow = row;
+    if (row.parentNode) row.parentNode.insertBefore(detailTr, row.nextSibling);
+    detailTr.hidden = false;
+    if (typeof row.__actDetailHtml === "string") {
+      row.__actError = false;
+      detailTd.innerHTML = row.__actDetailHtml;
+      return true;
+    }
+    detailTd.textContent = "Loading requests\u2026";
+    if (row.__actLoading) return true;
+    row.__actLoading = true;
+    var fetchFn = (typeof window !== "undefined" && window.fetch)
+      ? function (u, o) { return window.fetch(u, o); } : null;
+    Promise.resolve()
+      .then(function () {
+        if (!fetchFn) throw new Error("fetch unavailable");
+        return fetchFn(href, { credentials: "same-origin", redirect: "manual", headers: { "Accept": "text/html" } });
+      })
+      .then(function (resp) {
+        if (!resp || !resp.ok) throw new Error("group detail load failed");
+        if (typeof resp.url === "string" && resp.url) {
+          var path;
+          try { path = new URL(resp.url, window.location.href).pathname; }
+          catch (e) { throw new Error("group detail load failed"); }
+          if (path !== "/gui/activity/group") throw new Error("group detail load failed");
+        }
+        return resp.text();
+      })
+      .then(function (html) {
+        row.__actLoading = false;
+        row.__actError = false;
+        row.__actDetailHtml = html;
+        if (row.getAttribute && row.getAttribute("aria-expanded") === "true"
+          && row.nextElementSibling === detailTr) {
+          detailTd.innerHTML = html;
+        }
+      })
+      .catch(function () {
+        // No cache on failure; keep the row open showing the error so
+        // the next tap (see __actError check above) retries the fetch.
+        row.__actLoading = false;
+        row.__actError = true;
+        if (row.getAttribute && row.getAttribute("aria-expanded") === "true"
+          && row.nextElementSibling === detailTr) {
+          detailTd.textContent = "Could not load details. Tap the row again to retry.";
+        }
+      });
+    return true;
   }
   function wireActivityRows(scope) {
     var root = scope || (typeof document !== "undefined" ? document : null);
     if (!root || !root.querySelectorAll) return;
-    root.querySelectorAll("tr.act-detail > td").forEach(function (td) {
-      var table = td.closest ? td.closest("table") : null;
+    // ONE delegated click+keydown pair per tbody (guarded by
+    // data-act-wired on the tbody): attaching listeners to every
+    // tr.act-row cost ~22k listeners on a whole-range Activity page.
+    // Delegation also covers rows swapped in by htmx under the same
+    // tbody; a fresh tbody from a swap gets its own pair.
+    var tbodys = [];
+    if (root.tagName === "TBODY") tbodys.push(root);
+    else if (root.classList && (root.classList.contains("act-row") || root.classList.contains("act-detail"))
+      && root.closest) {
+      var own = root.closest("tbody");
+      if (own) tbodys.push(own);
+    } else {
+      root.querySelectorAll("tbody").forEach(function (tb) { tbodys.push(tb); });
+    }
+    tbodys.forEach(function (tbody) {
+      if (!tbody.querySelector(":scope > tr.act-row")) return;
+      // Column count computed once per table (was once per detail cell).
+      var table = tbody.closest ? tbody.closest("table") : null;
       var n = table ? table.querySelectorAll(":scope > thead > tr > th").length : 0;
-      if (n && td.setAttribute) td.setAttribute("colspan", String(n));
-      // Scroll grids force nowrap cells; detail prose must wrap instead.
-      if (td.style) td.style.whiteSpace = "normal";
-    });
-    root.querySelectorAll("tr.act-row").forEach(function (row) {
-      if (row.getAttribute && row.getAttribute("data-act-wired") === "1") return;
-      if (row.setAttribute) row.setAttribute("data-act-wired", "1");
-      if (row.hasAttribute && !row.hasAttribute("tabindex")) row.setAttribute("tabindex", "0");
-      if (row.hasAttribute && !row.hasAttribute("aria-expanded")) row.setAttribute("aria-expanded", "false");
-      row.addEventListener("click", function (ev) {
+      if (n) {
+        tbody.querySelectorAll(":scope > tr.act-detail > td").forEach(function (td) {
+          if (td.getAttribute && td.getAttribute("colspan") !== String(n) && td.setAttribute) {
+            td.setAttribute("colspan", String(n));
+          }
+          // Scroll grids force nowrap cells; detail prose must wrap instead.
+          if (td.style && td.style.whiteSpace !== "normal") td.style.whiteSpace = "normal";
+        });
+      }
+      if (tbody.getAttribute && tbody.getAttribute("data-act-wired") === "1") return;
+      if (tbody.setAttribute) tbody.setAttribute("data-act-wired", "1");
+      tbody.addEventListener("click", function (ev) {
         var t = ev.target;
         if (t && t.closest && t.closest("a, button, summary, details, input, select, textarea, label")) return;
+        var row = t && t.closest ? t.closest("tr.act-row") : null;
+        if (!row || (row.closest && row.closest("tbody") !== tbody)) return;
+        if (row.hasAttribute && !row.hasAttribute("tabindex")) row.setAttribute("tabindex", "0");
+        if (row.hasAttribute && !row.hasAttribute("aria-expanded")) row.setAttribute("aria-expanded", "false");
         toggleActDetail(row);
       });
-      row.addEventListener("keydown", function (ev) {
+      tbody.addEventListener("keydown", function (ev) {
         if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") return;
-        if (ev.target !== row) return;
+        if (ev.repeat) return;
+        var row = ev.target;
+        if (!row || !row.classList || !row.classList.contains("act-row")) return;
         ev.preventDefault();
         toggleActDetail(row);
       });

@@ -198,7 +198,7 @@ summary.btn-secondary::-webkit-details-marker { display: none; }
 .tile-form .btn-secondary { width: 100%; min-height: var(--touch-min); text-align: left; }
 .model-card { padding: var(--space-3); margin-bottom: var(--space-2); }
 .act-list { display: flex; flex-direction: column; gap: var(--space-1); }
-.act-row { background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); margin: 0; }
+.act-row:not(tr) { background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); margin: 0; }
 .act-row > summary { cursor: pointer; min-height: var(--touch-min); list-style: none; }
 .act-row > summary::-webkit-details-marker { display: none; }
 .act-line1 { display: block; font-size: var(--text-sm); color: var(--text-secondary); line-height: 1.3; overflow-wrap: anywhere; }
@@ -473,6 +473,33 @@ table.grid .grid-detail-row td { white-space: normal; overflow-wrap: anywhere; c
    (max-width 150px, sticky, ellipsis) or text is unreadable
    while the table is scrolled sideways (I3). */
 table.grid .grid-detail-row td:first-child { position: static; overflow: visible; text-overflow: clip; }
+/* Same exclusion for server-rendered Activity detail rows: their only
+   cell is td:first-child and must not inherit sticky/ellipsis. */
+table.grid tr.act-detail > td:first-child { position: static; left: auto; overflow: visible; text-overflow: clip; }
+/* Activity column widths live in the template colgroup (mirrored by
+   sizeCols in app.js); Time is usually the first of these shares. */
+#grid-activity col.grid-col-time { width: 6%; }
+/* Activity (whole range on one page, 10k+ rows): ONE fixed layout.
+   The generic auto/max-content rules above and in enhance.css make
+   the browser measure every column across all rows on every toggle;
+   fixed layout + colgroup widths sizes from the first row only, so
+   headers and cells align by construction. min-width keeps the
+   table wider than the scroll box; shares in the colgroup sum to
+   100% (Time 6% of 125rem ~= 7.5rem). The enhance.css end-of-file
+   copy of this block wins ties against its phone !important rules.
+   The copies differ in one declaration: the ellipsis overflow on
+   th,td lives only here (app.css); enhance.css must not carry it. */
+table#grid-activity { table-layout: fixed !important; width: 100% !important; min-width: 125rem !important; max-width: none !important; }
+table#grid-activity th, table#grid-activity td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table#grid-activity tr.act-detail > td { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; cursor: default; }
+.act-row[data-group-href] { cursor: pointer; }
+.act-group-count { display: inline-block; padding: 0 0.35rem; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.8em; font-weight: 600; white-space: nowrap; }
+table#grid-activity tr.act-detail > td.act-detail-cell { position: static; left: auto; max-width: none; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+table#grid-activity .act-group-head { font-weight: 600; margin-bottom: 0.4rem; }
+table#grid-activity .act-member { padding: 0.35rem 0; border-bottom: 1px solid var(--border-subtle); }
+table#grid-activity .act-member:last-child { border-bottom: 0; }
+table#grid-activity .act-group-head, table#grid-activity .act-member { max-width: min(42rem, 92vw); }
+table#grid-activity tr.act-row-open > td { background: var(--surface-2); }
 .grid-toolbar { max-width: 100%; box-sizing: border-box; }
 .grid-sort-label .sort-by-text { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 /* D5: one-line toolbar (search + Filters + Sort), compact height but

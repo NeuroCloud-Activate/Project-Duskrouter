@@ -14,7 +14,7 @@
 //! (`gui_router` returns `Router<()>` and already attaches CSP and
 //! security headers via `proxy::attach_security_headers`.)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -4886,6 +4886,12 @@ pub struct ActivityRowView {
     pub cooldown_detail: String,
     /// Failover arrow under the model name: first tried -> served.
     pub failover_arrow: String,
+    /// Number of individual requests folded into this summary row
+    /// (1 for a per-request member row).
+    pub count: usize,
+    /// Lazy group-detail URL (`/gui/activity/group?...`); empty for
+    /// per-request member rows.
+    pub group_href: String,
 }
 
 #[derive(Clone)]
@@ -5938,6 +5944,14 @@ pub struct ActivityTemplate {
     pub csv_href: String,
     pub jsonl_href: String,
     pub weight_routers: Vec<WeightRouterView>,
+}
+
+#[derive(Template)]
+#[template(path = "activity_group.html")]
+pub struct ActivityGroupPartial {
+    pub rows: Vec<ActivityRowView>,
+    pub count: usize,
+    pub bucket_label: String,
 }
 
 #[derive(Template)]
@@ -8434,6 +8448,38 @@ pub fn decision_to_activity_view_with_names(
     decision_to_activity_view_with_caller(row, conn_names, &BTreeMap::new())
 }
 
+/// (`tokens_short`, `tokens_label`) for one row or a summed group,
+/// with the exact per-row format rules. `no_tokens` (audio/System One
+/// with no positive counts) yields an em dash / empty label.
+fn activity_token_strings(
+    prompt: Option<i64>,
+    cached: Option<i64>,
+    out_t: Option<i64>,
+    no_tokens: bool,
+) -> (String, String) {
+    let tokens_label = {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(p) = prompt { parts.push(format!("{p} in")); }
+        if let Some(c) = cached { if c > 0 { parts.push(format!("{c} cached")); } }
+        if let Some(o) = out_t { parts.push(format!("{o} out")); }
+        parts.join(" · ")
+    };
+    let fmt_tok = |n: i64| -> String {
+        if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
+    };
+    let tokens_short = match (prompt, out_t) {
+        (Some(p), Some(o)) => format!("{} tok", fmt_tok(p.saturating_add(o))),
+        (Some(p), None) => format!("{} tok", fmt_tok(p)),
+        (None, Some(o)) => format!("{} tok", fmt_tok(o)),
+        (None, None) => "tokens not reported".to_string(),
+    };
+    if no_tokens {
+        ("\u{2014}".to_string(), String::new())
+    } else {
+        (tokens_short, tokens_label)
+    }
+}
+
 pub fn decision_to_activity_view_with_caller(
     row: &Value,
     conn_names: &BTreeMap<String, String>,
@@ -8678,27 +8724,11 @@ pub fn decision_to_activity_view_with_caller(
     let prompt = row.get("prompt_tokens").and_then(Value::as_i64);
     let cached = row.get("cached_tokens").and_then(Value::as_i64);
     let out_t = row.get("completion_tokens").and_then(Value::as_i64);
-    let tokens_label = {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(p) = prompt { parts.push(format!("{p} in")); }
-        if let Some(c) = cached { if c > 0 { parts.push(format!("{c} cached")); } }
-        if let Some(o) = out_t { parts.push(format!("{o} out")); }
-        parts.join(" · ")
-    };
     let est = row.get("est_cost").and_then(Value::as_f64);
     let base = row.get("baseline_cost").and_then(Value::as_f64);
     let savings_label = match (est, base) {
         (Some(a), Some(b)) if a.is_finite() && b.is_finite() => money_opt(Some(b - a)),
         _ => String::new(),
-    };
-    let fmt_tok = |n: i64| -> String {
-        if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) } else { n.to_string() }
-    };
-    let tokens_short = match (prompt, out_t) {
-        (Some(p), Some(o)) => format!("{} tok", fmt_tok(p + o)),
-        (Some(p), None) => format!("{} tok", fmt_tok(p)),
-        (None, Some(o)) => format!("{} tok", fmt_tok(o)),
-        (None, None) => "tokens not reported".to_string(),
     };
     // Audio (transcription/speech) and System One rows carry zero
     // token counts because token usage does not apply; show a dash
@@ -8712,8 +8742,7 @@ pub fn decision_to_activity_view_with_caller(
             || matches!(tier.as_str(), "transcription" | "speech" | "systemone")
     };
     let no_tokens = is_no_token_row && prompt.unwrap_or(0) <= 0 && out_t.unwrap_or(0) <= 0;
-    let tokens_short = if no_tokens { "\u{2014}".to_string() } else { tokens_short };
-    let tokens_label = if no_tokens { String::new() } else { tokens_label };
+    let (tokens_short, tokens_label) = activity_token_strings(prompt, cached, out_t, no_tokens);
     let list_label = match est.filter(|x| x.is_finite()) {
         Some(v) => money_opt(Some(v)),
         None => "\u{2014}".to_string(),
@@ -8795,6 +8824,8 @@ pub fn decision_to_activity_view_with_caller(
         cooling: false,
         cooldown_detail: String::new(),
         failover_arrow: attempts_failover_arrow(&attempts_raw, &model_only),
+        count: 1,
+        group_href: String::new(),
     }
 }
 
@@ -18391,6 +18422,46 @@ fn decision_ts_in_range(row: &Value, from_ms: Option<i64>, to_ms: Option<i64>) -
     true
 }
 
+/// 15-minute epoch-aligned Activity group buckets.
+const ACTIVITY_GROUP_MS: i64 = 15 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ActivityGroupKey {
+    b: i64,
+    model: String,
+    conn: String,
+    tier: String,
+    status: String,
+    router: String,
+    key_id: String,
+    direct: bool,
+    shadow: bool,
+}
+
+fn activity_key_id(row: &Value) -> String {
+    row.get("key_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| row.get("key_id").and_then(Value::as_i64).map(|n| n.to_string()))
+        .unwrap_or_default()
+}
+
+fn activity_group_key(row: &Value) -> ActivityGroupKey {
+    let ts = row.get("ts_ms").and_then(Value::as_i64).unwrap_or(0);
+    let direct = row_is_direct(row);
+    ActivityGroupKey {
+        b: ts.div_euclid(ACTIVITY_GROUP_MS) * ACTIVITY_GROUP_MS,
+        model: vstr(row, "model"),
+        conn: vstr(row, "conn"),
+        tier: vstr(row, "tier"),
+        status: vstr(row, "status"),
+        router: vstr(row, "router"),
+        key_id: activity_key_id(row),
+        direct,
+        shadow: row.get("is_shadow").and_then(Value::as_bool).unwrap_or(false) && !direct,
+    }
+}
+
 async fn build_activity(
     backend: &Shared,
     headers: &HeaderMap,
@@ -18493,17 +18564,112 @@ async fn build_activity(
         if id.is_empty() { None } else { Some((id, name)) }
     }).collect();
     let cooldowns = backend.cooldown_snapshot().await;
-    let shown: Vec<ActivityRowView> = matched
+    // Fold the page slice into 15-minute groups (first-seen order;
+    // `matched` is newest-first, so newest groups come first). Only
+    // the summary rows render; member details load on demand from
+    // `/gui/activity/group`. `matched` itself stays per-request for
+    // the CSV/JSONL exports. Groups are folded from the page slice
+    // (`skip(offset).take(limit)`): the default UI sends `limit=all`
+    // so each group equals the whole bucket, while explicit numeric
+    // `limit`/`offset` (legacy paging) can show a slice partial count
+    // while `/gui/activity/group` returns every bucket member in range.
+    let page_rows: Vec<&Value> = matched.iter().skip(offset).take(limit).collect();
+    let mut group_index: HashMap<ActivityGroupKey, usize> = HashMap::new();
+    let mut groups: Vec<(ActivityGroupKey, Vec<&Value>)> = Vec::new();
+    for r in &page_rows {
+        let k = activity_group_key(r);
+        match group_index.get(&k) {
+            Some(&i) => groups[i].1.push(r),
+            None => {
+                group_index.insert(k.clone(), groups.len());
+                groups.push((k, vec![r]));
+            }
+        }
+    }
+    let shown: Vec<ActivityRowView> = groups
         .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|r| {
-            let mut v = decision_to_activity_view_with_caller(r, &conn_names, &caller_names);
-            let notes = activity_row_cooling_notes(r, &cooldowns);
+        .map(|(key, members)| {
+            let mut v = decision_to_activity_view_with_caller(members[0], &conn_names, &caller_names);
+            let notes = activity_row_cooling_notes(members[0], &cooldowns);
             if !notes.is_empty() {
                 v.cooling = true;
                 v.cooldown_detail = notes.join("; ");
             }
+            v.count = members.len();
+            v.short_time = activity_time_label(key.b);
+            v.time = est_label(key.b);
+            let mut p_sum: i64 = 0;
+            let mut has_p = false;
+            let mut o_sum: i64 = 0;
+            let mut has_o = false;
+            let mut c_sum: i64 = 0;
+            let mut has_c = false;
+            let mut list_sum = 0.0f64;
+            let mut has_list = false;
+            let mut actual_sum = 0.0f64;
+            let mut has_actual = false;
+            let mut saved_sum = 0.0f64;
+            let mut has_saved = false;
+            let mut any_est_mark = false;
+            let mut overhead_sum = 0.0f64;
+            let mut overhead_n = 0usize;
+            let mut ttft_sum = 0.0f64;
+            let mut ttft_n = 0usize;
+            for m in members.iter() {
+                if let Some(x) = m.get("prompt_tokens").and_then(Value::as_i64) { has_p = true; p_sum = p_sum.saturating_add(x); }
+                if let Some(x) = m.get("completion_tokens").and_then(Value::as_i64) { has_o = true; o_sum = o_sum.saturating_add(x); }
+                if let Some(x) = m.get("cached_tokens").and_then(Value::as_i64) { has_c = true; c_sum = c_sum.saturating_add(x); }
+                let est = m.get("est_cost").and_then(Value::as_f64).filter(|x| x.is_finite());
+                let actual = m.get("actual_cost").and_then(Value::as_f64).filter(|x| x.is_finite());
+                if let Some(x) = est { has_list = true; list_sum += x; }
+                if let Some(x) = actual { has_actual = true; actual_sum += x; }
+                if let (Some(e), Some(a)) = (est, actual) { has_saved = true; saved_sum += e - a; }
+                if actual.is_some() && m.get("actual_basis").and_then(Value::as_str).unwrap_or("") == "go" { any_est_mark = true; }
+                if let Some(x) = m.get("overhead_ms").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+                    overhead_sum += x;
+                    overhead_n += 1;
+                }
+                if let Some(x) = m.get("ttft_ms").and_then(Value::as_f64)
+                    .or_else(|| m.get("ttft_ms").and_then(Value::as_i64).map(|x| x as f64))
+                    .filter(|x| x.is_finite())
+                {
+                    ttft_sum += x;
+                    ttft_n += 1;
+                }
+            }
+            let no_tokens = (key.router == "audio" || key.router == "systemone"
+                || matches!(key.tier.as_str(), "transcription" | "speech" | "systemone"))
+                && p_sum <= 0 && o_sum <= 0;
+            let (tokens_short, tokens_label) = activity_token_strings(
+                has_p.then_some(p_sum),
+                has_c.then_some(c_sum),
+                has_o.then_some(o_sum),
+                no_tokens,
+            );
+            v.tokens_short = tokens_short;
+            v.tokens_label = tokens_label;
+            v.list_label = money_opt(has_list.then_some(list_sum));
+            v.actual_label = money_opt(has_actual.then_some(actual_sum));
+            v.actual_est_mark = any_est_mark;
+            v.saved_label = if has_saved { money_opt(Some(saved_sum)) } else { String::new() };
+            let overhead_avg = (overhead_n > 0).then(|| overhead_sum / overhead_n as f64);
+            v.overhead_ms = overhead_avg;
+            v.overhead_label = ms_opt(overhead_avg);
+            if ttft_n > 0 {
+                v.ttft_label = ms_opt(Some(ttft_sum / ttft_n as f64));
+            }
+            v.group_href = format!(
+                "/gui/activity/group?{qs}&b={}&gm={}&gc={}&gt={}&gs={}&gr={}&gk={}&gd={}&gh={}",
+                key.b,
+                url_encode(&key.model),
+                url_encode(&key.conn),
+                url_encode(&key.tier),
+                url_encode(&key.status),
+                url_encode(&key.router),
+                url_encode(&key.key_id),
+                if key.direct { 1 } else { 0 },
+                if key.shadow { 1 } else { 0 }
+            );
             v
         })
         .collect();
@@ -18658,6 +18824,97 @@ async fn activity_weights_partial(backend: State<Shared>, req: Request<Body>) ->
         }
     };
     render_html_string(&html, StatusCode::OK)
+}
+
+/// On-demand member detail for one 15-minute Activity group row:
+/// the individual requests folded into that summary, newest first.
+async fn activity_group_partial(backend: State<Shared>, req: Request<Body>) -> Response {
+    let auth = auth_info(&backend, req.headers()).await;
+    if let Some(r) = guard_page(auth.auth_enabled, auth.authed, req.uri()) {
+        return r;
+    }
+    let q = parse_query_pairs(req.uri().query());
+    let g = |k: &str, d: &str| query_get(&q, k).unwrap_or(d).to_string();
+    let Some(b) = query_get(&q, "b").and_then(|s| s.trim().parse::<i64>().ok()) else {
+        return gui_error(StatusCode::BAD_REQUEST, "bad group bucket");
+    };
+    let Some(b_end_excl) = b.checked_add(ACTIVITY_GROUP_MS) else {
+        return gui_error(StatusCode::BAD_REQUEST, "bad group bucket");
+    };
+    let f_tier = g("tier", "all");
+    let f_router = g("router", "all");
+    let f_result = g("result", "all");
+    let f_q = g("q", "");
+    let (page_from_ms, page_to_ms, _) = activity_range_bounds(
+        &g("range", "24h"), &g("from", ""), &g("to", ""), crate::keys::now_ms(),
+    );
+    let sql_from = Some(page_from_ms.map_or(b, |p| p.max(b)));
+    let sql_to = Some(page_to_ms.map_or(b_end_excl - 1, |p| p.min(b_end_excl - 1)));
+    let want_key = ActivityGroupKey {
+        b,
+        model: g("gm", ""),
+        conn: g("gc", ""),
+        tier: g("gt", ""),
+        status: g("gs", ""),
+        router: g("gr", ""),
+        key_id: g("gk", ""),
+        direct: g("gd", "") == "1",
+        shadow: g("gh", "") == "1",
+    };
+    let mut matched: Vec<Value> = Vec::new();
+    let mut cursor: Option<(i64, i64)> = None;
+    for _ in 0..20 {
+        let filter = crate::store::DecisionFilter {
+            router: (f_router != "all" && !f_router.is_empty()).then(|| f_router.to_string()),
+            tier: (f_tier != "all" && !f_tier.is_empty()).then(|| f_tier.to_ascii_uppercase()),
+            status: activity_status_filter(&f_result),
+            from_ms: sql_from,
+            to_ms: sql_to,
+            cursor,
+            ascending: false,
+            limit: 5000,
+            ..Default::default()
+        };
+        let (page, next) = backend.decisions_query_page(&filter).await;
+        let n = page.len();
+        for r in page {
+            if decision_matches(&r, &f_tier, &f_router, &f_result, &f_q)
+                && decision_ts_in_range(&r, page_from_ms, page_to_ms)
+                && activity_group_key(&r) == want_key
+            {
+                matched.push(r);
+            }
+        }
+        cursor = next;
+        if n < 5000 || cursor.is_none() {
+            break;
+        }
+    }
+    matched.sort_by_key(|r| std::cmp::Reverse(r.get("ts_ms").and_then(Value::as_i64).unwrap_or(0)));
+    let config = backend.config().await;
+    let conn_names = conn_display_names_from_config(Some(&config));
+    let caller_names: BTreeMap<String, String> = backend.keys_json().await.iter().filter_map(|k| {
+        let id = vstr(k, "id");
+        let name = vstr(k, "name");
+        if id.is_empty() { None } else { Some((id, name)) }
+    }).collect();
+    let cooldowns = backend.cooldown_snapshot().await;
+    let rows: Vec<ActivityRowView> = matched.iter().map(|r| {
+        let mut v = decision_to_activity_view_with_caller(r, &conn_names, &caller_names);
+        let notes = activity_row_cooling_notes(r, &cooldowns);
+        if !notes.is_empty() {
+            v.cooling = true;
+            v.cooldown_detail = notes.join("; ");
+        }
+        v
+    }).collect();
+    let count = rows.len();
+    let tpl = ActivityGroupPartial {
+        rows,
+        count,
+        bucket_label: format!("{} \u{2013} {}", est_label(b), est_label(b_end_excl)),
+    };
+    render_html(&tpl, StatusCode::OK)
 }
 
 /// 60s poll target for the Routers "Load by model group" card: renders
@@ -20870,6 +21127,7 @@ pub fn gui_router_with_backend(backend: Arc<dyn GuiBackend>) -> Router {
         .route("/gui/catalog/options", get(catalog_options_get))
         .route("/gui/activity", get(activity_get))
         .route("/gui/activity/weights", get(activity_weights_partial))
+        .route("/gui/activity/group", get(activity_group_partial))
         .route("/gui/routers/weights", get(routers_weights_partial))
         .route("/gui/activity/export.csv", get(activity_export_csv))
         .route("/gui/activity/export.jsonl", get(activity_export_jsonl))
@@ -24877,7 +25135,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(resp.status().as_u16(), 401, "signed-out POST must stay 401");
         assert!(!resp.headers().contains_key("hx-redirect"), "non-htmx POST must not HX-Redirect");
         // Partial/data GETs stay 401 (also with HX-Request handled separately).
-        for page in ["/gui/savings/partial", "/gui/activity/weights", "/gui/activity/export.csv", "/gui/catalog/options"] {
+        for page in ["/gui/savings/partial", "/gui/activity/weights", "/gui/activity/export.csv", "/gui/activity/group?b=0&range=all", "/gui/catalog/options"] {
             let resp = cli.get(format!("{base}{page}")).send().await.unwrap();
             assert_eq!(resp.status().as_u16(), 401, "{page} signed-out GET must stay 401, got {}", resp.status());
             assert_eq!(loc(&resp), "", "{page} must not redirect");
@@ -29803,7 +30061,9 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(choice_only.judge_summary.contains("SIMPLE"), "choice kept: {}", choice_only.judge_summary);
         // Template contract: short text in cell, full note on hover/tap.
         let tpl = include_str!("../templates/activity.html");
-        assert!(tpl.contains("row.judge_summary"), "judge cell renders judge_summary");
+        let group_tpl = include_str!("../templates/activity_group.html");
+        assert!(tpl.contains("row.routing_summary"), "judge cell renders routing_summary");
+        assert!(group_tpl.contains("row.judge_summary"), "group detail renders judge_summary");
         assert!(tpl.contains("data-detail-text=\"{{ row.prob_note }}\""), "full judge note carried for tap detail");
     }
 
@@ -33255,6 +33515,321 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(!html.contains("Show more"), "no Show more link on the whole-range page");
     }
 
+    fn activity_group_href_for(html: &str, model: &str) -> String {
+        let mut search = 0usize;
+        while let Some(rel) = html[search..].find("data-group-href=\"") {
+            let start = search + rel + "data-group-href=\"".len();
+            let end = html[start..].find('"').expect("href closes") + start;
+            let href = html[start..end].replace("&#38;", "&").replace("&amp;", "&");
+            let tr_start = html[..start].rfind("<tr").expect("row tag");
+            let next_tr = html[end..].find("<tr").map(|i| end + i).unwrap_or(html.len());
+            if html[tr_start..next_tr].contains(model) {
+                return href;
+            }
+            search = end;
+        }
+        panic!("no group href for {model}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_groups_collapse_repeated_requests_in_bucket() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let base_ts = (crate::keys::now_ms() / 900_000) * 900_000 - 3_600_000;
+        for i in 0..30 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: base_ts + i * 10_000,
+                request_id: format!("grp-a-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("group-model-a".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                key_id: Some("key-g1".to_string()),
+                prompt_tokens: Some(1000),
+                completion_tokens: Some(200),
+                est_cost: Some(0.01),
+                actual_cost: Some(0.004),
+                actual_basis: Some("api".to_string()),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        for i in 0..5 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: base_ts + i * 10_000,
+                request_id: format!("grp-b-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("group-model-b".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                key_id: Some("key-g1".to_string()),
+                prompt_tokens: Some(1000),
+                completion_tokens: Some(200),
+                est_cost: Some(0.01),
+                actual_cost: Some(0.004),
+                actual_basis: Some("api".to_string()),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(html.matches("<tr class=\"act-row\"").count(), 2, "30+5 rows collapse to 2 group rows");
+        assert!(html.contains("\u{d7}30"), "group-a shows x30 badge");
+        assert!(html.contains("group-model-a") && html.contains("group-model-b"), "both models present");
+        assert!(html.contains("36.0k tok"), "group tokens sum 30*1200");
+        assert!(html.contains(&money_opt(Some(0.3))), "group list cost sums to 0.30");
+        assert!(html.contains(&money_opt(Some(30.0 * 0.004))), "group actual cost sums to 30*0.004");
+        assert!(html.contains(&money_opt(Some(30.0 * 0.006))), "group saved sums to 30*(0.01-0.004)");
+        assert!(!html.contains("<tr class=\"act-detail\""), "no server detail rows initially");
+        let href = activity_group_href_for(&html, "group-model-a");
+        let resp = client.get(format!("{base}{href}")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "group partial ok for href {href}");
+        let body = resp.text().await.unwrap();
+        assert_eq!(body.matches("class=\"act-member\"").count(), 30, "partial has 30 members");
+        let member = decision_to_activity_view(&json!({
+            "ts_ms": base_ts, "tier": "SIMPLE", "model": "group-model-a", "conn": "opencode-go",
+            "router": "auto", "status": "ok", "cause": "route",
+            "prompt_tokens": 1000, "completion_tokens": 200, "est_cost": 0.01,
+            "actual_cost": 0.004, "actual_basis": "api", "attempts_json": "[]"
+        }));
+        assert!(body.contains(&member.tokens_label), "member tokens_label {} in fragment", member.tokens_label);
+        let csv = client.get(format!("{base}/gui/activity/export.csv?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(csv.matches("group-model-a").count(), 30, "CSV export stays ungrouped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_groups_split_by_bucket_model_and_status() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let b = (crate::keys::now_ms() / 900_000) * 900_000 - 3_600_000;
+        let seed = |store: &crate::store::Store, prefix: &str, ts: i64, status: &str| {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: ts,
+                request_id: format!("{prefix}-{ts}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("split-model".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: status.to_string(),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        };
+        for i in 0..3 { seed(&store, "split-ok", b + i * 1000, "ok"); }
+        for i in 0..2 { seed(&store, "split-next", b + 900_000 + i * 1000, "ok"); }
+        for i in 0..2 { seed(&store, "split-err", b + 3000 + i * 1000, "error"); }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(html.matches("<tr class=\"act-row\"").count(), 3, "bucket and status split groups");
+        assert_eq!(html.matches("\u{d7}3").count(), 1, "one x3 group");
+        assert_eq!(html.matches("\u{d7}2").count(), 2, "two x2 groups");
+        assert!(html.contains("Succeeded") && html.contains("Failed"), "status split visible");
+        assert!(!html.contains("Show more") && !html.contains("show_more"), "no Show more");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_group_partial_respects_range_and_group_key() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let b = (crate::keys::now_ms() / 900_000) * 900_000 - 172_800_000;
+        for i in 0..2 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: b + i * 1000,
+                request_id: format!("resp-a-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("respect-a".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                prompt_tokens: Some(1111),
+                completion_tokens: Some(222),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        for i in 0..2 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: b + i * 1000,
+                request_id: format!("resp-b-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("respect-b".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("failover".to_string()),
+                status: "ok".to_string(),
+                prompt_tokens: Some(3333),
+                completion_tokens: Some(444),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        let href_a = activity_group_href_for(&html, "respect-a");
+        let href_b = activity_group_href_for(&html, "respect-b");
+        let body_a = client.get(format!("{base}{href_a}")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(body_a.contains("1111 in"), "group A has its own tokens");
+        assert!(!body_a.contains("3333 in"), "group A excludes group B tokens");
+        let body_b = client.get(format!("{base}{href_b}")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(body_b.contains("3333 in"), "group B has its own tokens");
+        assert!(!body_b.contains("1111 in"), "group B excludes group A tokens");
+        // Same bucket href narrowed to 24h: bucket is ~2 days old, so no members.
+        let narrowed = href_a.replace("range=all", "range=24h");
+        let narrowed_body = client.get(format!("{base}{narrowed}")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(!narrowed_body.contains("class=\"act-member\""), "range clamp excludes old bucket members");
+        let bad = client.get(format!("{base}/gui/activity/group?b=abc&range=all"))
+            .header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(bad.status().as_u16(), 400, "bad bucket is 400");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_group_partial_rejects_overflowing_bucket() {
+        let (_dir, state) = authed_state();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let bad = client.get(format!("{base}/gui/activity/group?b=9223372036854775807&range=all"))
+            .header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(bad.status().as_u16(), 400, "overflowing bucket is 400, got {}", bad.status());
+        let bad2 = client.get(format!("{base}/gui/activity/group?b=abc&range=all"))
+            .header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(bad2.status().as_u16(), 400, "non-numeric bucket is 400");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_paging_limit_pins_group_slice_vs_full_detail() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let b = (crate::keys::now_ms() / 900_000) * 900_000 - 3_600_000;
+        for i in 0..4 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: b + i * 1000,
+                request_id: format!("paging-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("paging-model".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                key_id: Some("key-g1".to_string()),
+                prompt_tokens: Some(100),
+                completion_tokens: Some(10),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all&limit=2&offset=0"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(html.matches("<tr class=\"act-row\"").count(), 1, "limit=2 folds 2 page rows into 1 group");
+        assert!(html.contains("\u{d7}2"), "page-slice group badge is x2");
+        let href = activity_group_href_for(&html, "paging-model");
+        let resp = client.get(format!("{base}{href}")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "group partial ok");
+        let body = resp.text().await.unwrap();
+        assert_eq!(body.matches("class=\"act-member\"").count(), 4, "detail returns every bucket member");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_group_roundtrip_special_chars() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let b = (crate::keys::now_ms() / 900_000) * 900_000 - 3_600_000;
+        for i in 0..2 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: b + i * 1000,
+                request_id: format!("special-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("org/mo:del+\u{e9}".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                key_id: Some("key-g1".to_string()),
+                prompt_tokens: Some(100),
+                completion_tokens: Some(10),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        let href = activity_group_href_for(&html, "org/mo:del+\u{e9}");
+        let resp = client.get(format!("{base}{href}")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "special-char group partial ok for href {href}");
+        let body = resp.text().await.unwrap();
+        assert_eq!(body.matches("class=\"act-member\"").count(), 2, "round-trip returns both members");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_groups_no_est_mark_without_actual_cost() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let b = (crate::keys::now_ms() / 900_000) * 900_000 - 3_600_000;
+        for i in 0..2 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: b + i * 1000,
+                request_id: format!("noactual-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("no-actual-model".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                key_id: Some("key-g1".to_string()),
+                prompt_tokens: Some(100),
+                completion_tokens: Some(10),
+                est_cost: Some(0.01),
+                actual_cost: None,
+                actual_basis: Some("go".to_string()),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("\u{d7}2"), "no-actual group badge x2");
+        assert!(!html.contains("est-mark"), "go basis without actual_cost sets no est-mark, got page with est-mark");
+    }
+
     // A6: duplicate router key create must not wipe the existing
     // router; a fresh key still creates.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -33960,15 +34535,18 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let disc = &html[disc_start..disc_end];
         assert!(!disc.contains("<select name=\"range\""), "range select moved out of the disclosure");
         assert!(disc.contains("export.csv") && disc.contains("export.jsonl"), "exports stay in the disclosure");
-        // Compact row toggles a following hidden detail row with full values.
-        let row_pos = html.find("act-row").expect("compact row present");
+        // Group row carries a lazy detail href; the initial page renders
+        // no hidden detail rows, and member details load on demand.
+        let row_pos = html.find("<tr class=\"act-row\"").expect("compact row present");
         assert!(html[row_pos..].contains("aria-expanded=\"false\""), "row carries aria-expanded");
-        let detail_rel = html[row_pos..].find("<tr class=\"act-detail\"").expect("detail row after compact row");
-        let detail_start = row_pos + detail_rel;
-        assert!(detail_start > row_pos, "detail row follows its compact row");
-        let detail_end = detail_start + html[detail_start..].find("</tr>").expect("detail row closes");
-        let detail = &html[detail_start..detail_end];
-        assert!(detail.starts_with("<tr class=\"act-detail\" hidden"), "detail row hidden by default: {detail:.120}");
+        assert!(html[row_pos..].contains("data-group-href=\""), "row carries lazy group href");
+        assert!(!html.contains("\u{d7}1"), "single-member group shows no count badge");
+        assert!(!html.contains("<tr class=\"act-detail\""), "initial page renders no hidden detail rows");
+        let href = activity_group_href_for(&html, "muse-ember-1.1");
+        let resp = client.get(format!("{base}{href}")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "group partial renders");
+        let detail = resp.text().await.unwrap();
+        assert!(detail.contains("act-member"), "group partial renders member detail");
         for needle in [&expected.status_word, &expected.provider_label, &expected.list_label,
                        &expected.actual_label, &expected.saved_label, &expected.tokens_label,
                        &expected.why, &expected.prob_note, &expected.rule_label,
@@ -33978,6 +34556,13 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
                 assert!(detail.contains(needle.as_str()) || detail.contains(&escaped),
                     "detail row carries {needle:?}");
             }
+        }
+        // Judge item shows prob_note when present, else judge_summary
+        // (same elif as the old detail row), so only the else-branch
+        // needle is separately assertable.
+        if expected.prob_note.is_empty() && !expected.judge_summary.is_empty()
+            && !expected.judge_summary.contains(['<', '>', '&', '"']) {
+            assert!(detail.contains(expected.judge_summary.as_str()), "detail carries judge_summary");
         }
         let js = include_str!("../assets/app.js");
         assert!(js.contains("wireActivityRows"), "app.js wires act-row toggling");

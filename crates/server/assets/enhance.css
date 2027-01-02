@@ -1001,3 +1001,24 @@ details.row-card > summary:has(.tier-model-list) { flex-direction: column; align
   #grid-decision td:first-child .decision-model-cell { display: flex; flex-wrap: wrap; }
 }
 .app-shell.frame-390 #grid-decision td:first-child .decision-model-cell { display: flex; flex-wrap: wrap; }
+
+/* Activity whole-range grid: resolve the auto/fixed cascade for this
+   table only (generic grids keep auto above). ID specificity +
+   !important + end-of-file order beats the phone/scroll !important
+   blocks earlier in this file. The app.css copy matches this block
+   except the ellipsis overflow on th,td, which lives only in app.css;
+   this file must not carry that declaration.
+   Column widths come from the template colgroup (sizeCols mirrors
+   them): fixed layout never measures all rows, so toggles/scrolls
+   stay cheap and header/cell widths cannot drift apart. */
+table#grid-activity { table-layout: fixed !important; width: 100% !important; min-width: 125rem !important; max-width: none !important; }
+table#grid-activity th, table#grid-activity td { overflow: hidden; white-space: nowrap; }
+table#grid-activity tr.act-detail > td { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; cursor: default; }
+.act-row[data-group-href] { cursor: pointer; }
+.act-group-count { display: inline-block; padding: 0 0.35rem; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.8em; font-weight: 600; white-space: nowrap; }
+table#grid-activity tr.act-detail > td.act-detail-cell { position: static; left: auto; max-width: none; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+table#grid-activity .act-group-head { font-weight: 600; margin-bottom: 0.4rem; }
+table#grid-activity .act-member { padding: 0.35rem 0; border-bottom: 1px solid var(--border-subtle); }
+table#grid-activity .act-member:last-child { border-bottom: 0; }
+table#grid-activity .act-group-head, table#grid-activity .act-member { max-width: min(42rem, 92vw); }
+table#grid-activity tr.act-row-open > td { background: var(--surface-2); }

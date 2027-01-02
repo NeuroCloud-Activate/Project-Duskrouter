@@ -5,6 +5,7 @@
 //! export links in one closed "All history and export" section.
 
 const ACT: &str = include_str!("../templates/activity.html");
+const ACT_GROUP: &str = include_str!("../templates/activity_group.html");
 
 /// The slice of the template that is the grid table itself.
 fn grid_slice() -> &'static str {
@@ -53,7 +54,7 @@ fn detail_headings_present() {
     // the cell for hover/tap and in the expanded detail row.
     assert!(grid.contains("row.routing_summary"), "merged routing summary rendered");
     assert!(grid.contains("row.prob_note"), "prob_note judge detail rendered");
-    assert!(grid.contains("row.judge_summary"), "short judge_summary in detail row");
+    assert!(ACT_GROUP.contains("row.judge_summary"), "short judge_summary in group detail fragment");
     assert!(grid.contains("data-detail-text"), "full judge detail carried for hover/tap");
     assert!(grid.contains(">Routing<"), "merged routing heading present");
     assert!(!grid.contains(">Judge<"), "separate Judge heading gone");
@@ -88,12 +89,21 @@ fn caller_column_after_time_wired() {
 
 #[test]
 fn why_and_tokens_detail_wired_provider_not_duplicated() {
-    assert!(ACT.contains("row.why"), "Why detail uses row.why");
+    assert!(ACT_GROUP.contains("row.why"), "Why detail uses row.why");
     assert!(ACT.contains("row.tokens_label"), "Tokens in/out detail wired");
     assert!(
         !ACT.contains("act-provider"),
         "provider span removed from Model cell (Provider column has it)"
     );
+}
+
+#[test]
+fn group_rows_carry_lazy_detail_href_and_no_server_detail_rows() {
+    assert!(ACT.contains("data-group-href"), "group rows carry lazy detail href");
+    assert!(ACT.contains("row.count"), "group rows render count badge");
+    assert!(ACT.contains("row.count > 1"), "count badge only for multi-member groups");
+    assert!(!grid_slice().contains("act-detail"), "grid slice has no server detail rows");
+    assert!(!grid_slice().contains("colspan"), "grid slice has no colspan");
 }
 
 #[test]
