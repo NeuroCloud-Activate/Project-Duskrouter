@@ -187,6 +187,41 @@ fn screening_defaults_match_gold_v3_calibration() {
 }
 
 #[test]
+fn screening_language_agnostic_fallback_and_english_calibration() {
+    let cfg = repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let p = duskrouter_server::repair::parse_profile(&cfg);
+    let screen = |s: &str| duskrouter_server::repair::screen_tier(s, &p);
+
+    // CJK (no whitespace word boundaries): short plain -> simple,
+    // long -> complex, without miscounting the whole line as 1 word.
+    assert_eq!(screen("明天上午十点开会"), "simple");
+    let long_cjk = "今晚的部署窗口需要重新确认数据库迁移的顺序因为账单服务还在读取旧的字段并且所有分表都要在切换之前完成校验";
+    assert_eq!(screen(long_cjk), "complex");
+    // Japanese kana + kanji short dictation stays simple.
+    assert_eq!(screen("あしたの会議は十時からです"), "simple");
+
+    // Non-English space-separated scripts: short clean -> simple.
+    assert_eq!(screen("reserva la habitación para mañana"), "simple");
+    // Near-immediate repetition (dictation self-correction) -> complex.
+    assert_eq!(screen("vamos a la reunión, vamos a la reunión de las tres"), "complex");
+    // Non-English self-correction discourse markers escalate even
+    // without tight word repetition (local model kept both options
+    // live on "o sea", "also ich meine" and "то есть").
+    assert_eq!(screen("la cita es el lunes o sea el martes a las diez"), "complex");
+    assert_eq!(screen("die Rechnung ist falsch, also ich meine die Rechnung fuer Maerz ist falsch"), "complex");
+    assert_eq!(screen("мы встретимся в понедельник, то есть во вторник в три часа"), "complex");
+    // Number-heavy non-English -> complex.
+    assert_eq!(screen("puertos 8080 9090 7070 hoy"), "complex");
+    // Dense filler punctuation -> complex.
+    assert_eq!(screen("eh, ah, eh... bueno, no, eh... otra vez, eh"), "complex");
+
+    // English remains GoldSet v3 calibrated: a short marker-free filler
+    // dictation stays simple, while calibrated markers escalate.
+    assert_eq!(screen("um hello world"), "simple");
+    assert_eq!(screen("send it to dan sorry dan before lunch"), "complex");
+}
+
+#[test]
 fn repair_profile_validation() {
     let ok = json!({"duskrouter": {"repair": {
         "tiers": [{"name": "simple", "models": ["local/fast-repair"]}],
@@ -350,6 +385,10 @@ async fn text_repair_end_to_end_simple_tier_and_no_thinking() {
         resp.headers().get("x-duskrouter-model").unwrap(),
         "local/fast-repair"
     );
+    assert_eq!(
+        resp.headers().get("x-duskrouter-repair-tier").unwrap(),
+        "simple"
+    );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["object"], json!("chat.completion"), "{body}");
     assert_eq!(body["model"], json!("dictation-repair"), "{body}");
@@ -404,6 +443,10 @@ async fn text_repair_complex_text_uses_complex_tier_and_messages_shape() {
     assert_eq!(
         resp.headers().get("x-duskrouter-model").unwrap(),
         "cloud/big-repair"
+    );
+    assert_eq!(
+        resp.headers().get("x-duskrouter-repair-tier").unwrap(),
+        "complex"
     );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(

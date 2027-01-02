@@ -184,23 +184,73 @@ pub fn parse_profile(config: &Value) -> RepairProfile {
     }
 }
 
-/// Screen dictated text into a tier name using local heuristics only:
-/// simple when the text is short (<= simpleMaxWords, with the
-/// tie-margin zone above it still simple), carries no self-correction
-/// markers, and is not number-heavy; complex otherwise.
+/// Screen dictated text into a tier name using local heuristics only
+/// (no JEV, no extra model call). English uses the GoldSet v3-calibrated
+/// word limit, tie margin, self-correction markers and digit density.
+/// Other languages fall back to script-aware length, digit density and
+/// language-independent repair signals (near-immediate repeats, filler
+/// interjections, dense punctuation) — coarser, but script-agnostic.
 pub fn screen_tier(text: &str, profile: &RepairProfile) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     let lower = text.to_lowercase();
-    let marker = ["sorry", "i mean", "actually", "no,"]
-        .iter()
-        .any(|m| lower.contains(m));
+    let cjk = cjk_dominant(text);
+    // CJK has no whitespace word boundaries: count characters, with a
+    // 3x ceiling so short CJK dictations stay on the local tier.
+    let units = if cjk {
+        text.chars().filter(|c| !c.is_whitespace()).count()
+    } else {
+        words.len()
+    };
     let digit_tokens = words
         .iter()
         .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
         .count();
-    let number_heavy = digit_tokens >= 2 && digit_tokens * 3 >= words.len().max(1);
-    let limit = profile.simple_max_words + profile.tie_margin_p90;
-    let want_simple = !marker && !number_heavy && words.len() <= limit;
+    let number_heavy = digit_tokens >= 2 && digit_tokens * 3 >= units.max(1);
+    let word_limit = profile.simple_max_words + profile.tie_margin_p90;
+    let limit = if cjk { word_limit * 3 } else { word_limit };
+    // A small English stopword set distinguishes the calibrated path
+    // from other languages (and short non-English phrases) without a
+    // full language detector.
+    const EN_STOPWORDS: &[&str] = &[
+        "the", "and", "is", "for", "that", "with", "this", "have", "please",
+        "you", "was", "are", "but", "not", "from", "they", "will", "would",
+        "could", "should", "there", "their", "what", "when", "where", "who",
+        "how", "your", "our", "its", "been", "were", "his", "her", "she",
+        "him", "them", "into", "about", "after", "before", "can", "just",
+    ];
+    let english = !cjk
+        && words.iter().any(|w| {
+            let t: String = w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+            EN_STOPWORDS.contains(&t.as_str())
+        });
+    let want_simple = if english {
+        let marker = ["sorry", "i mean", "actually", "no,"]
+            .iter()
+            .any(|m| lower.contains(m));
+        !marker && !number_heavy && units <= limit
+    } else {
+        let filler = words.iter().any(|w| {
+            let t: String = w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+            matches!(t.as_str(), "uh" | "er" | "eh" | "mm" | "hm" | "ah")
+        });
+        let punct = text
+            .chars()
+            .filter(|c| matches!(c, ',' | ';' | '—' | '–' | '、' | '。' | '…' | '.'))
+            .count();
+        let dense_punct = punct * if cjk { 4 } else { 3 } > units.max(1);
+        // Non-English self-correction discourse markers where local
+        // models tend to keep both alternatives ("o sea", "also ich
+        // meine", "to est"/"то есть").
+        let correction = ["o sea", "also ich meine", "to est", "то есть"]
+            .iter()
+            .any(|m| lower.contains(m));
+        !correction
+            && !number_heavy
+            && !filler
+            && !dense_punct
+            && units <= limit
+            && !near_repeat(&words)
+    };
     if profile.tiers.is_empty() {
         return "simple".to_string();
     }
@@ -216,6 +266,41 @@ pub fn screen_tier(text: &str, profile: &RepairProfile) -> String {
             .unwrap_or_else(|| profile.tiers.last().unwrap().name.clone())
     };
     picked
+}
+
+/// True when CJK scripts make up at least half of the text's characters.
+fn cjk_dominant(text: &str) -> bool {
+    let mut letters = 0usize;
+    let mut cjk = 0usize;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_ascii_punctuation() {
+            continue;
+        }
+        letters += 1;
+        let u = c as u32;
+        if matches!(u, 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF66..=0xFF9D) {
+            cjk += 1;
+        }
+    }
+    letters > 0 && cjk * 2 >= letters
+}
+
+/// Dictation self-corrections often repeat a content word within two
+/// tokens ("...la reunión, vamos a la..."). Cheap, lexicon-free signal.
+fn near_repeat(words: &[&str]) -> bool {
+    let norm: Vec<String> = words
+        .iter()
+        .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase())
+        .collect();
+    for (i, tok) in norm.iter().enumerate() {
+        if tok.chars().count() < 3 {
+            continue;
+        }
+        if norm[i + 1..].iter().take(4).any(|u| u == tok) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Raw chain strings of a named repair router (`kind=repair`),
@@ -1238,14 +1323,14 @@ fn record_repair_decision(
 
 /// Repair core for the chat-completions callable name: screening,
 /// grouped expansion, per-key gate, no-thinking, lane escalation
-/// and TTFT/quality stats. Returns `(cleaned text, served ref)`;
-/// errors are ready-to-return responses.
+/// and TTFT/quality stats. Returns `(cleaned text, served ref,
+/// screened tier)`; errors are ready-to-return responses.
 async fn repair_dispatch(
     config: &Value,
     runtime: &crate::proxy::ProxyRuntime,
     grant: Option<crate::pipeline::KeyGrant>,
     body: &Value,
-) -> Result<(String, String), Response> {
+) -> Result<(String, String, String), Response> {
     let (text, requested) = parse_repair_messages(body)?;
     let (profile, tiers) = resolve_tiers(config, &requested);
     let router_name = if requested.is_empty() {
@@ -1349,7 +1434,7 @@ async fn repair_dispatch(
                     sends,
                     grant.as_ref().and_then(|g| g.key_id.clone()),
                 );
-                return Ok((cleaned, ref_str.clone()));
+                return Ok((cleaned, ref_str.clone(), screened.clone()));
             }
             Err(e) => {
                 REPAIR_REST.mark_reason(&rest_key(ref_str), upstream::class_wire_name(e.class));
@@ -1401,7 +1486,7 @@ pub async fn handle_chat_repair(
         .unwrap_or_else(|| repair_callable_name(&config));
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     match repair_dispatch(&config, &runtime, grant, &body).await {
-        Ok((cleaned, ref_str)) => {
+        Ok((cleaned, ref_str, screened)) => {
             let created = crate::upstream::now_ms() / 1000;
             let id = format!("chatcmpl-{}", crate::upstream::now_ms());
             let mut resp = if stream {
@@ -1438,6 +1523,9 @@ pub async fn handle_chat_repair(
             };
             if let Ok(v) = HeaderValue::from_str(&ref_str) {
                 resp.headers_mut().insert("x-duskrouter-model", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&screened) {
+                resp.headers_mut().insert("x-duskrouter-repair-tier", v);
             }
             resp
         }
