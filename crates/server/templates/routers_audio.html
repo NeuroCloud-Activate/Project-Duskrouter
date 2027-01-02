@@ -120,7 +120,7 @@
 {% endfor %}
 <section class="card" id="repair-audio-card">
 <h2>Transcription repair</h2>
-<p class="muted">Fast dictation cleanup via a regular chat model, with local tier screening and automatic escalation when local lanes are busy.</p>
+<p class="muted">Fast dictation cleanup via a regular chat model, with local tier screening and automatic escalation when local lanes are busy. Within a tier, the model with the lowest measured time to first token from automatic speed checks is tried first (models not yet measured are sampled first). Cost and plan are ignored, and quality-test scores are shown for reference only and do not affect the order.</p>
 {% if repair_callable_name != "" %}<p class="muted audio-callable">Call this repair router as <code>{{ repair_callable_name }}</code> in repair requests.</p>{% endif %}
 {% for tier in repair_tiers %}
 <section class="card" id="{{ tier.card_id }}">
@@ -184,15 +184,15 @@
 <p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
 <p><label>Callable model name <input name="repair_name" type="text" value="{{ repair_callable_name_input }}" placeholder="{{ repair_callable_name }}"></label> <span class="muted">Leave blank to use the profile tiers.</span></p>
 <p><label><input type="checkbox" name="allow_thinking_only" value="true"{% if repair_allow_thinking_only %} checked{% endif %}> Allow models that can only think</label></p>
-<p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <label>Cloud TTFT poll (seconds) <input name="ttft_poll_interval_secs" type="number" min="0" max="3600" value="{{ repair_ttft_poll_interval_secs }}"></label></p>
-<p><span class="muted">Polls cloud repair models so each quality band picks the fastest available; 0 disables.</span></p>
+<p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <label>Speed check (seconds) <input name="ttft_poll_interval_secs" type="number" min="0" max="3600" value="{{ repair_ttft_poll_interval_secs }}"></label></p>
+<p><span class="muted">Automatic speed checks measure time to first token for cloud and local repair models; within a tier, the lowest measured time is tried first. Quality-test scores are for reference only and do not affect the order. 0 disables.</span></p>
 <noscript><button type="submit" class="btn-primary">Save repair options</button></noscript>
 </form>
 </section>
 {% for card in named_repair_cards %}
 <section class="card" id="{{ card.card_id }}">
 <h2>Repair — <code>{{ card.router_key }}</code></h2>
-<p class="muted">Call this router as <code class="router-call-model">{{ card.router_key }}</code> in repair requests. Models are tried in order, top first.</p>
+<p class="muted">Call this router as <code class="router-call-model">{{ card.router_key }}</code> in repair requests. Within a tier, the model with the lowest measured time to first token from automatic speed checks is tried first (models not yet measured are sampled first; ties keep list order). Cost and plan are ignored, and quality-test scores are shown for reference only.</p>
 <form method="post" action="/gui/routers/audio-chains" id="{{ card.form_id }}" data-autosave data-audio-chain data-config-revision="{{ card.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ card.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">

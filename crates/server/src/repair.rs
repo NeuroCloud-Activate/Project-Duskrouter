@@ -10,13 +10,17 @@
 //! `<conn>/` prefix), expanded to live group members at request
 //! time. Named routers (`duskrouter.routers.<key>`, `kind=repair`)
 //! resolve like named audio routers. Screening is local heuristics
-//! only (no JEV); selection prefers the best recorded quality score,
-//! tie-broken by lowest recent TTFT, and skips local models whose
-//! lanes are all busy.
+//! only (no JEV); selection within a tier prefers the lowest
+//! streaming probe-measured time to first token (unmeasured first so
+//! new providers get sampled), ignoring quality scores and cost/plan,
+//! and skips local models whose lanes are all busy. Non-stream repair
+//! calls and quality tests update latency/quality badges only; they
+//! do not overwrite the probe TTFT used for routing.
 //!
 //! shortcut: TTFT/quality stats are runtime-memory only, updated at
-//! selection/call time and by the cloud TTFT poller (`ttftPollIntervalSecs`,
-//! updates TTFT periodically); restart clears them.
+//! selection/call time and by the TTFT poller (`ttftPollIntervalSecs`,
+//! periodically probes cloud and local/private models); restart
+//! clears them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -453,6 +457,9 @@ fn resolve_tiers(config: &Value, requested: &str) -> (RepairProfile, Vec<RepairT
 pub struct RepairStat {
     pub quality: Option<f64>,
     pub ttft_ms: Option<u64>,
+    /// True streaming probe TTFT (routing key); written only by
+    /// `record_ttft` from `probe_repair_ttft`.
+    pub probe_ttft_ms: Option<u64>,
     pub ttlt_ms: Option<u64>,
 }
 
@@ -474,6 +481,13 @@ pub fn recorded_quality(ref_str: &str) -> Option<f64> {
 pub fn recorded_ttft_ms(ref_str: &str) -> Option<u64> {
     let g = stats_map().lock().unwrap_or_else(|p| p.into_inner());
     g.get(ref_str).and_then(|s| s.ttft_ms)
+}
+
+/// True streaming probe TTFT used for routing; unaffected by
+/// non-stream calls or quality tests.
+pub fn recorded_probe_ttft_ms(ref_str: &str) -> Option<u64> {
+    let g = stats_map().lock().unwrap_or_else(|p| p.into_inner());
+    g.get(ref_str).and_then(|s| s.probe_ttft_ms)
 }
 
 pub fn stats_label(ref_str: &str) -> String {
@@ -509,6 +523,7 @@ fn record_call(ref_str: &str, ttft_ms: u64, ttlt_ms: u64) {
 
 pub fn record_ttft(ref_str: &str, ttft_ms: u64) {
     with_stat(ref_str, |s| {
+        s.probe_ttft_ms = Some(ttft_ms);
         s.ttft_ms = Some(ttft_ms);
     });
 }
@@ -521,42 +536,22 @@ pub fn record_quality(ref_str: &str, quality: f64, ttft_ms: u64, ttlt_ms: u64) {
     });
 }
 
-/// Quality band for selection: 2 = correct (>=90), 1 = acceptable
-/// (>=60), 0 = below acceptable or unmeasured (both share bucket 0,
-/// so proven quality always beats unmeasured regardless of TTFT).
-fn quality_bucket(quality: Option<f64>) -> u8 {
-    match quality {
-        Some(q) if q >= 90.0 => 2,
-        Some(q) if q >= 60.0 => 1,
-        _ => 0,
-    }
-}
-
-/// Order one tier's models by quality band, then lowest recent TTFT,
-/// then best recorded quality, then configured order.
+/// Order one tier's models by lowest streaming probe-measured time to
+/// first token (unmeasured first so every candidate gets sampled), then
+/// configured order; ignores quality scores and cost/plan. Non-stream
+/// calls and quality tests never overwrite the probe TTFT used here.
 fn order_by_stats(models: &[String]) -> Vec<String> {
     let mut indexed: Vec<(usize, String)> = models.iter().cloned().enumerate().collect();
     indexed.sort_by(|(ia, a), (ib, b)| {
-        let (qa, qb) = (recorded_quality(a), recorded_quality(b));
-        // Bucket first (descending): proven >=60 always beats unmeasured.
-        let bucket = quality_bucket(qb).cmp(&quality_bucket(qa));
-        // TTFT ascending within a bucket (unmeasured counts as slowest).
-        let ta = recorded_ttft_ms(a).unwrap_or(u64::MAX);
-        let tb = recorded_ttft_ms(b).unwrap_or(u64::MAX);
-        let ttft = ta.cmp(&tb);
-        // Then quality descending (unmeasured counts lowest).
-        let quality = match (qa, qb) {
-            (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        };
-        bucket.then(ttft).then(quality).then_with(|| ia.cmp(ib))
+        recorded_probe_ttft_ms(a)
+            .cmp(&recorded_probe_ttft_ms(b))
+            .then_with(|| ia.cmp(ib))
     });
     indexed.into_iter().map(|(_, m)| m).collect()
 }
 
-/// Quality-band/TTFT ordering for one tier (see `order_by_stats`).
+/// Latency-first TTFT ordering for one tier (see `order_by_stats`),
+/// kept under its existing public name for callers.
 pub fn order_by_quality_ttft(models: &[String]) -> Vec<String> {
     order_by_stats(models)
 }
@@ -918,11 +913,19 @@ pub async fn call_repair_upstream(
 /// tiers plus every named `kind=repair` router chain, bare grouped
 /// keys expanded to live members, deduped; resting, thinking-only
 /// (unless allowed) and non-cloud refs (local/private base, or no
-/// HTTP base at all) are skipped. Local models keep TTFT from real
-/// calls only.
+/// HTTP base at all) are skipped. Local/private refs are collected by
+/// the `local_only` helper variant for the background poller.
 pub fn collect_cloud_repair_refs(
     config: &Value,
     runtime: &crate::proxy::ProxyRuntime,
+) -> Vec<AudioRef> {
+    collect_repair_refs_for_poll(config, runtime, false)
+}
+
+fn collect_repair_refs_for_poll(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+    local_only: bool,
 ) -> Vec<AudioRef> {
     let profile = parse_profile(config);
     let mut raw: Vec<String> = profile
@@ -956,7 +959,10 @@ pub fn collect_cloud_repair_refs(
         let Some(base) = crate::audio::candidate_base(config, &cand, false) else {
             continue;
         };
-        if base.trim().is_empty() || crate::proxy::is_local_or_private_base_url(&base) {
+        if base.trim().is_empty() {
+            continue;
+        }
+        if crate::proxy::is_local_or_private_base_url(&base) != local_only {
             continue;
         }
         out.push(cand);
@@ -980,8 +986,8 @@ const TTFT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One streaming TTFT probe against one candidate: tiny prompt,
 /// measure until the first streamed chunk, then drop the stream.
-/// Records TTFT on success only; writes no decision/analytics rows
-/// and never marks the rest tracker.
+/// Records probe TTFT (and badge TTFT) on success only; writes no
+/// decision/analytics rows and never marks the rest tracker.
 pub async fn probe_repair_ttft(
     config: &Value,
     runtime: &crate::proxy::ProxyRuntime,
@@ -1076,17 +1082,36 @@ pub async fn poll_repair_ttft_once(
     let mut successes = 0;
     for cand in collect_cloud_repair_refs(config, runtime) {
         let send_none = send_no_thinking_for(runtime, &cand, &profile);
-        if let Ok(ms) = probe_repair_ttft(config, runtime, &cand, send_none).await {
-            record_ttft(&cand.display(), ms);
+        if probe_repair_ttft(config, runtime, &cand, send_none).await.is_ok() {
             successes += 1;
         }
     }
     successes
 }
 
-/// Background cloud-TTFT poller: one round immediately, then every
-/// `ttftPollIntervalSecs` (re-read each round); 0 skips polling and
-/// sleeps a minute between checks so the cadence never busy-loops.
+/// Local/private counterpart of `poll_repair_ttft_once`: one sequential
+/// TTFT poll round over local/private candidates so every tier candidate
+/// gets a true streaming probe TTFT; returns how many probes succeeded
+/// (the probe itself records TTFT). Used by the background poller and tests.
+pub async fn poll_local_repair_ttft_once(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+) -> usize {
+    let profile = parse_profile(config);
+    let mut successes = 0;
+    for cand in collect_repair_refs_for_poll(config, runtime, true) {
+        let send_none = send_no_thinking_for(runtime, &cand, &profile);
+        if probe_repair_ttft(config, runtime, &cand, send_none).await.is_ok() {
+            successes += 1;
+        }
+    }
+    successes
+}
+
+/// Background TTFT poller: one round immediately, then every
+/// `ttftPollIntervalSecs` (re-read each round), polling both cloud and
+/// local/private repair refs; 0 skips polling and sleeps a minute
+/// between checks so the cadence never busy-loops.
 pub fn spawn_repair_ttft_poller(state: crate::AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -1098,6 +1123,7 @@ pub fn spawn_repair_ttft_poller(state: crate::AppState) -> tokio::task::JoinHand
                 continue;
             }
             let _ = poll_repair_ttft_once(&config, &runtime).await;
+            let _ = poll_local_repair_ttft_once(&config, &runtime).await;
             tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     })
@@ -1571,5 +1597,23 @@ mod tests {
             ],
             "cloud tier + named-repair refs only, deduped, in profile-then-router order"
         );
+    }
+
+    #[test]
+    fn record_call_and_quality_do_not_write_probe_ttft() {
+        // Unique ref: stats map is process-global across parallel tests.
+        let r = "unitprobefix1/call-quality";
+        record_call(r, 123, 456);
+        assert_eq!(recorded_ttft_ms(r), Some(123), "non-stream call updates badge TTFT");
+        assert_eq!(recorded_probe_ttft_ms(r), None, "non-stream call never writes probe TTFT");
+        assert!(stats_label(r).contains("TTFT 123 ms"), "badge shows call latency");
+        record_ttft(r, 77);
+        assert_eq!(recorded_probe_ttft_ms(r), Some(77), "streaming probe writes probe TTFT");
+        assert_eq!(recorded_ttft_ms(r), Some(77), "streaming probe also writes badge TTFT");
+        record_quality(r, 88.0, 999, 999);
+        assert_eq!(recorded_probe_ttft_ms(r), Some(77), "quality test must not overwrite probe TTFT");
+        assert_eq!(recorded_ttft_ms(r), Some(999), "quality test updates badge TTFT");
+        record_call(r, 555, 666);
+        assert_eq!(recorded_probe_ttft_ms(r), Some(77), "later call must not overwrite probe TTFT");
     }
 }

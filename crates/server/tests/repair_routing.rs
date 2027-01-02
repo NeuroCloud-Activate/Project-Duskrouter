@@ -683,10 +683,9 @@ async fn thinking_only_model_gated_unless_allowed() {
     handle.abort();
 
     // allowThinkingOnly=true: thinker eligible (first in tier). A fresh
-    // fast model ref keeps phase 1's recorded TTFT (recorded for
-    // plain-repair above) out of this phase: under quality-band/TTFT
-    // ordering a TTFT-measured bucket-0 model would otherwise outrank
-    // the never-served thinker regardless of configured order.
+    // fast model ref keeps phase 1's recorded stats out of this phase:
+    // routing orders by streaming probe TTFT only (unmeasured first,
+    // then configured order), and non-stream calls do not write it.
     let (base, handle) = spawn(live_state_rt(mk_cfg(true, "plain-repair-allowed"), Some(store))).await;
     let resp = reqwest::Client::new()
         .post(format!("{base}/v1/chat/completions"))
@@ -1256,7 +1255,7 @@ async fn chat_repair_skips_none_simple_tier_to_complex() {
 }
 
 // ---------------------------------------------------------------------------
-// Cloud TTFT polling + quality-band selection
+// Cloud/local TTFT polling + probe-TTFT selection (quality ignored for ordering)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1312,69 +1311,162 @@ fn ttft_poll_interval_validation() {
 }
 
 #[test]
-fn order_by_quality_ttft_buckets_then_ttft_then_quality_then_config() {
+fn order_by_ttft_lowest_ttft_first_unmeasured_first_config_ties() {
     use duskrouter_server::repair::{order_by_quality_ttft, record_quality, record_ttft};
-    // Within the >=90 bucket, fastest TTFT wins over higher quality.
-    let fast90 = "ordx/fast90";
-    let slow95 = "ordx/slow95";
-    record_quality(fast90, 90.0, 100, 0);
-    record_quality(slow95, 95.0, 500, 0);
+    // Fast lower-band quality beats slow >=90: probe TTFT only, quality
+    // (and its full-response latency) ignored for ordering.
+    let fast89 = "ordlat2/fast89";
+    let slow90 = "ordlat2/slow90";
+    record_ttft(fast89, 10);
+    record_quality(fast89, 89.0, 9999, 9999);
+    record_ttft(slow90, 999);
+    record_quality(slow90, 90.0, 1, 1);
     assert_eq!(
-        order_by_quality_ttft(&[slow95.to_string(), fast90.to_string()]),
-        vec![fast90.to_string(), slow95.to_string()],
-        "fastest in top band wins"
+        order_by_quality_ttft(&[slow90.to_string(), fast89.to_string()]),
+        vec![fast89.to_string(), slow90.to_string()],
+        "lowest probe TTFT wins regardless of quality score"
     );
-    // A slow >=90 beats a fast 89 (bucket beats TTFT).
-    let fast89 = "ordx/fast89";
-    let slow90 = "ordx/slow90";
-    record_quality(fast89, 89.0, 10, 0);
-    record_quality(slow90, 90.0, 999, 0);
+    // Proven <60 with fast probe TTFT beats proven >=95 with slow probe TTFT.
+    let poor20 = "ordlat2/poor20";
+    let high95 = "ordlat2/high95";
+    record_ttft(poor20, 40);
+    record_quality(poor20, 20.0, 4000, 4000);
+    record_ttft(high95, 400);
+    record_quality(high95, 95.0, 4, 4);
     assert_eq!(
-        order_by_quality_ttft(&[fast89.to_string(), slow90.to_string()]),
-        vec![slow90.to_string(), fast89.to_string()],
-        "proven >=90 beats faster 89"
+        order_by_quality_ttft(&[high95.to_string(), poor20.to_string()]),
+        vec![poor20.to_string(), high95.to_string()],
+        "proven poor but fast (probe) beats proven excellent but slow (probe)"
     );
-    // A proven >=60 beats an unmeasured model regardless of TTFT.
-    let proven60 = "ordx/proven60";
-    let unmeasured = "ordx/unmeasuredfast";
-    record_quality(proven60, 60.0, 9999, 0);
-    record_ttft(unmeasured, 1);
+    // Unmeasured (None) sorts before measured; unmeasured keep input order.
+    let u1 = "ordlat2/u1";
+    let u2 = "ordlat2/u2";
+    let m50 = "ordlat2/m50";
+    record_ttft(m50, 50);
     assert_eq!(
-        order_by_quality_ttft(&[unmeasured.to_string(), proven60.to_string()]),
-        vec![proven60.to_string(), unmeasured.to_string()],
-        "proven acceptable beats unmeasured"
+        order_by_quality_ttft(&[m50.to_string(), u2.to_string(), u1.to_string()]),
+        vec![u2.to_string(), u1.to_string(), m50.to_string()],
+        "unmeasured first, in input order"
     );
-    // All unmeasured: fastest measured TTFT first, then config order.
-    let u_slow = "ordx/u-slow-first";
-    let u_fast = "ordx/u-fast-second";
-    let u_none = "ordx/u-none-third";
-    record_ttft(u_slow, 200);
-    record_ttft(u_fast, 50);
+    // Equal probe TTFT keeps input order, not higher quality.
+    let t95 = "ordlat2/t95";
+    let t92 = "ordlat2/t92";
+    record_ttft(t95, 100);
+    record_quality(t95, 95.0, 100, 0);
+    record_ttft(t92, 100);
+    record_quality(t92, 92.0, 100, 0);
     assert_eq!(
-        order_by_quality_ttft(&[u_slow.to_string(), u_fast.to_string(), u_none.to_string()]),
-        vec![u_fast.to_string(), u_slow.to_string(), u_none.to_string()],
-        "all-unmeasured falls through to TTFT then config order"
+        order_by_quality_ttft(&[t92.to_string(), t95.to_string()]),
+        vec![t92.to_string(), t95.to_string()],
+        "equal TTFT keeps config order, quality ignored"
     );
-    // Exact ties keep configured order.
-    let tie_a = "ordx/tie-a";
-    let tie_b = "ordx/tie-b";
-    record_quality(tie_a, 95.0, 100, 0);
-    record_quality(tie_b, 95.0, 100, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_grouped_tier_picks_lowest_ttft_provider_over_quality_test() {
+    let a = MockServer::start().await;
+    let _ga = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("A cleaned.")))
+        .mount(&a)
+        .await;
+    let b = MockServer::start().await;
+    let _gb = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("B cleaned.")))
+        .mount(&b)
+        .await;
+    let group_key = "glm-lat-e2e-grp-2";
+    let mut cfg = grouped_repair_config(&a.uri(), &b.uri(), group_key);
+    cfg["duskrouter"]["repair"]["tiers"][0]["models"] = json!([group_key]);
+    duskrouter_server::repair::record_ttft("cloud-a/glm-lat-e2e-grp-2", 900);
+    duskrouter_server::repair::record_quality("cloud-a/glm-lat-e2e-grp-2", 95.0, 900, 0);
+    duskrouter_server::repair::record_ttft("cloud-b/glm-lat-e2e-grp-2", 50);
+    duskrouter_server::repair::record_quality("cloud-b/glm-lat-e2e-grp-2", 40.0, 50, 0);
+    let (_dir, _store, state) = grouped_store_and_state(cfg, group_key);
+    let (base, handle) = spawn(state).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "hello world"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
     assert_eq!(
-        order_by_quality_ttft(&[tie_b.to_string(), tie_a.to_string()]),
-        vec![tie_b.to_string(), tie_a.to_string()],
-        "ties keep config order"
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud-b/glm-lat-e2e-grp-2",
+        "fastest TTFT provider wins over proven-quality slow provider"
     );
-    // Same bucket + same TTFT: higher quality wins.
-    let q80 = "ordx/q80-second";
-    let q70 = "ordx/q70-first";
-    record_quality(q80, 80.0, 100, 0);
-    record_quality(q70, 70.0, 100, 0);
+    let body: Value = resp.json().await.unwrap();
     assert_eq!(
-        order_by_quality_ttft(&[q70.to_string(), q80.to_string()]),
-        vec![q80.to_string(), q70.to_string()],
-        "quality breaks TTFT ties"
+        body["choices"][0]["message"]["content"],
+        json!("B cleaned."),
+        "{body}"
     );
+    assert_eq!(
+        a.received_requests().await.unwrap().len(),
+        0,
+        "slower probe-TTFT provider never called"
+    );
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_tier_models_pick_lowest_measured_ttft_over_quality_and_list_order() {
+    let a = MockServer::start().await;
+    let _ga = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Explicit A.")))
+        .mount(&a)
+        .await;
+    let b = MockServer::start().await;
+    let _gb = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Explicit B.")))
+        .mount(&b)
+        .await;
+    let mut cfg = repair_config(&a.uri(), &b.uri());
+    cfg["duskrouter"]["repair"]["tiers"][0]["models"] =
+        json!(["local/lat-explicit-slow", "cloud/lat-explicit-fast"]);
+    duskrouter_server::repair::record_ttft("local/lat-explicit-slow", 500);
+    duskrouter_server::repair::record_quality("local/lat-explicit-slow", 95.0, 500, 0);
+    duskrouter_server::repair::record_ttft("cloud/lat-explicit-fast", 30);
+    duskrouter_server::repair::record_quality("cloud/lat-explicit-fast", 40.0, 30, 0);
+    let (base, handle) = spawn(live_state(cfg)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "hello world"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud/lat-explicit-fast",
+        "lowest measured TTFT wins over quality and list order"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Explicit B."),
+        "{body}"
+    );
+    assert_eq!(
+        a.received_requests().await.unwrap().len(),
+        0,
+        "slower probe-TTFT member never called"
+    );
+    handle.abort();
 }
 
 #[test]
@@ -1515,6 +1607,83 @@ async fn poll_repair_ttft_once_skips_loopback_only_refs() {
     let n = duskrouter_server::repair::poll_repair_ttft_once(&cfg, &rt).await;
     assert_eq!(n, 0, "loopback refs are not cloud-probed");
     assert_eq!(mock.received_requests().await.unwrap().len(), 0, "upstream untouched");
+}
+
+#[test]
+fn record_quality_does_not_change_probe_ttft_routing() {
+    use duskrouter_server::repair::{
+        order_by_quality_ttft, record_quality, record_ttft, recorded_probe_ttft_ms,
+        recorded_ttft_ms,
+    };
+    // Unique refs: stats are process-global across parallel tests.
+    let a = "probettfix1/a";
+    let b = "probettfix1/b";
+    record_ttft(a, 100);
+    record_ttft(b, 200);
+    assert_eq!(
+        order_by_quality_ttft(&[b.to_string(), a.to_string()]),
+        vec![a.to_string(), b.to_string()],
+        "lowest probe TTFT first"
+    );
+    // Quality-test full-response latencies must not overwrite probe TTFT:
+    // b's quality-test mean (50) is lower than a's probe (100), yet a stays
+    // first because b's probe TTFT is still 200.
+    record_quality(a, 95.0, 9000, 9000);
+    record_quality(b, 99.0, 50, 50);
+    assert_eq!(recorded_probe_ttft_ms(a), Some(100), "a probe TTFT unchanged by quality test");
+    assert_eq!(recorded_probe_ttft_ms(b), Some(200), "b probe TTFT unchanged by quality test");
+    assert_eq!(recorded_ttft_ms(a), Some(9000), "badge ttft follows the quality test");
+    assert_eq!(recorded_ttft_ms(b), Some(50), "badge ttft follows the quality test");
+    assert_eq!(
+        order_by_quality_ttft(&[b.to_string(), a.to_string()]),
+        vec![a.to_string(), b.to_string()],
+        "routing still follows probe TTFT, not quality-test latency"
+    );
+    // A fresh quality-only ref has a badge TTFT but no probe TTFT.
+    let c = "probettfix1/quality-only";
+    record_quality(c, 88.0, 42, 42);
+    assert_eq!(recorded_ttft_ms(c), Some(42));
+    assert_eq!(recorded_probe_ttft_ms(c), None, "quality test never writes probe TTFT");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_local_repair_ttft_once_probes_loopback_refs_cloud_poll_skips() {
+    let mock = MockServer::start().await;
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+        .expect(1..)
+        .mount_as_scoped(&mock)
+        .await;
+    // Unique model ref (no other test uses it): loopback conn `local`
+    // (key wired by live_state) with a private/loopback base URL.
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"local": {"type": "custom", "baseUrl": mock.uri()}},
+            "repair": {"tiers": [{"name": "simple", "models": ["local/poll-local-ttftfix1"]}]}
+        }
+    });
+    let state = live_state(cfg.clone());
+    let rt = state.proxy_runtime();
+    assert_eq!(
+        duskrouter_server::repair::recorded_probe_ttft_ms("local/poll-local-ttftfix1"),
+        None,
+        "unique ref starts unmeasured"
+    );
+    let n_cloud = duskrouter_server::repair::poll_repair_ttft_once(&cfg, &rt).await;
+    assert_eq!(n_cloud, 0, "cloud poll leaves loopback refs alone");
+    assert_eq!(mock.received_requests().await.unwrap().len(), 0, "cloud poll never calls upstream");
+    let n_local = duskrouter_server::repair::poll_local_repair_ttft_once(&cfg, &rt).await;
+    assert!(n_local >= 1, "local poll probes the loopback ref, got {n_local}");
+    let probe = duskrouter_server::repair::recorded_probe_ttft_ms("local/poll-local-ttftfix1");
+    assert!(probe.is_some(), "local poll records probe TTFT");
+    assert_eq!(
+        duskrouter_server::repair::recorded_ttft_ms("local/poll-local-ttftfix1"),
+        probe,
+        "probe also records the badge TTFT"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
