@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, Error as SqlError, params};
 
+use crate::session_alias::AliasRow;
+
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// SQLite store errors surfaced to callers. `Db` holds a cloned message
@@ -502,6 +504,11 @@ CREATE TABLE IF NOT EXISTS session_states (
   session_id TEXT PRIMARY KEY, state_json TEXT NOT NULL, meta_json TEXT NOT NULL,
   updated_ms INTEGER NOT NULL, last_used_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_aliases (
+  original TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE,
+  claude_alias TEXT NOT NULL, created_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_aliases_claude ON session_aliases(claude_alias);
 CREATE TABLE IF NOT EXISTS provider_tests (
   conn TEXT PRIMARY KEY, ok INTEGER NOT NULL DEFAULT 0,
   status INTEGER, cause TEXT, checked_ms INTEGER NOT NULL,
@@ -2138,6 +2145,63 @@ impl Store {
         })
     }
 
+    // ------------------------------------------- session_aliases (outbound
+    // session-ID obfuscation: original <-> alias, one row per original)
+
+    pub fn session_alias_by_original(&self, original: &str) -> Result<Option<AliasRow>> {
+        self.with_read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT original, alias, claude_alias, created_ms, last_seen_ms \
+                 FROM session_aliases WHERE original = ?1",
+            )?;
+            let mut rows = stmt.query(params![original])?;
+            match rows.next()? {
+                Some(r) => Ok(Some(alias_from_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn session_alias_by_alias(&self, alias: &str) -> Result<Option<AliasRow>> {
+        self.with_read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT original, alias, claude_alias, created_ms, last_seen_ms \
+                 FROM session_aliases WHERE alias = ?1 OR claude_alias = ?1",
+            )?;
+            let mut rows = stmt.query(params![alias])?;
+            match rows.next()? {
+                Some(r) => Ok(Some(alias_from_row(r)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn session_alias_insert(&self, row: &AliasRow) -> Result<()> {
+        self.auth_write(|c| {
+            c.execute(
+                "INSERT INTO session_aliases (original, alias, claude_alias, created_ms, last_seen_ms) \
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(original) DO NOTHING",
+                params![&row.original, &row.alias, &row.claude_alias, row.created_ms as i64, row.last_seen_ms as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn session_alias_touch(&self, original: &str, now_ms: u64) -> Result<()> {
+        self.auth_write(|c| {
+            c.execute(
+                "UPDATE session_aliases SET last_seen_ms = ?2 WHERE original = ?1",
+                params![original, now_ms as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub fn session_aliases_count(&self) -> Result<i64> {
+        self.with_read(|c| Ok(c.query_row("SELECT COUNT(*) FROM session_aliases", [], |r| r.get(0))?))
+    }
+
     // ------------------------------------------- auth_users (GUI user accounts)
 
     pub fn auth_users_list(&self) -> Result<Vec<AuthUserRow>> {
@@ -2713,6 +2777,18 @@ fn decision_record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DecisionR
             actual_cost: r.get(40)?,
             actual_basis: r.get(41)?,
         },
+    })
+}
+
+fn alias_from_row(r: &rusqlite::Row<'_>) -> Result<AliasRow> {
+    let created: i64 = r.get(3)?;
+    let last_seen: i64 = r.get(4)?;
+    Ok(AliasRow {
+        original: r.get(0)?,
+        alias: r.get(1)?,
+        claude_alias: r.get(2)?,
+        created_ms: u64::try_from(created).unwrap_or(0),
+        last_seen_ms: u64::try_from(last_seen).unwrap_or(0),
     })
 }
 

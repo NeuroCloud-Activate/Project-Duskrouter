@@ -103,6 +103,86 @@ pub fn openai_to_anthropic(body: &Value, target: &Candidate) -> Value {
     openai_to_anthropic_with_effort_map(body, target, None)
 }
 
+/// Same translation, with this request's session aliases applied to the
+/// `metadata.user_id` surface: a known harness id becomes its
+/// UUID-shaped Claude alias (Anthropic-native here — proxy callers
+/// already hold the ctx + store), an ordinary client `user` value gets
+/// a stable alias from the store rather than being dropped or relayed
+/// raw; with no store an unknown value is dropped.
+pub fn openai_to_anthropic_aliased(
+    body: &Value,
+    target: &Candidate,
+    aliases: &crate::session_alias::SessionAliases,
+    store: Option<&crate::session_alias::SessionAliasStore>,
+) -> Value {
+    let mut out = openai_to_anthropic_with_effort_map(body, target, None);
+    alias_metadata_user_id(&mut out, body, aliases, store);
+    out
+}
+
+fn alias_metadata_user_id(
+    out: &mut Value,
+    body: &Value,
+    aliases: &crate::session_alias::SessionAliases,
+    store: Option<&crate::session_alias::SessionAliasStore>,
+) {
+    // R4: fall back to a client-supplied metadata.user_id when body.user
+    // is absent — it rides `rest` into the output verbatim otherwise.
+    let Some(user) = body
+        .get("user")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            body.pointer("/metadata/user_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    else {
+        return;
+    };
+    // Claude surfaces take UUID-shaped aliases: prefer the
+    // claude/parent-claude pairs over the ses_-shaped session/parent
+    // pairs (map_value checks session first, which would put a ses_
+    // alias in metadata.user_id and fingerprint the harness).
+    let claude_first = if aliases.parent_claude_raw.as_deref() == Some(user) {
+        aliases.parent_claude.as_deref()
+    } else if aliases.claude_raw.as_deref() == Some(user) {
+        aliases.claude.as_deref()
+    } else if aliases.agent_raw.as_deref() == Some(user) {
+        aliases.agent.as_deref()
+    } else {
+        None
+    };
+    // R5: never let a session-shape (ses_...) alias reach this surface —
+    // skip map_value hits of that shape and fall through to the store's
+    // UUID derivation (which itself resolves alias-shaped input).
+    let not_session_shape = |a: &str| {
+        !a.starts_with("ses_") && !crate::session_alias::is_session_token(a)
+    };
+    let owned: Option<String> = match claude_first.filter(|a| not_session_shape(a)) {
+        Some(alias) => Some(alias.to_string()),
+        None => aliases
+            .map_value(user)
+            .filter(|a| not_session_shape(a))
+            .map(str::to_string)
+            .or_else(|| store.map(|s| s.claude_alias_for(user))),
+    };
+    let Some(obj) = out.as_object_mut() else { return };
+    match owned {
+        Some(alias) => {
+            let md = obj.entry("metadata".to_string()).or_insert_with(|| json!({}));
+            if let Some(m) = md.as_object_mut() {
+                m.insert("user_id".to_string(), json!(alias));
+            }
+        }
+        None => {
+            if let Some(md) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+                md.remove("user_id");
+            }
+        }
+    }
+}
+
 /// Same as [`openai_to_anthropic`], with catalog `effortMap` passed directly
 /// (`Option<&HashMap>`; identity fallback `low|medium|high|xhigh`→same, `max`→`high`).
 pub fn openai_to_anthropic_with_effort_map(
@@ -1325,6 +1405,86 @@ mod tests {
             dialect: Dialect::AnthropicMessages,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn metadata_user_id_prefers_claude_uuid_alias() {
+        let store = crate::session_alias::SessionAliasStore::with_salt("anthropic-alias-test");
+        let raw = format!("ses_{}", "metadatauser1234");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-opencode-session-id", raw.parse().unwrap());
+        let ctx = crate::pipeline::SessionContext::from_headers(
+            &headers, "auto".into(), crate::pipeline::RouterCfg::default(),
+        ).with_aliases(&store);
+        let target = anthropic_target(None);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "user": raw, "max_tokens": 16});
+        let out = openai_to_anthropic_aliased(&body, &target, &ctx.aliases, Some(&store));
+        let uid = out["metadata"]["user_id"].as_str().expect("user_id present");
+        assert_eq!(uid, store.claude_alias_for(&raw), "metadata.user_id is the UUID-shaped claude alias");
+        assert!(!uid.starts_with("ses_"), "never the ses_ alias: {uid}");
+    }
+
+    #[test]
+    fn metadata_user_id_ordinary_user_gets_stable_alias() {
+        let store = crate::session_alias::SessionAliasStore::with_salt("anthropic-alias-test");
+        let target = anthropic_target(None);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "user": "someone@example.com", "max_tokens": 16});
+        let aliases = crate::session_alias::SessionAliases::default();
+        let out1 = openai_to_anthropic_aliased(&body, &target, &aliases, Some(&store));
+        let out2 = openai_to_anthropic_aliased(&body, &target, &aliases, Some(&store));
+        let uid1 = out1["metadata"]["user_id"].as_str().expect("ordinary user kept as alias, not dropped");
+        assert_ne!(uid1, "someone@example.com", "raw ordinary user never relayed");
+        assert_eq!(uid1, out2["metadata"]["user_id"].as_str().unwrap(), "stable alias");
+        assert_eq!(uid1.len(), 36, "UUID-shaped on Anthropic surface: {uid1}");
+    }
+
+    #[test]
+    fn metadata_only_user_id_gets_claude_uuid_alias() {
+        // R4: client-supplied metadata.user_id without body.user must
+        // still alias (UUID via the claude alias), not relay raw.
+        let store = crate::session_alias::SessionAliasStore::with_salt("anthropic-alias-test");
+        let raw = format!("ses_{}", "metadataonly1234");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-opencode-session-id", raw.parse().unwrap());
+        let ctx = crate::pipeline::SessionContext::from_headers(
+            &headers, "auto".into(), crate::pipeline::RouterCfg::default(),
+        ).with_aliases(&store);
+        let target = anthropic_target(None);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "metadata": {"user_id": raw}, "max_tokens": 16});
+        let out = openai_to_anthropic_aliased(&body, &target, &ctx.aliases, Some(&store));
+        let uid = out["metadata"]["user_id"].as_str().expect("user_id present");
+        assert_eq!(uid, store.claude_alias_for(&raw), "metadata-only user_id becomes the UUID claude alias");
+        assert_eq!(uid.len(), 36, "UUID-shaped: {uid}");
+        assert!(!out.to_string().contains(&raw), "raw id never on the Anthropic wire: {out}");
+    }
+
+    #[test]
+    fn alias_shaped_user_id_gets_uuid_not_ses_alias() {
+        // R5: ses_-shaped input (already an alias) must resolve to the
+        // UUID claude alias — via the store, and skipping a map_value
+        // hit that is itself the ses_ session alias.
+        let store = crate::session_alias::SessionAliasStore::with_salt("anthropic-alias-test");
+        let raw = format!("ses_{}", "aliasshaped12345");
+        let ses_alias = store.alias_for(&raw);
+        let expected_uuid = store.claude_alias_for(&raw);
+        let target = anthropic_target(None);
+        // Case 1: body.user IS the ses_ alias (store resolves original).
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "user": ses_alias, "max_tokens": 16});
+        let out = openai_to_anthropic_aliased(&body, &target, &crate::session_alias::SessionAliases::default(), Some(&store));
+        let uid = out["metadata"]["user_id"].as_str().expect("user_id present");
+        assert_eq!(uid, expected_uuid, "alias-shaped user resolves to UUID alias");
+        assert!(!uid.starts_with("ses_"), "never the ses_ shape: {uid}");
+        // Case 2: aliases map the raw id to the ses_ session alias only;
+        // that fallthrough must be skipped for the UUID fallback.
+        let aliases = crate::session_alias::SessionAliases {
+            session: Some(ses_alias.clone()),
+            session_raw: Some(raw.clone()),
+            ..Default::default()
+        };
+        let body2 = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "user": raw, "max_tokens": 16});
+        let out2 = openai_to_anthropic_aliased(&body2, &target, &aliases, Some(&store));
+        let uid2 = out2["metadata"]["user_id"].as_str().expect("user_id present");
+        assert_eq!(uid2, expected_uuid, "ses_ map_value hit skipped for UUID fallback");
     }
 
     fn sse_frames(events: &[(&str, Value)]) -> Vec<u8> {

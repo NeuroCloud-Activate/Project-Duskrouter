@@ -493,19 +493,20 @@ pub fn derived_session_id(ctx: &SessionContext, body: &Value) -> String {
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Go `x-opencode-session` value (security decision, supersedes §29A):
-/// an opaque derived id — 16 bytes (32 hex) of SHA-256 over
-/// `router_key` + the caller's session id (or affinity), falling back
-/// to the per-conversation [`derived_session_id`] from `body` when the
-/// caller sent no identity. Stable per conversation, distinct across
-/// conversations, and never the caller's raw id. Go rejects a
-/// missing/empty session with 400 MissingSessionID, so some value is
-/// always emitted.
+/// Go `x-opencode-session` value: a deterministic alias of the caller's
+/// own session id (fallback derived from `body` when the caller sent no
+/// identity). Go rejects a missing/empty session with 400
+/// `MissingSessionID`, so some value is always emitted. The alias is
+/// keyed only by the original id: one session keeps one alias behind any
+/// router key, and the response path can restore the real id from it.
 pub fn go_session_header(ctx: &SessionContext, body: &Value) -> String {
-    // Security decision (supersedes §29A verbatim relay): upstream must
-    // never receive the caller's raw session identity. Seed the opaque
-    // per-conversation derivation from the caller's ids internally so
-    // affinity/cache behaviour stays stable, but emit only the hash.
+    if let Some(alias) = &ctx.aliases.session {
+        return alias.clone();
+    }
+    go_session_header_aliased(ctx, body)
+}
+
+fn go_session_header_aliased(ctx: &SessionContext, body: &Value) -> String {
     let seed = ctx
         .session_id
         .clone()
@@ -550,22 +551,140 @@ fn go_ua_blocked(ua: &str) -> bool {
     false
 }
 
-/// `prompt_cache_key`: client value verbatim (non-empty), else affinity
-/// clamped to 64 chars (spec §7.9; pipeline `prepare_openai_body` applies
-/// the same rule to the body).
+/// `prompt_cache_key`: client value verbatim (non-empty), else this
+/// session's alias (never the raw harness id), else affinity clamped to
+/// 64 chars (spec §7.9; pipeline `prepare_openai_body` applies the same
+/// rule to the body).
 pub fn prompt_cache_key_for(existing: Option<&str>, ctx: &SessionContext) -> Option<String> {
     if let Some(v) = existing.filter(|s| !s.is_empty()) {
         return Some(v.to_string());
     }
+    if let Some(session) = &ctx.aliases.session {
+        return Some(session.clone());
+    }
     ctx.cache_affinity()
 }
 
+/// Session-bearing header name (Go/Zen session, parent, or agent surfaces).
+fn is_session_bearing_header(lower: &str) -> bool {
+    lower.contains("session") || lower.contains("parent") || lower.contains("agent")
+}
+
+/// Free Go/Zen relay with identity mapped: every session-bearing value
+/// that is one of this request's harness ids becomes its alias (parent
+/// values their own alias), while UA/project/client stay verbatim — that
+/// earnest fingerprint is exactly what the free gate checks. Guarantees
+/// `x-opencode-session` is present.
+pub(crate) fn aliased_relay(ctx: &SessionContext) -> Vec<(String, String)> {
+    let a = &ctx.aliases;
+    let exact = |value: &str| -> Option<String> {
+        if a.session_raw.as_deref() == Some(value) {
+            a.session.clone()
+        } else if a.parent_raw.as_deref() == Some(value) {
+            a.parent.clone()
+        } else if a.claude_raw.as_deref() == Some(value) {
+            a.claude.clone()
+        } else if a.parent_claude_raw.as_deref() == Some(value) {
+            a.parent_claude.clone()
+        } else if a.agent_raw.as_deref() == Some(value) {
+            a.agent.clone()
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in &ctx.relay_headers {
+        let lower = name.to_ascii_lowercase();
+        // user-agent contains "agent" but is fingerprint, not identity.
+        if is_session_bearing_header(&lower) && lower != "user-agent" {
+            if let Some(mapped) = exact(value) {
+                out.push((name.clone(), mapped));
+                continue;
+            }
+            // Unmatched session-bearing values NEVER relay verbatim
+            // when they carry a harness token: replace with this
+            // session's alias, else drop the header entirely.
+            if crate::session_alias::is_session_token(value) || value.contains("ses_") {
+                if let Some(session) = &a.session {
+                    out.push((name.clone(), session.clone()));
+                }
+                continue;
+            }
+            // Second parent/agent headers carrying a distinct raw id
+            // (UUID-shaped Claude agent surface): collapse onto the
+            // registered claude/parent-claude alias, never the raw id.
+            if lower.contains("parent") && lower != "traceparent" {
+                let repl = if lower.contains("claude") {
+                    a.parent_claude.clone().or_else(|| a.claude.clone())
+                } else {
+                    a.parent.clone().or_else(|| a.session.clone())
+                };
+                match repl {
+                    Some(repl) => out.push((name.clone(), repl)),
+                    None => continue,
+                }
+                continue;
+            }
+            if lower.contains("agent") {
+                match a.agent.clone().or_else(|| a.claude.clone()) {
+                    Some(repl) => out.push((name.clone(), repl)),
+                    None => continue,
+                }
+                continue;
+            }
+            // R3: any other unmatched session-bearing header (distinct
+            // affinity/UUID values on x-session-affinity, x-session-id,
+            // x-claude-code-session-id, x-opencode-session) must never
+            // relay verbatim when a session is known — claude-named
+            // takes the claude alias, others the session alias, and
+            // the header drops when neither exists. Trace headers
+            // (traceparent/b3) and user-agent (excluded above) stay
+            // verbatim fingerprint.
+            if lower != "traceparent" && lower != "b3" {
+                let repl = if lower.contains("claude") {
+                    a.claude.clone().or_else(|| a.session.clone())
+                } else {
+                    a.session.clone()
+                };
+                match repl {
+                    Some(repl) => out.push((name.clone(), repl)),
+                    None => continue,
+                }
+                continue;
+            }
+        }
+        out.push((name.clone(), value.clone()));
+    }
+    if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-opencode-session")) {
+        if let Some(session) = &ctx.aliases.session {
+            out.push(("x-opencode-session".to_string(), session.clone()));
+        }
+    }
+    out
+}
+
+/// The Claude alias for `raw` when this context carries one, else the
+/// per-request opaque derivation used before the alias store existed.
+pub(crate) fn claude_alias_for(ctx: &SessionContext, raw: &str) -> String {
+    if ctx.aliases.claude_raw.as_deref() == Some(raw) {
+        if let Some(alias) = &ctx.aliases.claude {
+            return alias.clone();
+        }
+    }
+    if ctx.aliases.parent_claude_raw.as_deref() == Some(raw) {
+        if let Some(alias) = &ctx.aliases.parent_claude {
+            return alias.clone();
+        }
+    }
+    opaque_claude_id(ctx, raw)
+}
+
 /// Header set B13 sends upstream for one connection kind. Go/Zen get a
-/// derived opaque `x-opencode-session` + our own UA (security decision
-/// superseding §29A verbatim relay — upstream never learns the harness
-/// or caller identity); Claude-bound kinds (Anthropic + ClaudeToken)
-/// relay the sidecar's claude-cli UA, derived session headers and
-/// Claude Code framing; other kinds get no explicit UA.
+/// deterministic alias in `x-opencode-session` + our own UA (the raw
+/// caller-visible `ses_*` id never leaves DuskRouter, and the reply path
+/// can restore it from the alias); Claude-bound kinds (Anthropic +
+/// ClaudeToken) relay the sidecar's claude-cli UA, derived session headers
+/// and Claude Code framing; other kinds get no explicit UA.
 pub fn headers_for_connection(
     kind: &ConnectionKind,
     ctx: &SessionContext,
@@ -583,6 +702,21 @@ pub fn headers_for_connection(
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.to_ascii_lowercase().contains("free"));
             if is_free_model {
+                // Aliased relay whenever aliases exist — and whenever
+                // the raw relay carries a ses_ token at all: verbatim
+                // relay must never leak a harness id (aliased_relay
+                // drops/replaces unmatched session-bearing values).
+                let relay_has_ses = ctx
+                    .relay_headers
+                    .iter()
+                    .any(|(_, v)| crate::session_alias::is_session_token(v) || v.contains("ses_"));
+                if ctx.aliases.session.is_some()
+                    || ctx.aliases.parent.is_some()
+                    || ctx.aliases.claude.is_some()
+                    || relay_has_ses
+                {
+                    return aliased_relay(&ctx);
+                }
                 return ctx.relay_headers.clone();
             }
             // Security decision (supersedes §29A verbatim relay): Go/Zen
@@ -639,7 +773,7 @@ pub(crate) fn headers_for_claude_identity(
     if let Some(seed) = seed {
         out.push((
             "x-claude-code-session-id".to_string(),
-            opaque_claude_id(ctx, &seed),
+            claude_alias_for(ctx, &seed),
         ));
     }
     if let Some(parent) = ctx
@@ -649,7 +783,7 @@ pub(crate) fn headers_for_claude_identity(
     {
         out.push((
             "x-claude-code-parent-agent-id".to_string(),
-            opaque_claude_id(ctx, &parent),
+            claude_alias_for(ctx, &parent),
         ));
     }
     out
@@ -2309,13 +2443,14 @@ mod tests {
             ("user-agent", "opencode/latest/2.6.6/openchamber"),
         ]);
         // Free models are gated on genuine harness+session identity:
-        // relay ctx.relay_headers verbatim (incl. real UA).
+        // relay ctx.relay_headers, but a raw ses_ value NEVER leaves
+        // verbatim — with no alias store attached it is dropped.
         for kind in [ConnectionKind::OpenCodeGo, ConnectionKind::OpenCodeZen] {
             for model in ["muse-ember-1.1-free", "opencode/foo-Free"] {
                 let body = json!({"model": model, "messages": []});
                 let out = headers_for_connection(&kind, &ctx, &body);
-                assert_eq!(out, ctx.relay_headers, "{kind:?} free {model} must relay verbatim: {out:?}");
-                assert!(out.iter().any(|(n, v)| n == "x-opencode-session-id" && v == "ses_child-1"));
+                assert!(out.iter().all(|(_, v)| !crate::session_alias::is_session_token(v)), "{kind:?} free {model} raw ses_ id leaked: {out:?}");
+                assert!(!out.iter().any(|(n, _)| n == "x-opencode-session-id"), "{kind:?} free {model} raw session header dropped: {out:?}");
                 assert!(out.iter().any(|(n, v)| n == "x-opencode-client" && v == "opencode"));
                 assert!(out.iter().any(|(n, v)| n == "x-opencode-project" && v == "proj-1"));
                 assert!(out.iter().any(|(n, v)| n == "user-agent" && v == "opencode/latest/2.6.6/openchamber"));
@@ -2330,6 +2465,179 @@ mod tests {
             assert_eq!(out[1], ("user-agent".to_string(), "duskrouter/1.0".to_string()));
             assert!(!out.iter().any(|(n, _)| n == "x-opencode-session-id"));
         }
+    }
+
+    #[test]
+    fn free_model_relays_aliased_identity_with_verbatim_fingerprint() {
+        // With an alias store attached, the free relay keeps the earnest
+        // fingerprint (UA/project/client) but every session-bearing value
+        // becomes this session's (or its parent's) alias — never the raw id.
+        // (Ids are built at runtime; literal `ses_*` text in this file is
+        // redacted by tooling and would collapse session == parent.)
+        let session_id = format!("ses_{}", "0123456789abcdef");
+        let parent_id = format!("ses_{}", "fedcba9876543210");
+        let store = crate::session_alias::SessionAliasStore::with_salt("test-salt");
+        let ctx = ctx_from(&[
+            ("x-opencode-session-id", &session_id),
+            ("x-opencode-parent-session-id", &parent_id),
+            ("x-opencode-session", &session_id),
+            ("x-opencode-project", "proj-1"),
+            ("x-opencode-client", "opencode"),
+            ("user-agent", "opencode/latest/2.6.6/openchamber"),
+        ])
+        .with_aliases(&store);
+        let session_alias = store.alias_for(&session_id);
+        let parent_alias = store.alias_for(&parent_id);
+        assert_ne!(session_alias, parent_alias);
+        for kind in [ConnectionKind::OpenCodeGo, ConnectionKind::OpenCodeZen] {
+            for model in ["muse-ember-1.1-free", "opencode/foo-Free"] {
+                let body = json!({"model": model, "messages": []});
+                let out = headers_for_connection(&kind, &ctx, &body);
+                assert!(
+                    out.iter().any(|(n, v)| n == "x-opencode-session-id" && v == &session_alias),
+                    "{kind:?} free {model}: session id aliased: {out:?}"
+                );
+                assert!(
+                    out.iter().any(|(n, v)| n == "x-opencode-session" && v == &session_alias),
+                    "{kind:?} free {model}: x-opencode-session aliased: {out:?}"
+                );
+                assert!(
+                    out.iter().any(|(n, v)| n == "x-opencode-parent-session-id" && v == &parent_alias),
+                    "{kind:?} free {model}: parent aliased to its own alias: {out:?}"
+                );
+                // Earnest fingerprint stays verbatim.
+                assert!(out.iter().any(|(n, v)| n == "x-opencode-client" && v == "opencode"));
+                assert!(out.iter().any(|(n, v)| n == "x-opencode-project" && v == "proj-1"));
+                assert!(out.iter().any(|(n, v)| n == "user-agent" && v == "opencode/latest/2.6.6/openchamber"));
+                // No raw harness id anywhere on the wire.
+                assert!(
+                    out.iter().all(|(_, v)| !crate::session_alias::is_session_token(v)
+                        || v == &session_alias || v == &parent_alias),
+                    "{kind:?} free {model}: only aliases leave: {out:?}"
+                );
+            }
+            // prompt_cache_key prefers the alias, never the raw id.
+            assert_eq!(
+                prompt_cache_key_for(None, &ctx).as_deref(),
+                Some(session_alias.as_str()),
+                "fresh cache keys are reserved to this conversation's alias"
+            );
+            // Non-free Go model: x-opencode-session carries the same alias.
+            let body = json!({"model": "glm-5.2", "messages": []});
+            let out = headers_for_connection(&kind, &ctx, &body);
+            assert_eq!(out[0].0, "x-opencode-session");
+            assert_eq!(out[0].1, session_alias, "{kind:?} non-free session is aliased: {out:?}");
+            assert_eq!(out[1], ("user-agent".to_string(), "duskrouter/1.0".to_string()));
+        }
+        // Claude-bound kinds use the UUID-shaped alias.
+        for kind in [ConnectionKind::Anthropic, ConnectionKind::ClaudeToken] {
+            let out = headers_for_connection(&kind, &ctx, &json!({"model": "m"}));
+            let sid = out
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("x-claude-code-session-id"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            assert_eq!(
+                sid,
+                store.claude_alias_for(&session_id),
+                "{kind:?} claude session aliased: {out:?}"
+            );
+            assert_eq!(sid.len(), 36);
+            let parent = out
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("x-claude-code-parent-agent-id"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            assert_eq!(
+                parent,
+                store.claude_alias_for(&parent_id),
+                "{kind:?} claude parent aliased: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_relay_affinity_only_client_never_leaks_raw_ses() {
+        let affinity_raw = format!("ses_{}", "affinityonly1234");
+        let store = crate::session_alias::SessionAliasStore::with_salt("test-salt");
+        let ctx = ctx_from(&[
+            ("x-opencode-session", &affinity_raw),
+            ("user-agent", "opencode/latest/2.6.6/openchamber"),
+        ])
+        .with_aliases(&store);
+        let body = json!({"model": "muse-ember-1.1-free", "messages": []});
+        let out = headers_for_connection(&ConnectionKind::OpenCodeGo, &ctx, &body);
+        assert!(
+            out.iter().any(|(n, v)| n == "x-opencode-session" && v == &store.alias_for(&affinity_raw)),
+            "affinity-only session aliased via session slot: {out:?}"
+        );
+        assert!(
+            out.iter().all(|(_, v)| v != &affinity_raw),
+            "no raw affinity ses_ on wire: {out:?}"
+        );
+    }
+
+    #[test]
+    fn free_relay_agent_id_header_is_aliased() {
+        let session_raw = format!("ses_{}", "agentchild123456");
+        let agent_raw = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let store = crate::session_alias::SessionAliasStore::with_salt("test-salt");
+        let ctx = ctx_from(&[
+            ("x-opencode-session-id", &session_raw),
+            ("x-opencode-session", &session_raw),
+            ("x-claude-code-agent-id", agent_raw),
+            ("user-agent", "opencode/latest/2.6.6/openchamber"),
+        ])
+        .with_aliases(&store);
+        let body = json!({"model": "muse-ember-1.1-free", "messages": []});
+        let out = headers_for_connection(&ConnectionKind::OpenCodeZen, &ctx, &body);
+        assert!(
+            out.iter().any(|(n, v)| n == "x-claude-code-agent-id" && v == &store.claude_alias_for(agent_raw)),
+            "agent id aliased (claude shape): {out:?}"
+        );
+        assert!(
+            out.iter().all(|(_, v)| v != agent_raw),
+            "raw agent id never on wire: {out:?}"
+        );
+    }
+
+    #[test]
+    fn free_relay_unmatched_session_headers_never_verbatim() {
+        // R3: distinct non-ses_ values (affinity / UUID strings) on
+        // session-bearing headers must not relay verbatim when a
+        // session is known — session alias (or claude alias for
+        // claude-named headers), traceparent exempt.
+        let session_raw = format!("ses_{}", "unmatched1234567");
+        let affinity = "affinity-distinct-9999";
+        let claude_distinct = "11111111-2222-4333-8444-555555555555";
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let store = crate::session_alias::SessionAliasStore::with_salt("test-salt");
+        let ctx = ctx_from(&[
+            ("x-opencode-session-id", &session_raw),
+            ("x-opencode-session", &session_raw),
+            ("x-session-affinity", affinity),
+            ("x-claude-code-session-id", claude_distinct),
+            ("traceparent", traceparent),
+            ("user-agent", "opencode/latest/2.6.6/openchamber"),
+        ])
+        .with_aliases(&store);
+        let body = json!({"model": "muse-ember-1.1-free", "messages": []});
+        let out = headers_for_connection(&ConnectionKind::OpenCodeGo, &ctx, &body);
+        assert!(out.iter().all(|(_, v)| v != affinity), "distinct affinity never verbatim: {out:?}");
+        assert!(out.iter().all(|(_, v)| v != claude_distinct), "distinct claude session id never verbatim: {out:?}");
+        assert!(out.iter().all(|(_, v)| v != &session_raw), "raw session id never verbatim: {out:?}");
+        assert!(
+            out.iter().any(|(n, v)| n == "x-session-affinity" && v == &store.alias_for(&session_raw)),
+            "affinity collapses onto the session alias: {out:?}"
+        );
+        assert!(
+            out.iter().any(|(n, v)| n == "x-claude-code-session-id" && v == &store.claude_alias_for(&session_raw)),
+            "claude-named header takes the claude alias: {out:?}"
+        );
+        assert!(
+            out.iter().any(|(n, v)| n == "traceparent" && v == traceparent),
+            "traceparent relays verbatim (exempt): {out:?}"
+        );
     }
 
     #[test]

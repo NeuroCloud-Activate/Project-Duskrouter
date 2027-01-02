@@ -50,6 +50,7 @@ pub mod repair;
 pub mod redact;
 pub mod rest;
 pub mod sessions;
+pub mod session_alias;
 pub mod ssrf;
 pub mod store;
 pub mod systemone;
@@ -98,10 +99,17 @@ struct StateInner {
     quality_judge: std::sync::Mutex<Option<Arc<quality::LocalQualityJudge>>>,
     /// Cloudflare Access RS256 key cache (kid -> n/e) + fetch instant.
     cf_access_keys: std::sync::Mutex<Option<(std::time::Instant, Vec<auth::CfAccessKey>)>>,
+    /// Outbound session-id alias store (deterministic, persisted, reversible).
+    /// Ephemeral by default; replaced with the DB-backed store in
+    /// `try_with_data_dir`. Behind a mutex because `StateInner` is shared
+    /// through one `Arc` (same convention as `auth` above).
+    aliases: std::sync::Mutex<Arc<session_alias::SessionAliasStore>>,
     /// Test-only override for the Access certs URL (wiremock stand-in).
     #[cfg(test)]
     cf_access_certs_url_override: std::sync::Mutex<Option<String>>,
 }
+
+
 
 impl std::fmt::Debug for StateInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -149,6 +157,9 @@ impl AppState {
                 quality_store: std::sync::Mutex::new(None),
                 quality_judge: std::sync::Mutex::new(None),
                 cf_access_keys: std::sync::Mutex::new(None),
+                aliases: std::sync::Mutex::new(Arc::new(
+                    session_alias::SessionAliasStore::ephemeral(),
+                )),
                 #[cfg(test)]
                 cf_access_certs_url_override: std::sync::Mutex::new(None),
             }),
@@ -555,6 +566,26 @@ impl AppState {
             .clone()
     }
 
+    /// Outbound session-id alias store (deterministic, reversible).
+    pub fn aliases(&self) -> Arc<session_alias::SessionAliasStore> {
+        Arc::clone(
+            &self
+                .inner
+                .aliases
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
+    /// Wire a store-backed alias store (called once at data-dir open).
+    pub fn with_alias_store(self, aliases: Arc<session_alias::SessionAliasStore>) -> Self {
+        {
+            let mut slot = self.inner.aliases.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = aliases;
+        }
+        self
+    }
+
     /// Wire a real auth service (Task 22): replaces the test seams
     /// (`StaticKeysVerifier` / `NoopBudgetChecker`) with the
     /// store-backed verifier + budget checker, and registers the
@@ -755,6 +786,14 @@ impl AppState {
                     Arc::new(move |id: &str, _: &upstream::Candidate| s.provider_key(id))
                 },
             )
+            // ponytail: shim until the upstream.rs owner lands
+            // `ReqwestUpstreamClient::with_alias_store` (inherent) — then
+            // delete this trait and the inherent method takes over. The
+            // alias store is already applied on every request through the
+            // pipelined `SessionContext.aliases`; the client-side store is
+            // what lets upstream body tokens become aliases instead of the
+            // placeholder redaction.
+            .with_alias_store(self.aliases())
             // FIX-D2 wiring: live provider keys seed chat error-frame
             // redaction (`provider_keys()` yields `Map<String, Value>`;
             // filter to string values). Closure so key rotation is
@@ -888,9 +927,14 @@ impl AppState {
 
     fn try_with_data_dir(self, dir: &std::path::Path) -> Result<Self, String> {
         let store = store::Store::open(dir).map_err(|e| format!("store open failed: {e}"))?;
-        let svc = auth::AuthService::open(dir.to_path_buf(), Arc::new(store))
+        let store = Arc::new(store);
+        let svc = auth::AuthService::open(dir.to_path_buf(), store.clone())
             .map_err(|e| format!("auth service open failed: {e}"))?;
-        Ok(self.with_auth_service(svc.clone()).with_live_engine(dir, svc))
+        let aliases = Arc::new(session_alias::SessionAliasStore::new(store));
+        Ok(self
+            .with_alias_store(aliases)
+            .with_auth_service(svc.clone())
+            .with_live_engine(dir, svc))
     }
 
     /// Env-configured data dir for the binary: `DUSKROUTER_DATA_DIR`

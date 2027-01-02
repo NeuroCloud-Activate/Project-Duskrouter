@@ -1726,24 +1726,42 @@ fn is_public_api(path: &str) -> bool {
 /// `lib.rs`). Resolves Bearer master/virtual keys and GUI sessions,
 /// enforces the shared route→permission table (default deny), checks
 /// session CSRF for browser writes, then injects the inner-CSRF
-/// token so the legacy proxy gate passes. No-op when no auth service
-/// is configured (legacy/test mode): warn — the production `serve`
-/// path is fail-closed (`main.rs` `with_data_dir_required`), so /api
-/// without an auth service means the lenient `with_data_dir` variant
-/// or embedded use was chosen and /api is unauthenticated.
+/// token so the legacy proxy gate passes.
+///
+/// Fail-closed: with no auth service configured there is no way to
+/// verify a caller, so `/api` and `/mcp` answer 401 instead of being
+/// served unauthenticated. Only the pre-auth routes the wizard needs
+/// (`is_public_api`) and non-`/api` paths (`/healthz`, `/readyz`, GUI)
+/// still pass through; the public handlers answer for themselves
+/// (`setup_status` → `needsSetup`, `login`/`bootstrap` → 409
+/// `auth_not_configured`).
 pub async fn api_auth_middleware(
     state: axum::extract::State<crate::AppState>,
     mut req: Request<Body>,
     next: middleware::Next,
 ) -> Response {
     let path = req.uri().path().to_string();
-    if path != "/api" && !path.starts_with("/api/") {
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let is_mcp = path == "/mcp" || path.starts_with("/mcp/");
+    if !is_api && !is_mcp {
         return next.run(req).await;
     }
     let Some(svc) = state.0.auth_service() else {
-        tracing::warn!(path = %path, "no auth service configured: /api served unauthenticated (production serve path must use with_data_dir_required)");
+        if is_mcp || !is_public_api(&path) {
+            tracing::warn!(path = %path, "no auth service configured: /api and /mcp fail closed (401)");
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+                "missing or invalid API key",
+            );
+        }
         return next.run(req).await;
     };
+    if !is_api {
+        // `/mcp` has its own bearer layer (`mcp_bearer_middleware`);
+        // only the no-service case above concerns this middleware.
+        return next.run(req).await;
+    }
     let method = req.method().as_str().to_string();
     let is_write = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
 
@@ -2733,5 +2751,49 @@ mod tests {
             Some("sk-existing"),
             "existing keys unchanged in memory"
         );
+    }
+
+    // Fail-closed: with no auth service configured, /api and /mcp must
+    // 401 (never serve unauthenticated). Public /api routes the GUI
+    // needs pre-auth (/api/setup/status) and /healthz stay reachable.
+    #[tokio::test]
+    async fn api_middleware_fails_closed_without_auth_service() {
+        use axum::routing::{get, post};
+        let state = crate::AppState::new();
+        assert!(state.auth_service().is_none(), "precondition: no auth service");
+        let app = axum::Router::new()
+            .route("/api/config", get(|| async { "ok" }))
+            .route("/api/setup/status", get(|| async { "ok" }))
+            .route("/mcp", post(|| async { "ok" }))
+            .route("/healthz", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(state, api_auth_middleware));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        let resp = client.get(format!("http://{addr}/api/config")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "no-auth-service /api must fail closed");
+        assert_eq!(resp.headers()["x-should-retry"], "false");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "invalid_api_key");
+
+        let resp = client
+            .post(format!("http://{addr}/mcp"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "no-auth-service /mcp must fail closed");
+
+        let resp = client.get(format!("http://{addr}/api/setup/status")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "public setup status stays reachable without auth service");
+
+        let resp = client.get(format!("http://{addr}/healthz")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "/healthz stays unauthenticated");
+        server.abort();
     }
 }

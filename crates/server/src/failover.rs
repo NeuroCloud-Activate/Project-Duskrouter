@@ -220,17 +220,20 @@ pub fn is_bridge_setup_failure(err: &UpstreamError) -> bool {
         || m.contains("bridge gate closed")
 }
 
-/// MissingSessionID / entitlement failures are relay/plan faults, not
-/// model faults: the model is healthy, the caller's identity or plan is
-/// wrong, so cooling the ref would only punish the next caller. Never
-/// cool (the graph may still walk on). Statement order matters: these
-/// win over status, exactly like `classify_connection_error`.
+/// MissingSessionID / entitlement / training-data-gate failures are
+/// account faults, not model faults: the model is healthy, the
+/// caller's identity, plan, or account console setting is wrong, so
+/// cooling the ref would only punish the next caller. Never cool
+/// (the graph may still walk on to a sibling account). Statement
+/// order matters: these win over status, exactly like
+/// `classify_connection_error`.
 pub fn is_session_entitlement_failure(err: &UpstreamError) -> bool {
     let m = err.message.to_lowercase();
     m.contains("missingsessionid")
         || m.contains("missing x-opencode-session")
         || m.contains("entitlementerror")
         || m.contains("entitlement_error")
+        || crate::upstream::is_training_data_gate(&err.message)
 }
 
 /// Request-shaped bridge failures: one malformed tool reply (or one

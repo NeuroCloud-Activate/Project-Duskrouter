@@ -751,13 +751,42 @@ pub(crate) fn prune_unserved_bare_refs(
 
 // -------------------------------------------------------------- providers
 
-fn models_url_for(base: &str, gemini_kind: bool) -> String {
+fn is_claude_sidecar(conn: &Value) -> bool {
+    conn.get("claudeSidecar").and_then(Value::as_bool) == Some(true)
+}
+
+fn models_url_for(base: &str, conn: &Value) -> String {
     let base = base.trim_end_matches('/');
-    if base.ends_with("/v1") || (gemini_kind && base.ends_with("/openai")) {
+    if is_claude_sidecar(conn) {
+        // claudeSidecar serves /healthz (flat model list), not
+        // /v1/models; probing the latter 404s (lib.rs precedent).
+        format!("{base}/healthz")
+    } else if base.ends_with("/v1")
+        || (matches!(crate::connections::ConnectionKind::parse(conn.get("type").and_then(Value::as_str).unwrap_or("")), crate::connections::ConnectionKind::Gemini) && base.ends_with("/openai"))
+    {
         format!("{base}/models")
     } else {
         format!("{base}/v1/models")
     }
+}
+
+/// Sidecar `/healthz` pass gate: a non-empty models list, present as
+/// flat strings (`["sonnet", ...]`) or id objects. Never `logged_in`
+/// (live sidecar reports false after a successful login).
+fn healthz_models_present(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("models").and_then(Value::as_array).cloned())
+        .is_some_and(|arr| {
+            arr.iter().any(|e| match e {
+                Value::String(s) => !s.trim().is_empty(),
+                _ => ["id", "model", "name"].iter().any(|k| {
+                    e.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                }),
+            })
+        })
 }
 
 /// Hardened client for server-initiated fetches (I4): never follow
@@ -770,7 +799,8 @@ fn xi_api_key_for(conn: &Value) -> bool {
 }
 
 fn anthropic_version_for(conn: &Value) -> bool {
-matches!(
+!is_claude_sidecar(conn)
+&& matches!(
 crate::connections::ConnectionKind::parse(conn.get("type").and_then(Value::as_str).unwrap_or("")),
 crate::connections::ConnectionKind::ClaudeToken | crate::connections::ConnectionKind::Anthropic
 )
@@ -1453,25 +1483,37 @@ pub async fn test_provider(
     let effective = body_key
         .clone()
         .or_else(|| svc(&state).and_then(|s| s.provider_key(&id)));
-    let url = models_url_for(&base, matches!(crate::connections::ConnectionKind::parse(conn.get("type").and_then(Value::as_str).unwrap_or("")), crate::connections::ConnectionKind::Gemini));
+    let sidecar = is_claude_sidecar(&conn);
+    let url = models_url_for(&base, &conn);
     let extra: Vec<String> = effective.clone().into_iter().collect();
-    let (status, ms, cause, hint) = match fetch_models(&url, effective.as_deref(), anthropic_version_for(&conn), xi_api_key_for(&conn)).await {
+    // Sidecar /healthz is unauthenticated: never send the saved/body
+    // key as Bearer/x-api-key there (its gate is the bridge-secret
+    // header on chat routes only). `effective` still drives scrubbing,
+    // the key hint, and record_provider_test below.
+    let probe_key: Option<String> = if sidecar { None } else { effective.clone() };
+    let (status, ms, cause, hint, models_ok) = match fetch_models(&url, probe_key.as_deref(), anthropic_version_for(&conn), xi_api_key_for(&conn)).await {
         Ok((status, body, ms)) => {
             let scrubbed = scrub_text(&state, &extra, &body);
-            let (cause, hint) = classify_hint_for_kind(
+            let (mut cause, mut hint) = classify_hint_for_kind(
                 status,
                 &body,
                 &scrubbed,
                 Some(crate::connections::ConnectionKind::parse(conn.get("type").and_then(Value::as_str).unwrap_or(""))),
             );
-            (status, ms, cause, hint)
+            let mut models_ok = true;
+            if sidecar && (200..300).contains(&status) && !healthz_models_present(&body) {
+                models_ok = false;
+                cause = "no_models".to_string();
+                hint = "Claude sidecar health check returned no models.".to_string();
+            }
+            (status, ms, cause, hint, models_ok)
         }
-        Err(_) => (0u16, 0u64, "network".to_string(), "Could not reach the provider. Check the address and network connectivity.".to_string()),
+        Err(_) => (0u16, 0u64, "network".to_string(), "Could not reach the provider. Check the address and network connectivity.".to_string(), true),
     };
     // Persist the outcome as readiness evidence so the Providers row
     // reflects this test immediately and keeps it until the next one.
     // Key hint only, never the key itself.
-    let test_ok = (200..300).contains(&status);
+    let test_ok = (200..300).contains(&status) && models_ok;
     let key_hint = effective.as_deref().map(crate::auth::key_hint);
     if let Some(catalog) = state.proxy_runtime().catalog.as_ref() {
         catalog.record_provider_test(
@@ -1485,7 +1527,7 @@ pub async fn test_provider(
     }
     ok(json!({
         "id": id,
-        "ok": (200..300).contains(&status),
+        "ok": test_ok,
         "status": status,
         "ms": ms,
         "cause": cause,
@@ -1829,7 +1871,9 @@ async fn refresh_one_conn(
         return Err(err(StatusCode::BAD_REQUEST, "ssrf_blocked", e));
     }
     let key = svc(state).and_then(|s| s.provider_key(id));
-    let (status, body, _ms) = fetch_models(&models_url_for(&base, matches!(crate::connections::ConnectionKind::parse(conn.get("type").and_then(Value::as_str).unwrap_or("")), crate::connections::ConnectionKind::Gemini)), key.as_deref(), anthropic_version_for(conn), xi_api_key_for(conn))
+    // Sidecar: /healthz is unauthenticated — send no key (see test_provider).
+    let probe_key: Option<String> = if is_claude_sidecar(conn) { None } else { key.clone() };
+    let (status, body, _ms) = fetch_models(&models_url_for(&base, conn), probe_key.as_deref(), anthropic_version_for(conn), xi_api_key_for(conn))
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, "upstream_error", scrub_text(state, &key.clone().into_iter().collect::<Vec<_>>(), &e)))?;
     if !(200..300).contains(&status) {
@@ -2214,6 +2258,7 @@ pub async fn dry_run(
         router_key: resolved.router_key.clone(),
         router_cfg: resolved.router_cfg.clone(),
         relay_headers: Vec::new(),
+        aliases: crate::session_alias::SessionAliases::default(),
     };
     let ana = crate::adapter::RequestAnalysis {
         purpose: crate::adapter::Purpose::Primary,
@@ -2352,8 +2397,21 @@ pub async fn setup_status(
     state: axum::extract::State<crate::AppState>,
     _req: Request<Body>,
 ) -> Response {
-    let needs = svc(&state).map(|s| s.needs_setup()).unwrap_or(true);
-    ok(json!({"needsSetup": needs, "bootstrapped": !needs}))
+    match svc(&state) {
+        Some(s) => {
+            let needs = s.needs_setup();
+            ok(json!({"needsSetup": needs, "bootstrapped": !needs, "authConfigured": true}))
+        }
+        // No auth service (no data dir): bootstrap would only 409
+        // auth_not_configured, so the wizard must not loop here —
+        // report not-configured with the remedy instead.
+        None => ok(json!({
+            "needsSetup": false,
+            "bootstrapped": false,
+            "authConfigured": false,
+            "guidance": "Auth is not configured on this server. Start DuskRouter with DUSKROUTER_DATA_DIR set (e.g. DUSKROUTER_DATA_DIR=/data in compose) and restart, then complete first-run setup."
+        })),
+    }
 }
 
 fn is_loopback_peer(peer: Option<&std::net::SocketAddr>) -> bool {
@@ -7513,6 +7571,61 @@ plain_req.headers.get("anthropic-version").is_none(),
 handle.abort();
 }
 
+/// Claude sidecar has no `/v1/models` (404 live); Test must probe the
+/// unauthenticated `/healthz` instead, with no Bearer/x-api-key and no
+/// `anthropic-version`, and pass on HTTP 200 + models present (never
+/// gated on `logged_in`, which the live sidecar reports false).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_provider_claude_sidecar_probes_healthz_without_auth() {
+let mock = MockServer::start().await;
+Mock::given(method("GET"))
+.and(wm_path("/sidecar/healthz"))
+.respond_with(ResponseTemplate::new(200).set_body_raw(
+r#"{"status":"ok","logged_in":false,"models":["sonnet","opus","haiku"]}"#,
+"application/json",
+))
+.mount(&mock)
+.await;
+let (_dir, mut state, master) = authed_state();
+state = state.with_config_value(json!({
+"duskrouter": {"connections": {
+"claude-sidecar-probe": {"type": "anthropic", "baseUrl": format!("{}/sidecar", mock.uri()), "claudeSidecar": true}
+}}
+}));
+let (base, handle) = spawn(state.clone()).await;
+let cli = client();
+let resp = cli
+.post(format!("{base}/api/providers/claude-sidecar-probe/test"))
+.bearer_auth(&master)
+.json(&json!({"apiKey": "bridge-secret-9999"}))
+.send()
+.await
+.unwrap();
+assert_eq!(resp.status(), 200);
+let body: Value = resp.json().await.unwrap();
+assert_eq!(body["ok"], true, "sidecar test must pass on healthz 200 + models: {body}");
+let reqs = mock.received_requests().await.unwrap();
+let paths: Vec<&str> = reqs.iter().map(|r| r.url.path()).collect();
+assert!(paths.iter().all(|p| !p.ends_with("/v1/models")), "sidecar must not probe /v1/models: {paths:?}");
+let health_req = reqs
+.iter()
+.find(|r| r.url.path() == "/sidecar/healthz")
+.unwrap_or_else(|| panic!("no request to /sidecar/healthz: {paths:?}"));
+assert!(
+health_req.headers.get("authorization").is_none(),
+"sidecar healthz probe must send no Bearer authorization"
+);
+assert!(
+health_req.headers.get("x-api-key").is_none(),
+"sidecar healthz probe must send no x-api-key"
+);
+assert!(
+health_req.headers.get("anthropic-version").is_none(),
+"sidecar healthz probe must suppress anthropic-version"
+);
+handle.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
         // Adapter-level shadow semantics through dry-run: forward =
@@ -7722,6 +7835,20 @@ async fn shadow_mode_forwards_baseline_and_logs_hypothetical() {
 
     // First-run bootstrap (username + password only) + session cookie;
     // the removed regenerate route must 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setup_status_without_auth_service_reports_not_configured() {
+        let state = crate::AppState::new();
+        let (base, handle) = spawn(state).await;
+        let cli = client();
+        let resp = cli.get(format!("{base}/api/setup/status")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["authConfigured"], false, "no service -> authConfigured false: {body}");
+        let guidance = body["guidance"].as_str().unwrap_or("");
+        assert!(guidance.contains("DUSKROUTER_DATA_DIR"), "guidance names the env var: {body}");
+        handle.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bootstrap_without_token_and_session_cookie() {
         let dir = tempfile::TempDir::new().unwrap();

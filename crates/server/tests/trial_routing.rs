@@ -77,6 +77,7 @@ fn ctx_child() -> duskrouter_server::pipeline::SessionContext {
         router_key: "auto".to_string(),
         router_cfg: Default::default(),
         relay_headers: Vec::new(),
+        aliases: Default::default(),
     }
 }
 
@@ -124,6 +125,7 @@ fn trial_does_not_fire_for_lead_or_when_disabled_or_unconfigured() {
         router_key: "auto".to_string(),
         router_cfg: Default::default(),
         relay_headers: Vec::new(),
+        aliases: Default::default(),
     };
     for i in 1..=5u64 {
         let mut st = State::default();

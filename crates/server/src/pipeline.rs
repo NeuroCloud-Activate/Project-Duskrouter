@@ -138,6 +138,11 @@ pub struct SessionContext {
     /// parsed session/affinity and raw values never leave DuskRouter.
     /// `(name, value)` pairs in canonical order, present headers only.
     pub relay_headers: Vec<(String, String)>,
+    /// Outbound aliases for this request's harness ids, precomputed by the
+    /// caller that owns the alias store (proxy ingress). Empty when no
+    /// caller supplied a store; consumers then fall back to verbatim raw
+    /// values (internal callers, judge/AI paths).
+    pub aliases: crate::session_alias::SessionAliases,
 }
 
 /// OpenCode identity headers captured at ingress (internal only —
@@ -171,6 +176,7 @@ impl Default for SessionContext {
             router_key: "auto".to_string(),
             router_cfg: cfg.default_router,
             relay_headers: Vec::new(),
+            aliases: crate::session_alias::SessionAliases::default(),
         }
     }
 }
@@ -220,7 +226,66 @@ impl SessionContext {
             router_key,
             router_cfg,
             relay_headers,
+            aliases: crate::session_alias::SessionAliases::default(),
         }
+    }
+
+    /// Attaches the outbound aliases for this request's harness ids:
+    /// session ↔ parent ↔ Claude. Only IDs that are actually present on
+    /// this context get aliased (headerless/internal contexts stay empty).
+    pub fn with_aliases(
+        mut self,
+        store: &crate::session_alias::SessionAliasStore,
+    ) -> Self {
+        // Affinity is a session_raw candidate: affinity-only clients
+        // (x-opencode-session only) carry their ses_ id there, and it
+        // must alias like a session id or it leaks verbatim upstream.
+        let session_raw = self
+            .session_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.affinity.clone().filter(|s| !s.trim().is_empty()));
+        let parent_raw = self.parent_session_id.clone();
+        let claude_raw = session_raw.clone();
+        // Claude subagent surface: the agent id rides relay_headers;
+        // register it so the free relay aliases it (UUID shape).
+        let agent_raw = self
+            .relay_headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("x-claude-code-agent-id"))
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.trim().is_empty());
+        let mut aliases = crate::session_alias::SessionAliases::default();
+        if let Some(raw) = &session_raw {
+            if !raw.trim().is_empty() {
+                aliases.session = Some(store.alias_for(raw));
+                aliases.session_raw = Some(raw.clone());
+            }
+        }
+        if let Some(raw) = &parent_raw {
+            if !raw.trim().is_empty() {
+                aliases.parent = Some(store.alias_for(raw));
+                aliases.parent_raw = Some(raw.clone());
+            }
+        }
+        if let Some(raw) = &claude_raw {
+            if !raw.trim().is_empty() {
+                aliases.claude = Some(store.claude_alias_for(raw));
+                aliases.claude_raw = Some(raw.clone());
+            }
+        }
+        if let Some(raw) = &parent_raw {
+            if !raw.trim().is_empty() {
+                aliases.parent_claude = Some(store.claude_alias_for(raw));
+                aliases.parent_claude_raw = Some(raw.clone());
+            }
+        }
+        if let Some(raw) = &agent_raw {
+            aliases.agent = Some(store.claude_alias_for(raw));
+            aliases.agent_raw = Some(raw.clone());
+        }
+        self.aliases = aliases;
+        self
     }
 
     /// Inbound User-Agent captured at ingress (internal; never relayed).
@@ -933,7 +998,15 @@ pub fn prepare_openai_body(body: &mut Value, target: &Candidate, ctx: &SessionCo
             .and_then(Value::as_str)
             .map_or(false, |s| !s.is_empty());
         if !has_cache_key {
-            if let Some(affinity) = ctx.cache_affinity() {
+            // Fresh cache keys are reserved to this conversation's alias
+            // (never the raw harness id); a key the client already sent is
+            // left to the body walker, which aliases any ses_ token in it.
+            let key = ctx
+                .aliases
+                .session
+                .clone()
+                .or_else(|| ctx.cache_affinity());
+            if let Some(affinity) = key {
                 obj.insert("prompt_cache_key".to_string(), json!(affinity));
             }
         }
@@ -979,6 +1052,57 @@ where
     }
 }
 
+/// True when the inbound request carries an OpenCode session
+/// identity: an aliased session, a parsed session/affinity id, or a
+/// session-bearing relay header (incl. any `ses_` token). A bare
+/// device sending none of these has nothing for the free-tier relay
+/// to alias, so free Go/Zen candidates are skipped for it (paid
+/// Go/Zen need no inbound session — `go_session_header` derives one).
+pub(crate) fn has_opencode_session_identity(ctx: &SessionContext) -> bool {
+    if ctx
+        .aliases
+        .session
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if ctx.cache_affinity().is_some() {
+        return true;
+    }
+    ctx.relay_headers.iter().any(|(name, value)| {
+        let value = value.trim();
+        if value.is_empty() {
+            return false;
+        }
+        if value.contains("ses_") {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower != "user-agent"
+            && (lower.contains("session")
+                || lower.contains("parent")
+                || lower.contains("agent"))
+    })
+}
+
+/// True for a free (`free` in the model id) ref on an OpenCode
+/// Go/Zen connection (config type wins; id prefix when unconfigured).
+pub(crate) fn is_free_go_zen_ref(config: &Value, r: &ModelRef) -> bool {
+    if !r.model.to_ascii_lowercase().contains("free") {
+        return false;
+    }
+    match config
+        .pointer("/duskrouter/connections")
+        .and_then(|c| c.get(&r.provider))
+    {
+        Some(entry) => crate::connections::connection_entry_is_opencode(&r.provider, entry),
+        None => {
+            autorouter_core_impl::allowance::opencode_kind(&r.provider, None).is_opencode()
+        }
+    }
+}
+
 /// Default provider: role-route order for roles, flattened tier ladders
 /// (SIMPLE→REASONING) for routers. Dialect/limits come from the
 /// `duskrouter` settings; Task 16/19/20 refine via catalog metadata.
@@ -1003,7 +1127,6 @@ impl CandidateProvider for ConfigCandidateProvider {
                 .cloned()
                 .collect(),
         };
-        let _ = ctx; // brain pick lands in Task 16 (CoreAdapter).
         let mut refs = refs;
         // Slice 5 (§5.9): append the trial candidate so the failover
         // walk can serve it when the adapter substitutes (brain pick
@@ -1046,6 +1169,12 @@ impl CandidateProvider for ConfigCandidateProvider {
                 .map(crate::config_store::connection_enabled)
                 .unwrap_or(true)
         });
+        // Bare device (no session identity): free Go/Zen models need
+        // a harness session for the aliased relay, so skip them and
+        // serve paid tiers instead. With identity they stay.
+        if !has_opencode_session_identity(ctx) {
+            refs.retain(|r| !is_free_go_zen_ref(config, r));
+        }
         Ok(refs
             .into_iter()
             .map(|r| {
@@ -3445,6 +3574,7 @@ mod tests {
             router_key: resolved.router_key.clone(),
             router_cfg: resolved.router_cfg.clone(),
             relay_headers: Vec::new(),
+            aliases: crate::session_alias::SessionAliases::default(),
         };
         let cands = ConfigCandidateProvider
             .candidates_for(&ctx, "r", &merged)
@@ -3454,6 +3584,71 @@ mod tests {
             .map(|c| format!("{}/{}", c.r.provider, c.r.model))
             .collect();
         assert_eq!(refs, vec!["on/m2".to_string()], "disabled ref dropped: {refs:?}");
+    }
+
+    #[test]
+    fn free_go_zen_candidates_skipped_without_session_identity() {
+        let merged = json!({
+            "duskrouter": {"connections": {
+                "opencode-go": {"type": "opencode-go"},
+                "opencode-zen": {"type": "opencode-zen"},
+                "other": {"type": "openai-compat"}
+            }},
+            "auto": {"routers": {"r": {"id": "r", "mode": "enforce", "tiers": {
+                "SIMPLE": [
+                    "opencode-go/iceman-contributor-free",
+                    "opencode-go/deepseek-v4.1-flash",
+                    "opencode-zen/some-model-free",
+                    "other/plain-free"
+                ],
+                "MEDIUM": [], "COMPLEX": [], "REASONING": []
+            }}}}
+        });
+        let prov = ConfigCandidateProvider;
+        let refs_of = |ctx: &SessionContext| -> Vec<String> {
+            prov.candidates_for(ctx, "r", &merged)
+                .expect("candidates")
+                .iter()
+                .map(|c| format!("{}/{}", c.r.provider, c.r.model))
+                .collect()
+        };
+        // Bare device: no alias, no session id, no session-bearing
+        // relay header — free Go/Zen candidates drop out, paid (and
+        // non-Go/Zen free) stay so the ladder still serves.
+        let bare = SessionContext::default();
+        assert_eq!(
+            refs_of(&bare),
+            vec![
+                "opencode-go/deepseek-v4.1-flash".to_string(),
+                "other/plain-free".to_string()
+            ],
+            "no-identity request must skip free Go/Zen candidates"
+        );
+        // Aliased harness session: free candidates stay (aliased relay
+        // satisfies the free gate upstream).
+        let mut aliased = SessionContext::default();
+        aliased.aliases.session = Some("[session-id]".to_string());
+        let refs = refs_of(&aliased);
+        assert!(
+            refs.contains(&"opencode-go/iceman-contributor-free".to_string()),
+            "aliased session keeps free Go candidates: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"opencode-zen/some-model-free".to_string()),
+            "aliased session keeps free Zen candidates: {refs:?}"
+        );
+        // Relay-only identity (no alias attached): a ses_ relay value
+        // also counts as session identity.
+        let mut relay_only = SessionContext::default();
+        relay_only.relay_headers = vec![(
+            "x-opencode-session".to_string(),
+            "ses_abc12345".to_string(),
+        )];
+        let refs = refs_of(&relay_only);
+        assert!(
+            refs.contains(&"opencode-go/iceman-contributor-free".to_string()),
+            "ses_ relay header keeps free Go candidates: {refs:?}"
+        );
     }
 
     #[test]

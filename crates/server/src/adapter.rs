@@ -333,6 +333,48 @@ fn filter_catalog_ineligible(catalog: &CatalogService, cfg: &mut Config) -> bool
     changed
 }
 
+/// Drop free Go/Zen refs from every tier ladder and share group
+/// (in place) for requests carrying no session identity: the brain
+/// must never pick a free model a bare device cannot serve (mirror
+/// of `pipeline::ConfigCandidateProvider`'s candidate filter; the
+/// adapter has no merged config, so Go-ness is the published Go ids
+/// plus the `opencode-go`/`opencode-zen`/`opencode` id shapes).
+/// Returns true when anything was removed.
+fn filter_free_go_zen_without_session(go_ids: &[String], cfg: &mut Config) -> bool {
+    let keep = |m: &ModelRef| {
+        !(m.model.to_ascii_lowercase().contains("free")
+            && (go_ids.iter().any(|id| id == &m.provider)
+                || m.provider == "opencode"
+                || m.provider.starts_with("opencode-go")
+                || m.provider.starts_with("opencode-zen")))
+    };
+    fn prune_tiers(tiers: &mut [Vec<ModelRef>], keep: &dyn Fn(&ModelRef) -> bool) -> bool {
+        let mut changed = false;
+        for ladder in tiers.iter_mut() {
+            let before = ladder.len();
+            ladder.retain(|m| keep(m));
+            changed |= ladder.len() != before;
+        }
+        changed
+    }
+    fn prune_groups(groups: &mut [Vec<Vec<ModelRef>>], keep: &dyn Fn(&ModelRef) -> bool) -> bool {
+        let mut changed = false;
+        for group in groups.iter_mut().flatten() {
+            let before = group.len();
+            group.retain(|m| keep(m));
+            changed |= group.len() != before;
+        }
+        changed
+    }
+    let mut changed = prune_tiers(&mut cfg.default_router.tiers, &keep);
+    changed |= prune_groups(&mut cfg.default_router.share_groups, &keep);
+    for r in cfg.routers.values_mut() {
+        changed |= prune_tiers(&mut r.tiers, &keep);
+        changed |= prune_groups(&mut r.share_groups, &keep);
+    }
+    changed
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -3361,6 +3403,20 @@ impl CoreAdapter {
             }
             None => hydrated,
         };
+        // No session identity: free Go/Zen refs leave the brain's
+        // ladder too, so its pick cannot reintroduce one the
+        // candidate filter dropped (paid tiers serve bare devices).
+        let hydrated: Arc<Config> = if crate::pipeline::has_opencode_session_identity(ctx) {
+            hydrated
+        } else {
+            let (_enabled, go_ids) = self.share.go_expansion();
+            let mut filtered = (*hydrated).clone();
+            if filter_free_go_zen_without_session(&go_ids, &mut filtered) {
+                Arc::new(filtered)
+            } else {
+                hydrated
+            }
+        };
         let (r_cfg, label) = Self::hydrated_router(&hydrated, cfg, ctx, state);
         let mode = r_cfg.mode;
         self.merge_cooldown_floors(state, mode);
@@ -4393,6 +4449,7 @@ mod tests {
             router_key: "auto".to_string(),
             router_cfg: RouterCfg::default(),
             relay_headers: Vec::new(),
+            aliases: crate::session_alias::SessionAliases::default(),
         }
     }
 

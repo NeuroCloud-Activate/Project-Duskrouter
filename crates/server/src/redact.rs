@@ -42,6 +42,10 @@ static SCRUB_RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         (r"sk-[A-Za-z0-9_-]{8,}", REDACTED),
         (r"nvapi-\S+", REDACTED),
         (r"AIza\w{10,}", REDACTED),
+        // Harness session ids (raw `ses_*` and ses_-shaped aliases
+        // alike) never survive an error scrub: stored/returned error
+        // bodies must not carry a caller identity downstream.
+        (r"(?-u:ses_[A-Za-z0-9_-]{6,})", "[session-id]"),
     ]
     .into_iter()
     .map(|(pat, rep)| (Regex::new(pat).expect("valid scrub regex"), rep))
@@ -232,6 +236,29 @@ mod tests {
         let default_redactor = Redactor::default();
         let out2 = default_redactor.scrub(&format!("{sk} {oc}"));
         assert!(!out2.contains(sk) && !out2.contains(oc));
+    }
+
+    #[test]
+    fn error_scrub_removes_session_ids() {
+        // Stored/returned error bodies must never carry a caller or
+        // aliased session id downstream (raw or alias shape).
+        let sid = format!("ses_{}", "abc123def456");
+        let parent = format!("ses_{}", "parent789xyz0");
+        let redactor = Redactor::default();
+        let out = redactor.scrub(&format!(
+            "429 for x-opencode-session: {sid} (parent {parent})"
+        ));
+        assert!(!out.contains(&sid), "raw id leaked: {out}");
+        assert!(!out.contains(&parent), "parent id leaked: {out}");
+        assert!(out.contains("[session-id]"), "marker missing: {out}");
+        assert!(out.contains("429"), "status kept: {out}");
+        // JSON error bodies stay parseable and clean.
+        let json_body = format!(r#"{{"error":{{"message":"session {sid} rejected"}}}}"#);
+        let scrubbed = Redactor::default().scrub(&json_body);
+        assert!(!scrubbed.contains(&sid), "json id leaked: {scrubbed}");
+        assert!(serde_json::from_str::<Value>(&scrubbed).is_ok(), "invalid JSON: {scrubbed}");
+        // An id adjacent to non-word chars still scrubs; prose is untouched.
+        assert_eq!(Redactor::default().scrub("clean prompt text"), "clean prompt text");
     }
 
     #[test]

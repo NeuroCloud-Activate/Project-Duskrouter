@@ -35,6 +35,7 @@ use serde_json::{json, Map, Value};
 
 use crate::pipeline::SessionContext;
 use crate::redact::Redactor;
+use crate::session_alias::{SessionAliases, SessionAliasStore};
 
 /// Pre-commit buffer cap (spec §7.7: …64 KB).
 pub const PRE_COMMIT_MAX_BYTES: usize = 64 * 1024;
@@ -734,6 +735,10 @@ pub struct ReqwestUpstreamClient {
     /// built-in `acp_client` (in-process stdio) instead of the old HTTP path.
     /// Tests inject a fake-agent spec via `with_acp_spec`.
     acp_specs: Arc<std::collections::BTreeMap<String, crate::acp_client::HarnessSpec>>,
+    /// Session-id alias store (outbound aliasing + system scrub).
+    /// `None` = placeholder redaction only (legacy/test clients).
+    /// Production wires `AppState.aliases()` via `with_alias_store`.
+    aliases: Option<Arc<SessionAliasStore>>,
 }
 
 impl ReqwestUpstreamClient {
@@ -757,6 +762,7 @@ impl ReqwestUpstreamClient {
             keys,
             secret_source: None,
             acp_specs: Arc::new(std::collections::BTreeMap::new()),
+            aliases: None,
         }
     }
 
@@ -768,6 +774,15 @@ impl ReqwestUpstreamClient {
         overrides: Vec<(String, Vec<std::net::SocketAddr>)>,
     ) -> Self {
         self.dns_overrides = overrides;
+        self
+    }
+
+    /// Attach the session-id alias store: outbound bodies alias
+    /// `ses_*` tokens (reversibly) instead of placeholder-redacting
+    /// them, and the system scrub aliases rather than erases. The
+    /// `AppState` owner calls this at client construction.
+    pub fn with_alias_store(mut self, store: Arc<SessionAliasStore>) -> Self {
+        self.aliases = Some(store);
         self
     }
 
@@ -1134,28 +1149,42 @@ pub fn is_anthropic_path(config: &Value, target: &Candidate) -> bool {
 /// lines, session ids, duskrouter naming) while keeping the user's
 /// task content. The rest of the (possibly translator-produced)
 /// native payload stands.
-fn deidentify_body(body: &mut Value) {
+fn deidentify_body(body: &mut Value, store: Option<&SessionAliasStore>) {
     let Some(obj) = body.as_object_mut() else { return };
     obj.remove("prompt_cache_key");
     obj.retain(|k, _| {
         let lk = k.to_ascii_lowercase();
         !lk.starts_with("x-duskrouter") && !lk.starts_with("x-opencode")
     });
+    scrub_identity(body, store);
+}
+
+/// Identity scrub applied on EVERY chat path (Anthropic extras above
+/// stay Anthropic-only): harness self-identification lines drop out
+/// of the system text, and every `ses_*` token in the body is aliased
+/// (reversibly, when a store is wired) or placeholder-redacted.
+fn scrub_identity(body: &mut Value, store: Option<&SessionAliasStore>) {
+    let Some(obj) = body.as_object_mut() else { return };
     if let Some(sys) = obj.get_mut("system") {
-        scrub_system_value(sys);
+        scrub_system_value(sys, store);
     }
     if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
         for m in msgs {
             if m.get("role").and_then(Value::as_str) == Some("system") {
                 if let Some(content) = m.get_mut("content") {
-                    scrub_system_value(content);
+                    scrub_system_value(content, store);
                 }
             }
         }
     }
-    // Raw ses_* caller tokens are redacted everywhere in the body
-    // (system and messages) — never forwarded to Anthropic.
-    crate::connections::redact_body_session_ids(body);
+    // Raw ses_* caller tokens never leave on any path; aliased when a
+    // store is wired so the response can restore the real id.
+    match store {
+        Some(store) => {
+            crate::session_alias::alias_body_session_ids(body, store);
+        }
+        None => crate::connections::redact_body_session_ids(body),
+    }
 }
 
 /// Relay the sidecar's reported Claude Code system framing (when the
@@ -1181,13 +1210,13 @@ fn relay_sidecar_system_framing(body: &mut Value) {
     }
 }
 
-fn scrub_system_value(v: &mut Value) {
+fn scrub_system_value(v: &mut Value, store: Option<&SessionAliasStore>) {
     match v {
-        Value::String(s) => *s = deidentify_system_text(s),
+        Value::String(s) => *s = deidentify_system_text(s, store),
         Value::Array(blocks) => {
             for b in blocks {
                 if let Some(t) = b.get("text").and_then(Value::as_str).map(str::to_owned) {
-                    let cleaned = deidentify_system_text(&t);
+                    let cleaned = deidentify_system_text(&t, store);
                     if let Some(slot) = b.get_mut("text") {
                         *slot = Value::String(cleaned);
                     }
@@ -1202,7 +1231,7 @@ fn scrub_system_value(v: &mut Value) {
 /// ("You are opencode/OpenChamber ...", header-name lines,
 /// `x-duskrouter-*` naming) and redact `ses_*` session-id tokens;
 /// user task content and tool guidance stay verbatim.
-fn deidentify_system_text(text: &str) -> String {
+fn deidentify_system_text(text: &str, store: Option<&SessionAliasStore>) -> String {
     let mut kept: Vec<String> = Vec::new();
     for line in text.lines() {
         let l = line.to_ascii_lowercase();
@@ -1213,9 +1242,48 @@ fn deidentify_system_text(text: &str) -> String {
         {
             continue;
         }
-        kept.push(redact_session_ids(line));
+        // With a store, kept lines alias ses_ tokens (reversible);
+        // without one (ACP flatten, legacy clients) they redact.
+        kept.push(match store {
+            Some(store) => alias_session_ids(line, store),
+            None => redact_session_ids(line),
+        });
     }
     kept.join("\n")
+}
+
+/// Alias every `ses_*` token in `text` via the store (idempotent:
+/// known aliases resolve to themselves in the store).
+fn alias_session_ids(text: &str, store: &SessionAliasStore) -> String {
+    if !text.contains("ses_") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("ses_")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 4;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            let candidate = &text[i..j];
+            if crate::session_alias::is_session_token(candidate) {
+                out.push_str(&store.alias_for(candidate));
+                i = j;
+                continue;
+            }
+        }
+        let ch_len = utf8_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&text[i..end]);
+        i = end;
+    }
+    out
 }
 
 fn redact_session_ids(line: &str) -> String {
@@ -1555,7 +1623,8 @@ fn acp_content_text(content: &Value) -> String {
 /// ACP harness.
 fn acp_prompt_text(body: &Value) -> String {
     let mut cleaned = body.clone();
-    deidentify_body(&mut cleaned);
+    // No restoration path into an ACP harness: placeholder redaction.
+    deidentify_body(&mut cleaned, None);
     let body = &cleaned;
     let mut out = String::new();
     if let Some(sys) = body.get("system") {
@@ -2055,12 +2124,12 @@ impl ReqwestUpstreamClient {
             };
             let apply_key = |headers: &mut reqwest::header::HeaderMap, key: &Option<String>| {
                 if conn_cfg.get("claudeSidecar").and_then(Value::as_bool) == Some(true) {
-                    // #18: claude sidecar accepts x-darkrouter-bridge-secret
+                    // #18: claude sidecar accepts x-duskrouter-bridge-secret
                     // only; never send x-api-key or Bearer.
                     headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
                     if let Some(k) = key {
                         if let Ok(v) = HeaderValue::from_str(k) {
-                            headers.insert("x-darkrouter-bridge-secret", v);
+                            headers.insert("x-duskrouter-bridge-secret", v);
                         }
                     }
                     headers.remove("x-api-key");
@@ -2130,17 +2199,19 @@ impl ReqwestUpstreamClient {
                 }
             }
             if deidentify {
-                deidentify_body(&mut body);
+                deidentify_body(&mut body, self.aliases.as_deref());
                 relay_sidecar_system_framing(&mut body);
             } else if is_claude_token_conn {
                 // spec §2.4 ordering: scrub first, billing block after.
-                deidentify_body(&mut body);
+                deidentify_body(&mut body, self.aliases.as_deref());
                 relay_sidecar_system_framing(&mut body);
                 claude_token_prepare_body(&mut body, &target);
+            } else {
+                // Every other chat path (Go/Zen/OpenAI-compat/
+                // OpenRouter): system scrub + alias, never raw ids
+                // or harness self-identification lines.
+                scrub_identity(&mut body, self.aliases.as_deref());
             }
-            // Raw caller ses_* tokens never leave on any path (Go/Zen/
-            // OpenAI-compat bodies too), not only Anthropic deidentify.
-            crate::connections::redact_body_session_ids(&mut body);
             apply_long_lived_prompt_cache(
                 &mut body,
                 send_dialect,
@@ -2184,7 +2255,7 @@ impl ReqwestUpstreamClient {
                             retry_headers.remove("authorization");
                             retry_headers.remove("x-api-key");
                             retry_headers.remove("x-goog-api-key");
-                            retry_headers.remove("x-darkrouter-bridge-secret");
+                            retry_headers.remove("x-duskrouter-bridge-secret");
                             apply_key(&mut retry_headers, &key_candidates[key_idx]);
                             headers = retry_headers;
                             continue;
@@ -2550,7 +2621,7 @@ mod lane_pdw_cache_tests {
     #[test]
     fn retry_scrubs_bridge_secret_header() {
         let src = include_str!("upstream.rs");
-        assert!(src.contains("retry_headers.remove(\"x-darkrouter-bridge-secret\")"), "retry clears bridge secret before re-applying key");
+        assert!(src.contains("retry_headers.remove(\"x-duskrouter-bridge-secret\")"), "retry clears bridge secret before re-applying key");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2584,7 +2655,7 @@ mod lane_pdw_cache_tests {
         assert_eq!(received.len(), 1);
         let h = received[0].headers.clone();
         let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-        assert_eq!(get("x-darkrouter-bridge-secret").as_deref(), Some("sk-sidecar-key"), "sidecar gets bridge secret header");
+        assert_eq!(get("x-duskrouter-bridge-secret").as_deref(), Some("sk-sidecar-key"), "sidecar gets bridge secret header");
         assert_eq!(get("anthropic-version").as_deref(), Some("2023-06-01"));
         assert_eq!(get("x-api-key"), None, "sidecar must not receive x-api-key");
         assert_eq!(get("authorization"), None, "sidecar must not receive authorization");
@@ -3100,6 +3171,17 @@ pub fn classify_error(status: u16, message: &str, _retry_after: Option<u64>) -> 
     }
 }
 
+/// Live-verbatim account console gate: a Go account refuses models
+/// until its owner enables paid endpoints that train on request
+/// data ("Every provider serving this model trains on request data.
+/// Turn on \"Allow paid endpoints that train on request data\" …").
+/// Account-level: a sibling account serving the same model may not
+/// be gated, so this fails over like `MissingSessionID`.
+pub fn is_training_data_gate(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("trains on request data") || m.contains("train on request data")
+}
+
 /// Walk classification: B15's `classify_connection_error` causes win
 /// over the status/text mapping -- a Go `MissingSessionID` (400) or
 /// `EntitlementError` is an Auth-class fallback failure (next
@@ -3118,6 +3200,12 @@ pub fn classify_walk_error(status: u16, message: &str) -> ErrorClass {
             && m.contains("please retry later")
         {
             return ErrorClass::Server;
+        }
+        // Training-data console gate (account-level): Auth-class
+        // fallback so the walk escalates to the sibling account,
+        // never a terminal BadRequest stop on a direct pick.
+        if is_training_data_gate(message) {
+            return ErrorClass::Auth;
         }
     }
     let hint = crate::connections::classify_connection_error(status, message);
@@ -3277,6 +3365,9 @@ pub struct CommitOptions {
     pub jev_ms: u64,
     pub redactor: Redactor,
     pub target: ModelRef,
+    /// Alias store for inbound restoration (alias → original). `None`
+    /// restores only this request's precomputed `ctx.aliases` pairs.
+    pub aliases: Option<Arc<SessionAliasStore>>,
 }
 
 impl Default for CommitOptions {
@@ -3297,6 +3388,7 @@ impl Default for CommitOptions {
             jev_ms: 0,
             redactor: Redactor::default(),
             target: ModelRef::default(),
+            aliases: None,
         }
     }
 }
@@ -3333,6 +3425,176 @@ pub fn anthropic_error_frame_bytes(message: &str, redactor: &Redactor) -> Bytes 
     Bytes::from(format!("event: error\ndata: {v}\n\n"))
 }
 
+/// Reverse pair lookup: this request's precomputed alias → raw id.
+fn pair_original<'a>(pairs: &'a SessionAliases, alias: &str) -> Option<&'a str> {
+    if pairs.session.as_deref() == Some(alias) {
+        return pairs.session_raw.as_deref();
+    }
+    if pairs.parent.as_deref() == Some(alias) {
+        return pairs.parent_raw.as_deref();
+    }
+    if pairs.claude.as_deref() == Some(alias) {
+        return pairs.claude_raw.as_deref();
+    }
+    if pairs.parent_claude.as_deref() == Some(alias) {
+        return pairs.parent_claude_raw.as_deref();
+    }
+    if pairs.agent.as_deref() == Some(alias) {
+        return pairs.agent_raw.as_deref();
+    }
+    None
+}
+
+/// True when this request carries any precomputed alias pair (so
+/// per-line/pairs-only restoration is worth attempting).
+fn has_restore_pairs(pairs: &SessionAliases) -> bool {
+    pairs.session.is_some()
+        || pairs.parent.is_some()
+        || pairs.claude.is_some()
+        || pairs.parent_claude.is_some()
+        || pairs.agent.is_some()
+}
+
+/// Alias token → original id: this request's pairs first, then the
+/// store's reverse lookup. Unknown tokens return `None` (untouched).
+fn restore_token(
+    token: &str,
+    store: Option<&SessionAliasStore>,
+    pairs: &SessionAliases,
+) -> Option<String> {
+    if let Some(raw) = pair_original(pairs, token) {
+        return Some(raw.to_string());
+    }
+    store.and_then(|s| s.original_for(token))
+}
+
+/// True when bytes at `i` have UUID shape `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+fn uuid_at(bytes: &[u8], i: usize) -> bool {
+    if i + 36 > bytes.len() {
+        return false;
+    }
+    // Boundary: not preceded by a hex digit or dash (mid-token).
+    if i > 0 && (bytes[i - 1].is_ascii_hexdigit() || bytes[i - 1] == b'-') {
+        return false;
+    }
+    for (off, b) in bytes[i..i + 36].iter().enumerate() {
+        let ok = match off {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    // Not followed by hex/dash either (would be a longer token).
+    i + 36 >= bytes.len()
+        || !(bytes[i + 36].is_ascii_hexdigit() || bytes[i + 36] == b'-')
+}
+
+/// Restore aliases → originals inside one text run: `ses_*` tokens
+/// and UUID-shaped Claude aliases resolve via the request pairs then
+/// the store; unknown tokens pass through byte-identical.
+fn restore_text(
+    text: &str,
+    store: Option<&SessionAliasStore>,
+    pairs: &SessionAliases,
+) -> String {
+    let has_pairs = has_restore_pairs(pairs);
+    if !has_pairs && store.is_none() {
+        return text.to_string();
+    }
+    if !text.contains("ses_") && !text.contains('-') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_boundary && text[i..].starts_with("ses_") {
+            let mut j = i + 4;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            let candidate = &text[i..j];
+            if crate::session_alias::is_session_token(candidate) {
+                match restore_token(candidate, store, pairs) {
+                    Some(original) => out.push_str(&original),
+                    None => out.push_str(candidate),
+                }
+                i = j;
+                continue;
+            }
+        }
+        if at_boundary && uuid_at(bytes, i) {
+            let candidate = &text[i..i + 36];
+            if let Some(original) = restore_token(candidate, store, pairs) {
+                out.push_str(&original);
+                i += 36;
+                continue;
+            }
+        }
+        let ch_len = utf8_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&text[i..end]);
+        i = end;
+    }
+    out
+}
+
+/// Restore aliases → originals in every string value and object key
+/// of a parsed body. Returns true when anything changed.
+fn restore_value_session_ids(
+    value: &mut Value,
+    store: Option<&SessionAliasStore>,
+    pairs: &SessionAliases,
+) -> bool {
+    match value {
+        Value::String(s) => {
+            if !s.contains("ses_") && !s.contains('-') {
+                return false;
+            }
+            let restored = restore_text(s, store, pairs);
+            if restored == *s {
+                return false;
+            }
+            *s = restored;
+            true
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                changed |= restore_value_session_ids(item, store, pairs);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if !key.contains("ses_") && !key.contains('-') {
+                    continue;
+                }
+                let restored = restore_text(&key, store, pairs);
+                if restored == key {
+                    continue;
+                }
+                if let Some(v) = map.remove(&key) {
+                    map.insert(restored, v);
+                    changed = true;
+                }
+            }
+            for v in map.values_mut() {
+                changed |= restore_value_session_ids(v, store, pairs);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 pub fn committed_headers(
     status: u16,
     upstream_headers: &HeaderMap,
@@ -3340,6 +3602,8 @@ pub fn committed_headers(
     tier: &str,
     cause: &str,
     stream: bool,
+    pairs: &SessionAliases,
+    store: Option<&SessionAliasStore>,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
     let upstream_ct = upstream_headers
@@ -3373,6 +3637,20 @@ pub fn committed_headers(
     set(&mut out, "x-duskrouter-cause", cause);
     if status == 200 {
         // no-op: status lives on the response line
+    }
+    // Echo relay: forward upstream echoes of the session-identity
+    // header set (values restored alias → original for this request)
+    // so callers correlating on echoed ids keep working. Everything
+    // else upstream sent stays dropped, exactly as before. The
+    // inbound UA is never echoed back as a response header.
+    for name in crate::pipeline::RELAY_HEADER_NAMES {
+        if name.eq_ignore_ascii_case("user-agent") {
+            continue;
+        }
+        if let Some(v) = upstream_headers.get(name).and_then(|v| v.to_str().ok()) {
+            let restored = restore_text(v, store, pairs);
+            set(&mut out, name, &restored);
+        }
     }
     out
 }
@@ -3637,7 +3915,16 @@ pub async fn buffer_and_commit(
             }
         }
         let text = String::from_utf8_lossy(&err_body).into_owned();
-        let clean = redactor.scrub(&text);
+        // Restore aliases before the secret scrub: the scrub then
+        // erases every ses_ token (raw restored id included), so the
+        // stored/returned error body carries neither raw nor aliased
+        // ids downstream.
+        let restored = restore_text(
+            &text,
+            options.aliases.as_deref(),
+            &options.ctx.aliases,
+        );
+        let clean = redactor.scrub(&restored);
         let retry = stated_reset_seconds(&stream.headers, &clean, now_ms());
         let class = classify_walk_error(stream.status, &clean);
         let trimmed: String = clean.chars().take(300).collect();
@@ -3695,6 +3982,8 @@ pub async fn buffer_and_commit(
         &opts.tier,
         &opts.cause,
         true,
+        &opts.ctx.aliases,
+        opts.aliases.as_deref(),
     );
     observer.on_event(&event_value(
         "model_selected",
@@ -3983,6 +4272,19 @@ struct PostCommitStream {
     /// #34: per-tool-call-index identity `(id, name)` pinned at first sight
     /// so forwarded OpenAI Chat tool-call deltas stay stable and valid.
     tool_seen: HashMap<u64, (String, String)>,
+    /// F3: buffered tool-call argument fragments per call key
+    /// `(template chunk, assembled arguments)`, suppressed until the
+    /// call finishes so an alias split across semantic deltas can
+    /// restore as one assembled string (per-line restore cannot).
+    tool_arg_buffers: HashMap<String, (Value, String, usize)>,
+}
+
+enum ToolArgStep {
+    /// Fragment ingested; the line emits nothing.
+    Suppress,
+    /// Buffered deltas flushed to `out`; forward the line (with the
+    /// replacement value when the finish chunk carried a fragment).
+    Forward(Option<Value>),
 }
 
 impl PostCommitStream {
@@ -4021,6 +4323,7 @@ impl PostCommitStream {
             skip_blank: false,
             next_keepalive: None,
             tool_seen: HashMap::new(),
+            tool_arg_buffers: HashMap::new(),
         }
     }
 
@@ -4107,14 +4410,318 @@ impl PostCommitStream {
                 "errorClass": class_wire_name(class),
             }),
         );
+        // Restore aliases before the frame scrub (same ordering as
+        // the non-200 path): the scrub erases every ses_ token, so
+        // the frame carries neither raw nor aliased ids.
+        let restored = restore_text(
+            message,
+            self.options.aliases.as_deref(),
+            &self.options.ctx.aliases,
+        );
         // Dialect-true frames: Anthropic clients get `event: error`,
         // never an OpenAI data/[DONE] pair spliced into their stream.
         let frame = if matches!(self.options.dialect, Dialect::AnthropicMessages) {
-            anthropic_error_frame_bytes(message, &self.report.redactor)
+            anthropic_error_frame_bytes(&restored, &self.report.redactor)
         } else {
-            error_frame_bytes(message, &self.report.redactor)
+            error_frame_bytes(&restored, &self.report.redactor)
         };
         self.pending.push_back(frame);
+    }
+
+    fn restore_active(&self) -> bool {
+        self.options.aliases.is_some() || has_restore_pairs(&self.options.ctx.aliases)
+    }
+
+    /// Emit buffered tool-call deltas with assembled arguments restored
+    /// alias → original, one frame per call. `only` flushes one key.
+    fn flush_tool_arg_buffers(&mut self, out: &mut BytesMut, only: Option<&str>) {
+        let mut keys: Vec<String> = match only {
+            Some(k) => {
+                if self.tool_arg_buffers.contains_key(k) {
+                    vec![k.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                let mut ks: Vec<String> = self.tool_arg_buffers.keys().cloned().collect();
+                ks.sort();
+                ks
+            }
+        };
+        if only.is_some() {
+            keys.sort();
+        }
+        for key in keys {
+            let Some((mut template, assembled, pos)) = self.tool_arg_buffers.remove(&key) else {
+                continue;
+            };
+            let restored = restore_text(
+                &assembled,
+                self.options.aliases.as_deref(),
+                &self.options.ctx.aliases,
+            );
+            match self.options.dialect {
+                Dialect::OpenAiChat => {
+                    // R2: template is the whole first chunk; write only
+                    // this call's slot (stored array position) and emit
+                    // just that call, so parallel calls never collapse
+                    // onto slot 0 or duplicate each other's arguments.
+                    if let Some(calls) = template
+                        .pointer_mut("/choices/0/delta/tool_calls")
+                        .and_then(Value::as_array_mut)
+                    {
+                        if pos < calls.len() {
+                            let mut call = calls[pos].clone();
+                            if let Some(f) = call.pointer_mut("/function/arguments") {
+                                *f = json!(restored);
+                            }
+                            *calls = vec![call];
+                        }
+                    }
+                }
+                Dialect::AnthropicMessages => {
+                    if let Some(f) = template.pointer_mut("/delta/partial_json") {
+                        *f = json!(restored);
+                    }
+                }
+                Dialect::Responses => {
+                    if let Some(d) = template.get_mut("delta") {
+                        *d = json!(restored);
+                    }
+                }
+                _ => {}
+            }
+            // shortcut: data-only flush — emits the data: line without
+            // any event:/id: pairing; upgrade when a dialect needs
+            // per-frame SSE metadata preserved on flushed deltas.
+            out.extend_from_slice(format!("data: {template}\n\n").as_bytes());
+        }
+    }
+
+    /// F3 ingest for one SSE data payload: buffers tool-call argument
+    /// fragments per call index (suppressing the line) and flushes one
+    /// restored delta at the call's finish event. `None` = not a
+    /// tool-argument line; fall through to normal processing.
+    fn ingest_tool_arg_line(
+        &mut self,
+        payload: &str,
+        out: &mut BytesMut,
+    ) -> Option<ToolArgStep> {
+        if payload.trim() == "[DONE]" {
+            if self.tool_arg_buffers.is_empty() {
+                return None;
+            }
+            self.flush_tool_arg_buffers(out, None);
+            return Some(ToolArgStep::Forward(None));
+        }
+        let mut value: Value = serde_json::from_str(payload).ok()?;
+        match self.options.dialect {
+            Dialect::OpenAiChat => {
+                // Any tool_calls delta (id/name and/or arguments)?
+                let has_tc = value
+                    .pointer("/choices/0/delta/tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| {
+                        !calls.is_empty()
+                            && calls.iter().all(|c| c.is_object())
+                    });
+                if !has_tc {
+                    // Standalone finish chunk (no tool_calls): flush buffered
+                    // args first so they precede finish_reason in `out`.
+                    let has_finish = value
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| {
+                            choices.iter().any(|c| {
+                                c.get("finish_reason")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty())
+                            })
+                        });
+                    if has_finish && !self.tool_arg_buffers.is_empty() {
+                        self.flush_tool_arg_buffers(out, None);
+                        return Some(ToolArgStep::Forward(None));
+                    }
+                    return None;
+                }
+                self.normalize_tool_calls(&mut value);
+                let mut finished = false;
+                let mut fragments: Vec<(u64, usize, String)> = Vec::new();
+                if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+                    for choice in choices.iter() {
+                        if choice
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            finished = true;
+                        }
+                        if let Some(calls) = choice
+                            .pointer("/delta/tool_calls")
+                            .and_then(Value::as_array)
+                        {
+                            for (pos, call) in calls.iter().enumerate() {
+                                let index = call
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(pos as u64);
+                                let frag = call
+                                    .pointer("/function/arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                fragments.push((index, pos, frag));
+                            }
+                        }
+                    }
+                }
+                for (index, pos, frag) in fragments {
+                    let key = format!("oc:{index}");
+                    let entry = self
+                        .tool_arg_buffers
+                        .entry(key)
+                        .or_insert_with(|| (value.clone(), String::new(), pos));
+                    entry.1.push_str(&frag);
+                }
+                if finished {
+                    self.flush_tool_arg_buffers(out, None);
+                    // Strip arguments from the finish chunk itself: the
+                    // restored delta above already carries them.
+                    if let Some(choices) =
+                        value.get_mut("choices").and_then(Value::as_array_mut)
+                    {
+                        for choice in choices.iter_mut() {
+                            if let Some(calls) = choice
+                                .pointer_mut("/delta/tool_calls")
+                                .and_then(Value::as_array_mut)
+                            {
+                                for call in calls.iter_mut() {
+                                    if let Some(f) = call
+                                        .pointer_mut("/function/arguments")
+                                    {
+                                        *f = json!("");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Some(ToolArgStep::Forward(Some(value)));
+                }
+                Some(ToolArgStep::Suppress)
+            }
+            Dialect::AnthropicMessages => {
+                let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
+                if ty == "content_block_delta"
+                    && value.pointer("/delta/type").and_then(Value::as_str)
+                        == Some("input_json_delta")
+                {
+                    let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let frag = value
+                        .pointer("/delta/partial_json")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let entry = self
+                        .tool_arg_buffers
+                        .entry(format!("an:{index}"))
+                        .or_insert_with(|| (value.clone(), String::new(), 0));
+                    entry.1.push_str(&frag);
+                    return Some(ToolArgStep::Suppress);
+                }
+                if ty == "content_block_stop" {
+                    if self.tool_arg_buffers.is_empty() {
+                        return None;
+                    }
+                    let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let key = format!("an:{index}");
+                    self.flush_tool_arg_buffers(out, Some(&key));
+                    return Some(ToolArgStep::Forward(None));
+                }
+                if ty == "message_stop" {
+                    if self.tool_arg_buffers.is_empty() {
+                        return None;
+                    }
+                    self.flush_tool_arg_buffers(out, None);
+                    return Some(ToolArgStep::Forward(None));
+                }
+                None
+            }
+            Dialect::Responses => {
+                let ty = value.get("type").and_then(Value::as_str).unwrap_or("");
+                let key = format!(
+                    "rs:{}",
+                    value
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .map(|i| i.to_string())
+                        .or_else(|| {
+                            value
+                                .get("item_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default()
+                );
+                if ty == "response.function_call_arguments.delta" {
+                    let frag = value
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let entry = self
+                        .tool_arg_buffers
+                        .entry(key)
+                        .or_insert_with(|| (value.clone(), String::new(), 0));
+                    entry.1.push_str(&frag);
+                    return Some(ToolArgStep::Suppress);
+                }
+                if ty == "response.function_call_arguments.done" {
+                    if self.tool_arg_buffers.is_empty() {
+                        return None;
+                    }
+                    self.flush_tool_arg_buffers(out, Some(&key));
+                    return Some(ToolArgStep::Forward(None));
+                }
+                if ty == "response.completed" || ty == "response.done" {
+                    if self.tool_arg_buffers.is_empty() {
+                        return None;
+                    }
+                    self.flush_tool_arg_buffers(out, None);
+                    return Some(ToolArgStep::Forward(None));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Inbound restoration for one complete SSE line: parse the
+    /// `data:` payload, restore alias → original in its string
+    /// values, and re-emit the frame. Partial lines never reach
+    /// here (feed() holds the tail in carry), so a token split
+    /// across transport chunks restores whole. `None` = forward
+    /// the original bytes untouched.
+    fn maybe_restore_line(&self, line: &[u8]) -> Option<Vec<u8>> {
+        // shortcut: per-line restore cannot reassemble a token split
+        // across content deltas (tool-arg buffering covers tool calls
+        // only); upgrade when content deltas get buffering too.
+        let store = self.options.aliases.as_deref();
+        let pairs = &self.options.ctx.aliases;
+        let has_pairs = has_restore_pairs(pairs);
+        if store.is_none() && !has_pairs {
+            return None;
+        }
+        let payload = sse_data_payload(line)?;
+        if !payload.contains("ses_") && !payload.contains('-') {
+            return None;
+        }
+        let mut value: Value = serde_json::from_str(&payload).ok()?;
+        if restore_value_session_ids(&mut value, store, pairs) {
+            Some(format!("data: {value}").into_bytes())
+        } else {
+            None
+        }
     }
 
     fn process_line(&mut self, line: &[u8], out: &mut BytesMut, spliced: &mut bool) {
@@ -4125,6 +4732,49 @@ impl PostCommitStream {
                 return;
             }
         }
+        // Restoration runs on the complete line before any marker
+        // handling, so usage/tool rewrites and verbatim forwards
+        // below all carry real ids. A restored frame marks the
+        // chunk spliced so feed()'s zero-copy path cannot resurrect
+        // the aliased bytes.
+        let restored_line = self.maybe_restore_line(line);
+        if restored_line.is_some() {
+            *spliced = true;
+        }
+        // F3: tool-call argument fragments buffer per call index and
+        // emit one restored delta at finish (a fragment-level alias
+        // split would otherwise pass verbatim). Runs before the
+        // marker gate; suppressed lines mark spliced so feed()'s
+        // zero-copy path cannot resurrect the aliased bytes.
+        let mut synthetic_line: Option<Vec<u8>> = None;
+        if self.restore_active() {
+            let cur_payload = sse_data_payload(match &restored_line {
+                Some(b) => b.as_slice(),
+                None => line,
+            });
+            if let Some(cur) = cur_payload {
+                match self.ingest_tool_arg_line(&cur, out) {
+                    Some(ToolArgStep::Suppress) => {
+                        *spliced = true;
+                        return;
+                    }
+                    Some(ToolArgStep::Forward(repl)) => {
+                        *spliced = true;
+                        if let Some(v) = repl {
+                            synthetic_line = Some(format!("data: {v}").into_bytes());
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        let line: &[u8] = match &synthetic_line {
+            Some(b) => b.as_slice(),
+            None => match &restored_line {
+                Some(b) => b.as_slice(),
+                None => line,
+            },
+        };
         let Some(payload) = sse_data_payload(line) else {
             out.extend_from_slice(line);
             out.extend_from_slice(b"\n");
@@ -4429,12 +5079,32 @@ impl PostCommitStream {
 
     fn flush_carry(&mut self) {
         if self.carry.is_empty() {
+            // R1: a stream truncated on complete lines leaves carry
+            // empty but tool args still buffered — flush them (the
+            // safety net below is unreachable on this path otherwise).
+            if !self.tool_arg_buffers.is_empty() {
+                let mut out = BytesMut::new();
+                self.flush_tool_arg_buffers(&mut out, None);
+                if !out.is_empty() {
+                    self.pending.push_back(out.freeze());
+                }
+            }
             return;
         }
         let mut out = BytesMut::new();
         let mut spliced = false;
         let tail = std::mem::take(&mut self.carry);
         self.process_line(&tail, &mut out, &mut spliced);
+        // F3 safety net: fragments still buffered at EOF emit restored
+        // (assembled) rather than vanishing with the truncated stream.
+        if !self.tool_arg_buffers.is_empty() {
+            let mut flushed = BytesMut::new();
+            self.flush_tool_arg_buffers(&mut flushed, None);
+            if !flushed.is_empty() {
+                spliced = true;
+                out.extend_from_slice(&flushed);
+            }
+        }
         if !spliced {
             self.pending.push_back(Bytes::copy_from_slice(&tail));
         } else if !out.is_empty() {
@@ -4614,49 +5284,6 @@ mod lane_rs_upstream_tests {
         assert!(qualify_chunk(Dialect::OpenAiChat, &json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]})));
     }
 
-    #[tokio::test]
-    async fn pre_commit_partial_line_tail_not_prepended_to_buffered_stream() {
-        // Pre-commit returns while chunk 2 ends mid-line (partial frame 3
-        // tail), so the returned carry is already a suffix of buffered[1].
-        // It must not be glued onto buffered[0] by PostCommitStream.
-        let c1 = "data: {\"created\":1798864371,\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[]}\n\ndata: {\"created\":1798864371";
-        let c2 = ",\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"En\"},\"finish_reason\":null}]}\n\ndata: {\"created\":1798864371";
-        let c3 = ",\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}\n\n";
-        let c4 = "data: [DONE]\n\n";
-        let mut options = CommitOptions {
-            dialect: Dialect::OpenAiChat,
-            stream: true,
-            keepalive_interval_ms: 0,
-            client_include_usage: true,
-            ..CommitOptions::default()
-        };
-        options.target = ModelRef { provider: "prov".into(), model: "m".into(), variant: None, cost_per_1k: None };
-        let mut committed = buffer_and_commit(
-            test_upstream_stream(vec![c1, c2, c3, c4]),
-            options,
-            Arc::new(PriceBook::default()),
-            Arc::new(NoopObserver),
-        )
-        .await
-        .expect("content delta in chunk 2 commits");
-        let mut bytes = Vec::new();
-        while let Some(item) = committed.body.next().await {
-            bytes.extend_from_slice(&item.unwrap());
-        }
-        let text = String::from_utf8(bytes).unwrap();
-        let expected = format!("{c1}{c2}{c3}{c4}");
-        assert_eq!(text, expected, "buffered stream must pass through byte-identically");
-        let json_frames = text.lines().filter(|l| l.starts_with("data: ") && *l != "data: [DONE]").count();
-        assert_eq!(json_frames, 3, "three JSON data frames: {text}");
-        for line in text.lines() {
-            if let Some(payload) = line.strip_prefix("data: ") {
-                if payload != "[DONE]" {
-                    serde_json::from_str::<Value>(payload).expect("data payload must be valid JSON");
-                }
-            }
-        }
-    }
-
     fn test_upstream_stream(chunks: Vec<&'static str>) -> UpstreamStream {
         let items: Vec<Result<Bytes, UpstreamError>> = chunks.into_iter().map(|s| Ok(Bytes::from_static(s.as_bytes()))).collect();
         UpstreamStream {
@@ -4727,6 +5354,357 @@ mod lane_rs_upstream_tests {
         .await
         .expect_err("nameless first tool delta must not commit");
         assert!(err.pre_commit, "stays pre-commit: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn pre_commit_partial_line_tail_not_prepended_to_buffered_stream() {
+        // Pre-commit returns while chunk 2 ends mid-line (partial frame 3
+        // tail), so the returned carry is already a suffix of buffered[1].
+        // It must not be glued onto buffered[0] by PostCommitStream.
+        let c1 = "data: {\"created\":1798864371,\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[]}\n\ndata: {\"created\":1798864371";
+        let c2 = ",\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"En\"},\"finish_reason\":null}]}\n\ndata: {\"created\":1798864371";
+        let c3 = ",\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}\n\n";
+        let c4 = "data: [DONE]\n\n";
+        let mut options = CommitOptions {
+            dialect: Dialect::OpenAiChat,
+            stream: true,
+            keepalive_interval_ms: 0,
+            client_include_usage: true,
+            ..CommitOptions::default()
+        };
+        options.target = ModelRef { provider: "prov".into(), model: "m".into(), variant: None, cost_per_1k: None };
+        let mut committed = buffer_and_commit(
+            test_upstream_stream(vec![c1, c2, c3, c4]),
+            options,
+            Arc::new(PriceBook::default()),
+            Arc::new(NoopObserver),
+        )
+        .await
+        .expect("content delta in chunk 2 commits");
+        let mut bytes = Vec::new();
+        while let Some(item) = committed.body.next().await {
+            bytes.extend_from_slice(&item.unwrap());
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let expected = format!("{c1}{c2}{c3}{c4}");
+        assert_eq!(text, expected, "buffered stream must pass through byte-identically");
+        let json_frames = text.lines().filter(|l| l.starts_with("data: ") && *l != "data: [DONE]").count();
+        assert_eq!(json_frames, 3, "three JSON data frames: {text}");
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload != "[DONE]" {
+                    serde_json::from_str::<Value>(payload).expect("data payload must be valid JSON");
+                }
+            }
+        }
+    }
+
+    fn alias_store() -> Arc<SessionAliasStore> {
+        Arc::new(SessionAliasStore::with_salt("upstream-alias-test"))
+    }
+
+    #[test]
+    fn post_commit_stream_restores_alias_per_sse_event() {
+        let store = alias_store();
+        let raw = format!("ses_{}", "parentstream1234");
+        let alias = store.alias_for(&raw);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let sse = format!(
+            "data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"parent {alias} said hi\"}},\"finish_reason\":null}}]}}\n\ndata: [DONE]\n\n"
+        );
+        tap.feed(&Bytes::from(sse));
+        let out = drain(&mut tap);
+        assert!(out.contains(&raw), "alias restored to original: {out}");
+        assert!(!out.contains(&alias), "alias leaked downstream: {out}");
+        assert!(out.contains("data: [DONE]"), "terminator intact: {out}");
+    }
+
+    #[test]
+    fn post_commit_stream_restores_alias_split_across_chunks() {
+        let store = alias_store();
+        let raw = format!("ses_{}", "splitcarry123456");
+        let alias = store.alias_for(&raw);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let sse = format!(
+            "data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"from {alias} ok\"}},\"finish_reason\":null}}]}}\n\n"
+        );
+        // Split inside the alias token: the partial line must be
+        // held in carry, emitting nothing, until it completes.
+        let split_at = sse.find(&alias).expect("alias in frame") + 6;
+        tap.feed(&Bytes::from(sse[..split_at].to_string()));
+        let mid = drain(&mut tap);
+        assert!(mid.is_empty(), "partial line held, nothing emitted: {mid:?}");
+        tap.feed(&Bytes::from(sse[split_at..].to_string()));
+        let out = drain(&mut tap);
+        assert!(out.contains(&raw), "split alias restored whole: {out}");
+        assert!(!out.contains(&alias), "alias leaked downstream: {out}");
+    }
+
+    #[test]
+    fn restore_leaves_unknown_session_tokens_untouched() {
+        let store = alias_store();
+        let unknown = format!("ses_{}", "unknownstream999");
+        let pairs = SessionAliases::default();
+        let mut v = json!({"a": format!("by {unknown} via a caller"), "b": [format!("{unknown}")]});
+        let before = v.clone();
+        assert!(!restore_value_session_ids(&mut v, Some(&store), &pairs), "unknown alias must not restore");
+        assert_eq!(v, before, "unknown ses_ token byte-identical");
+        // A known alias in the same text shape does restore.
+        let raw = format!("ses_{}", "knownstream12345");
+        let alias = store.alias_for(&raw);
+        let mut v2 = json!({"a": format!("by {alias} ok")});
+        assert!(restore_value_session_ids(&mut v2, Some(&store), &pairs));
+        assert_eq!(v2["a"], json!(format!("by {raw} ok")));
+    }
+
+    #[test]
+    fn error_frame_restores_alias_then_scrubs() {
+        let store = alias_store();
+        let raw = format!("ses_{}", "errorframestream");
+        let alias = store.alias_for(&raw);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        tap.emit_error_frame(&format!("upstream failed for {alias}"), ErrorClass::Server);
+        let out = drain(&mut tap);
+        assert!(!out.contains(&alias), "alias in error frame: {out}");
+        assert!(!out.contains(&raw), "raw id in error frame: {out}");
+        assert!(out.contains("[session-id]"), "scrub marker present: {out}");
+    }
+
+    #[test]
+    fn tool_argument_alias_split_across_deltas_restores_assembled() {
+        let store = alias_store();
+        let child_raw = format!("ses_{}", "childsplit123456");
+        let alias = store.alias_for(&child_raw);
+        let (a, b, c) = (&alias[..10], &alias[10..20], &alias[20..]);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let tc = |args: String| {
+            tool_chunk(json!({"index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "courier_send", "arguments": args}}))
+        };
+        tap.feed(&Bytes::from(tc(format!("{{\"sessionID\":\"{a}"))));
+        tap.feed(&Bytes::from(tc(b.to_string())));
+        tap.feed(&Bytes::from(tc(format!("{c}\",\"x\":1}}"))));
+        let finish = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        );
+        tap.feed(&Bytes::from(finish));
+        let out = drain(&mut tap);
+        assert!(!out.contains(&alias), "split alias must not reach client assembled: {out}");
+        let chunks = data_chunks(&out);
+        let assembled: String = chunks.iter()
+            .filter_map(|ch| ch["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str())
+            .collect();
+        assert_eq!(assembled, format!("{{\"sessionID\":\"{child_raw}\",\"x\":1}}"), "restored assembled arguments: {out}");
+    }
+
+    #[test]
+    fn standalone_finish_after_buffered_tool_args_emits_tools_before_finish() {
+        let store = alias_store();
+        let child_raw = format!("ses_{}", "ordertest1234567");
+        let alias = store.alias_for(&child_raw);
+        let (a, b, c) = (&alias[..10], &alias[10..20], &alias[20..]);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let tc = |args: String| {
+            tool_chunk(json!({"index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "courier_send", "arguments": args}}))
+        };
+        tap.feed(&Bytes::from(tc(format!("{{\"sessionID\":\"{a}"))));
+        tap.feed(&Bytes::from(tc(b.to_string())));
+        tap.feed(&Bytes::from(tc(format!("{c}\",\"x\":1}}"))));
+        assert!(!tap.tool_arg_buffers.is_empty(), "tool args buffered before finish");
+        // Standalone finish chunk (no tool_calls) + [DONE] in ONE feed.
+        let finish = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        );
+        tap.feed(&Bytes::from(finish));
+        let out = drain(&mut tap);
+        assert!(!out.contains(&alias), "alias leaked downstream: {out}");
+        let chunks = data_chunks(&out);
+        assert_eq!(chunks.len(), 2, "exactly tool delta + finish frames: {out}");
+        // First frame: restored tool_calls delta.
+        let args0 = chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap_or_else(|| panic!("first frame must carry tool_calls: {out}"));
+        assert_eq!(args0, format!("{{\"sessionID\":\"{child_raw}\",\"x\":1}}"), "first frame restored args: {out}");
+        assert!(chunks[0]["choices"][0]["finish_reason"].is_null(), "first frame must not finish: {out}");
+        // Second frame: finish.
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], json!("tool_calls"), "second frame finishes: {out}");
+        // [DONE] after both JSON payloads, in payload order.
+        let payloads: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        let done_pos = payloads.iter().position(|p| *p == "[DONE]").expect("[DONE] present");
+        assert_eq!(done_pos, payloads.len() - 1, "[DONE] last: {out}");
+        assert_eq!(payloads.len(), 3, "2 JSON + [DONE]: {out}");
+        // No tool_calls/content after any finish_reason frame.
+        let finish_idx = chunks.iter().position(|ch| {
+            ch["choices"][0]["finish_reason"].as_str().is_some_and(|s| !s.is_empty())
+        }).expect("finish frame present");
+        for ch in &chunks[finish_idx + 1..] {
+            assert!(ch["choices"][0]["delta"].get("tool_calls").is_none(), "tool_calls after finish: {out}");
+            assert!(ch["choices"][0]["delta"].get("content").is_none(), "content after finish: {out}");
+        }
+        assert!(tap.tool_arg_buffers.is_empty(), "buffers flushed at finish");
+        tap.flush_carry();
+        assert!(drain(&mut tap).is_empty(), "flush_carry must not re-emit buffered tool args");
+    }
+
+    #[test]
+    fn standalone_finish_with_usage_after_buffered_tool_args_keeps_order_and_splices_usage() {
+        let store = alias_store();
+        let child_raw = format!("ses_{}", "orderusage123456");
+        let alias = store.alias_for(&child_raw);
+        let (a, b) = (&alias[..10], &alias[10..]);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let tc = |args: String| {
+            tool_chunk(json!({"index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "courier_send", "arguments": args}}))
+        };
+        tap.feed(&Bytes::from(tc(format!("{{\"sessionID\":\"{a}"))));
+        tap.feed(&Bytes::from(tc(format!("{b}\",\"x\":1}}"))));
+        assert!(!tap.tool_arg_buffers.is_empty(), "tool args buffered before finish");
+        let finish = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}})
+        );
+        tap.feed(&Bytes::from(finish));
+        let out = drain(&mut tap);
+        assert!(!out.contains(&alias), "alias leaked downstream: {out}");
+        let chunks = data_chunks(&out);
+        assert_eq!(chunks.len(), 2, "exactly tool delta + finish(frames) with usage spliced: {out}");
+        let args0 = chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap_or_else(|| panic!("first frame must carry tool_calls before finish: {out}"));
+        assert_eq!(args0, format!("{{\"sessionID\":\"{child_raw}\",\"x\":1}}"), "first frame restored args: {out}");
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], json!("tool_calls"), "second frame finishes: {out}");
+        assert_eq!(chunks[1]["usage"]["prompt_tokens"], json!(5), "usage spliced onto finish frame: {out}");
+        let payloads: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        assert_eq!(payloads.last(), Some(&"[DONE]"), "[DONE] last: {out}");
+        assert!(tap.tool_arg_buffers.is_empty(), "buffers flushed at finish");
+        tap.flush_carry();
+        assert!(drain(&mut tap).is_empty(), "flush_carry must not re-emit buffered tool args");
+    }
+
+    #[test]
+    fn eof_flush_with_empty_carry_emits_buffered_tool_args() {
+        // R1: truncated stream ends on complete lines (carry empty) with
+        // tool args still buffered — EOF flush must emit them restored.
+        let store = alias_store();
+        let child_raw = format!("ses_{}", "eofflush12345678");
+        let alias = store.alias_for(&child_raw);
+        let (a, b) = (&alias[..10], &alias[10..]);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let tc = |args: String| {
+            tool_chunk(json!({"index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "courier_send", "arguments": args}}))
+        };
+        tap.feed(&Bytes::from(tc(format!("{{\"sessionID\":\"{a}"))));
+        tap.feed(&Bytes::from(tc(format!("{b}\",\"x\":1}}"))));
+        assert!(tap.carry.is_empty(), "stream ended on complete lines, carry empty");
+        tap.flush_carry();
+        let out = drain(&mut tap);
+        assert!(!out.contains(&alias), "alias must not reach client: {out}");
+        let chunks = data_chunks(&out);
+        let assembled: String = chunks.iter()
+            .filter_map(|ch| ch["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str())
+            .collect();
+        assert_eq!(assembled, format!("{{\"sessionID\":\"{child_raw}\",\"x\":1}}"), "EOF-flushed restored arguments: {out}");
+    }
+
+    #[test]
+    fn flush_restores_each_parallel_call_in_its_own_slot() {
+        // R2: two parallel calls in ONE chunk — each entry's template is
+        // the whole chunk, so flush must write slot by stored position,
+        // not collapse both onto slot 0.
+        let store = alias_store();
+        let child_raw = format!("ses_{}", "parallelchild123");
+        let parent_raw = format!("ses_{}", "parallelparent12");
+        let child_alias = store.alias_for(&child_raw);
+        let parent_alias = store.alias_for(&parent_raw);
+        let mut tap = new_tap();
+        tap.options.aliases = Some(store);
+        let chunk = |a0: String, a1: String| format!(
+            "data: {}\n\n",
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "call_0", "type": "function", "function": {"name": "first", "arguments": a0}},
+                    {"index": 1, "id": "call_1", "type": "function", "function": {"name": "second", "arguments": a1}}
+                ]}, "finish_reason": null}]})
+        );
+        tap.feed(&Bytes::from(chunk(
+            format!("{{\"sessionID\":\"{}", &child_alias[..10]),
+            format!("{{\"sessionID\":\"{}", &parent_alias[..10]),
+        )));
+        tap.feed(&Bytes::from(chunk(
+            format!("{}\"}}", &child_alias[10..]),
+            format!("{}\"}}", &parent_alias[10..]),
+        )));
+        let finish = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        );
+        tap.feed(&Bytes::from(finish));
+        let out = drain(&mut tap);
+        assert!(!out.contains(&child_alias) && !out.contains(&parent_alias), "aliases restored, not assembled downstream: {out}");
+        let mut by_index: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        for ch in data_chunks(&out) {
+            if let Some(calls) = ch.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let idx = call["index"].as_u64().expect("call index");
+                    by_index.entry(idx).or_default().push_str(call.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""));
+                }
+            }
+        }
+        assert_eq!(by_index.get(&0).map(String::as_str), Some(format!("{{\"sessionID\":\"{child_raw}\"}}").as_str()), "slot 0 restored args: {out}");
+        assert_eq!(by_index.get(&1).map(String::as_str), Some(format!("{{\"sessionID\":\"{parent_raw}\"}}").as_str()), "slot 1 restored args: {out}");
+    }
+
+    #[test]
+    fn anthropic_partial_json_alias_split_restores_assembled() {
+        let store = alias_store();
+        let child_raw = format!("ses_{}", "childanth1234567");
+        let alias = store.alias_for(&child_raw);
+        let (a, b, c) = (&alias[..12], &alias[12..22], &alias[22..]);
+        let mut tap = new_tap();
+        tap.options.dialect = Dialect::AnthropicMessages;
+        tap.options.aliases = Some(store);
+        let delta = |frag: &str| format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": frag}})
+        );
+        tap.feed(&Bytes::from(delta(&format!("{{\"sessionID\":\"{a}"))));
+        tap.feed(&Bytes::from(delta(b)));
+        tap.feed(&Bytes::from(delta(&format!("{c}\"}}"))));
+        tap.feed(&Bytes::from(format!(
+            "event: content_block_stop\ndata: {}\n\n",
+            json!({"type": "content_block_stop", "index": 1})
+        )));
+        let out = drain(&mut tap);
+        assert!(!out.contains(&alias), "split alias must not reach client assembled: {out}");
+        let mut assembled = String::new();
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("data: ") {
+                if let Ok(v) = serde_json::from_str::<Value>(p) {
+                    if let Some(f) = v.pointer("/delta/partial_json").and_then(Value::as_str) {
+                        assembled.push_str(f);
+                    }
+                }
+            }
+        }
+        assert_eq!(assembled, format!("{{\"sessionID\":\"{child_raw}\"}}"), "restored assembled partial_json: {out}");
     }
 }
 
@@ -4913,9 +5891,17 @@ async fn commit_non_stream(
         // 200-with-error (retired model rides here from some providers):
         // classify on the body text so the walk class/cooldown survive.
         let body_text = value.to_string();
+        // Restore aliases before the scrub (same ordering as the
+        // non-200 path): the scrub erases every ses_ token, so the
+        // returned/stored error carries neither raw nor aliased ids.
+        let restored = restore_text(
+            &body_text,
+            options.aliases.as_deref(),
+            &options.ctx.aliases,
+        );
         // Scrub before truncating/classifying (merged redactor, same as
         // the non-200 path): this body reaches clients and logs.
-        let clean = options.redactor.scrub(&body_text);
+        let clean = options.redactor.scrub(&restored);
         let class = if has_real_error {
             classify_pre_token_error(&clean)
         } else {
@@ -4997,8 +5983,15 @@ async fn commit_non_stream(
         ),
         ttft_ms: Some(now_ms().saturating_sub(options.upstream_send_started_ms)),
     });
+    // Inbound restoration: aliases the upstream echoed back become
+    // the caller's real ids before the body is reserialized.
+    restore_value_session_ids(
+        &mut value,
+        options.aliases.as_deref(),
+        &options.ctx.aliases,
+    );
     let bytes = Bytes::from(serde_json::to_vec(&value).unwrap_or_default());
-    let headers = committed_headers(200, &stream.headers, &options.target, &options.tier, &options.cause, false);
+    let headers = committed_headers(200, &stream.headers, &options.target, &options.tier, &options.cause, false, &options.ctx.aliases, options.aliases.as_deref());
     let body_stream: ByteStream = Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
     Ok(CommittedStream {
         status: 200,
@@ -6219,7 +7212,8 @@ mod tests {
         let server = MockServer::start().await;
         mount_ok(&server, "/v1/chat/completions", completion_value()).await;
         let client = client_for("opencode-go", &server.uri());
-        let ctx = relay_ctx();
+        let store = Arc::new(SessionAliasStore::with_salt("relay-alias-test"));
+        let ctx = relay_ctx().with_aliases(&store);
         let target = candidate();
         let body = json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]});
         let sent = client
@@ -6234,11 +7228,13 @@ mod tests {
         assert_eq!(received.len(), 2);
         let h = &received[0].headers;
         let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-        // Identity anonymization: only a derived opaque
-        // x-opencode-session upstream; raw caller ids never sent.
-        let derived = get("x-opencode-session").expect("derived opaque session header");
-        assert_eq!(derived.len(), 32, "32-hex derived id: {derived}");
-        assert!(derived.bytes().all(|b| b.is_ascii_hexdigit()), "hex derived: {derived}");
+        // Identity anonymization: only the session ALIAS upstream in
+        // x-opencode-session; raw caller ids never sent.
+        let derived = get("x-opencode-session").expect("aliased session header");
+        let raw_session = ctx.session_id.clone().expect("session id in ctx");
+        assert_eq!(derived, store.alias_for(&raw_session), "session alias sent, never raw");
+        assert_eq!(derived.len(), 30, "ses_ alias shape: {derived}");
+        assert!(derived.starts_with("ses_"), "alias shape: {derived}");
         for raw in ["aff-1", "ses_1", "ses_parent", "sid-1"] {
             assert_ne!(derived, raw, "derived must differ from raw {raw}");
             let joined = h
@@ -6389,7 +7385,8 @@ mod tests {
             json!({"id": "msg_1", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "hi"}], "model": "claude-test", "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 1}}),
         )
         .await;
-        let client = client_for("opencode-go", &server.uri());
+        let store = Arc::new(SessionAliasStore::with_salt("anthropic-alias-test"));
+        let client = client_for("opencode-go", &server.uri()).with_alias_store(store.clone());
         let ctx = relay_ctx();
         let mut target = candidate();
         target.dialect = Dialect::AnthropicMessages;
@@ -6440,7 +7437,17 @@ mod tests {
         let sys_lower = sys.to_ascii_lowercase();
         assert!(!sys_lower.contains("opencode"), "self-id lines gone: {sys}");
         assert!(!sys_lower.contains("openchamber"), "app-name lines gone: {sys}");
-        assert!(!sys.contains("ses_"), "session ids redacted: {sys}");
+        // Kept task lines carry the session ALIAS, never the raw id
+        // (and never the placeholder marker): the token after
+        // "Parent session" is ses_-shaped and resolves in the store.
+        let alias_token = sys
+            .split("Parent session ")
+            .nth(1)
+            .and_then(|t| t.split('.').next())
+            .expect("parent mention kept in system text");
+        assert!(alias_token.starts_with("ses_"), "alias shape in system text: {sys}");
+        assert!(store.original_for(alias_token).is_some(), "system alias resolves in store: {sys}");
+        assert!(!sys.contains("[session-id]"), "placeholder marker leaked: {sys}");
         assert!(!sys_lower.contains("x-duskrouter"), "duskrouter naming gone: {sys}");
     }
 
@@ -6742,21 +7749,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn non_anthropic_chat_bodies_redact_session_ids() {
+    async fn non_anthropic_chat_bodies_alias_session_ids() {
+        let store = Arc::new(SessionAliasStore::with_salt("chat-alias-test"));
+        let user_id = format!("ses_{}", "userchat12345678");
+        let parent_id = format!("ses_{}", "parentchat123456");
+        let user_alias = store.alias_for(&user_id);
+        let parent_alias = store.alias_for(&parent_id);
         for conn_type in ["opencode-go", "opencode-zen", "openai", "openai-compat"] {
             let server = MockServer::start().await;
             mount_ok(&server, "/v1/chat/completions", completion_value()).await;
-            let client = client_for(conn_type, &server.uri());
+            let client = client_for(conn_type, &server.uri()).with_alias_store(store.clone());
             let ctx = relay_ctx();
             let target = candidate();
             let body = json!({
                 "model": "test-model",
-                "system": "system ses_opencodetest",
+                "system": format!("You are opencode, an AI assistant.\nsystem {user_id}"),
                 "messages": [
-                    {"role": "user", "content": "hello ses_openctest"},
+                    {"role": "user", "content": format!("hello {user_id} from {parent_id}")},
                     {"role": "assistant", "content": "ok"}
                 ],
-                "metadata": {"note": "id ses_extra_token"}
+                "metadata": {"note": format!("id {user_id}")}
             });
             let sent = client.send(&ctx, &target, body, false).await.unwrap();
             assert_eq!(sent.status, 200, "conn {conn_type}");
@@ -6764,11 +7776,123 @@ mod tests {
             assert_eq!(received.len(), 1, "conn {conn_type}");
             let sent_body: Value = serde_json::from_slice(&received[0].body).unwrap();
             let raw = sent_body.to_string();
-            assert!(!raw.contains("ses_openctest"), "{conn_type} leaked user ses_: {raw}");
-            assert!(!raw.contains("ses_opencodetest"), "{conn_type} leaked system ses_: {raw}");
-            assert!(!raw.contains("ses_extra_token"), "{conn_type} leaked metadata ses_: {raw}");
-            assert!(raw.contains("[session-id]"), "{conn_type} redacted marker missing: {raw}");
+            assert!(!raw.contains(&user_id), "{conn_type} leaked user ses_: {raw}");
+            assert!(!raw.contains(&parent_id), "{conn_type} leaked parent ses_: {raw}");
+            assert!(raw.contains(&user_alias), "{conn_type} user alias missing: {raw}");
+            assert!(raw.contains(&parent_alias), "{conn_type} parent alias missing: {raw}");
+            assert!(!raw.contains("[session-id]"), "{conn_type} placeholder leaked: {raw}");
+            // System scrub on every chat path: harness self-ID lines
+            // drop even on Go/Zen/OpenAI-compat bodies.
+            assert!(!raw.contains("You are opencode"), "{conn_type} harness line leaked: {raw}");
+            assert!(raw.contains("system"), "{conn_type} task system text kept: {raw}");
         }
+    }
+
+    #[test]
+    fn restore_text_restores_parent_claude_from_pairs() {
+        let raw_parent = format!("ses_{}", "parentclaude1234");
+        let alias = "11111111-2222-4333-8444-555555555555";
+        let pairs = SessionAliases {
+            parent_claude: Some(alias.to_string()),
+            parent_claude_raw: Some(raw_parent.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            restore_text(&format!("echo {alias}"), None, &pairs),
+            format!("echo {raw_parent}")
+        );
+    }
+
+    #[test]
+    fn committed_headers_restores_parent_claude_echo_via_store() {
+        let store = Arc::new(SessionAliasStore::with_salt("hdr-parent-claude-test"));
+        let raw_parent = format!("ses_{}", "parenthdrclaude1");
+        let alias = store.claude_alias_for(&raw_parent);
+        let mut upstream = HeaderMap::new();
+        upstream.insert("x-claude-code-parent-agent-id", alias.parse().unwrap());
+        let target = ModelRef { provider: "p".into(), model: "m".into(), variant: None, cost_per_1k: None };
+        let h = committed_headers(200, &upstream, &target, "SIMPLE", "cause", false, &SessionAliases::default(), Some(&store));
+        assert_eq!(
+            h.get("x-claude-code-parent-agent-id").and_then(|v| v.to_str().ok()),
+            Some(raw_parent.as_str()),
+            "store-known parent claude alias restored: {h:?}"
+        );
+    }
+
+    #[test]
+    fn committed_headers_forwards_restored_session_echo_only() {
+        let store = Arc::new(SessionAliasStore::with_salt("hdr-echo-test"));
+        let raw = format!("ses_{}", "headerecho123456");
+        let alias = store.alias_for(&raw);
+        let mut upstream = HeaderMap::new();
+        upstream.insert("x-opencode-session", alias.parse().unwrap());
+        upstream.insert("x-session-id", alias.parse().unwrap());
+        upstream.insert("authorization", "Bearer must-not-forward".parse().unwrap());
+        upstream.insert("user-agent", "upstream-ua".parse().unwrap());
+        upstream.insert("x-custom-secret", "drop-me".parse().unwrap());
+        upstream.insert("content-type", "application/json".parse().unwrap());
+        let pairs = SessionAliases {
+            session: Some(alias),
+            session_raw: Some(raw.clone()),
+            ..Default::default()
+        };
+        let target = ModelRef { provider: "p".into(), model: "m".into(), variant: None, cost_per_1k: None };
+        let h = committed_headers(200, &upstream, &target, "SIMPLE", "cause", false, &pairs, None);
+        assert_eq!(h.get("x-opencode-session").and_then(|v| v.to_str().ok()), Some(raw.as_str()), "echo restored");
+        assert_eq!(h.get("x-session-id").and_then(|v| v.to_str().ok()), Some(raw.as_str()), "echo restored");
+        assert!(h.get("authorization").is_none(), "auth never forwarded");
+        assert!(h.get("user-agent").is_none(), "UA never echoed");
+        assert!(h.get("x-custom-secret").is_none(), "non-relay headers dropped");
+        assert_eq!(h.get("content-type").and_then(|v| v.to_str().ok()), Some("application/json"));
+        assert_eq!(h.get("x-duskrouter-model").and_then(|v| v.to_str().ok()), Some("p/m"));
+    }
+
+    #[tokio::test]
+    async fn non_stream_commit_restores_aliased_ids() {
+        let store = Arc::new(SessionAliasStore::with_salt("nonstream-restore-test"));
+        let raw = format!("ses_{}", "nonstream1234567");
+        let alias = store.alias_for(&raw);
+        let unknown = format!("ses_{}", "unknownnonstream99");
+        let body = json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("echo {alias} and {unknown}")}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+        });
+        let upstream = UpstreamStream {
+            status: 200,
+            headers: HeaderMap::new(),
+            state: CommitState::Buffering,
+            keepalive_ms: 0,
+            body: Box::pin(futures_util::stream::once(async move { Ok(Bytes::from(body.to_string())) })),
+            meta: StreamMeta {
+                provider: "prov".into(),
+                model: "m".into(),
+                connection_id: "prov".into(),
+                started_ms: 0,
+                extra: JsonMap::new(),
+                redactor_seeds: Vec::new(),
+            },
+        };
+        let mut options = CommitOptions {
+            dialect: Dialect::OpenAiChat,
+            stream: false,
+            ..CommitOptions::default()
+        };
+        options.aliases = Some(store);
+        options.target = ModelRef { provider: "prov".into(), model: "m".into(), variant: None, cost_per_1k: None };
+        let mut committed = buffer_and_commit(
+            upstream,
+            options,
+            Arc::new(price_book()),
+            Arc::new(NoopObserver),
+        )
+        .await
+        .expect("non-stream commits");
+        let bytes = collect(&mut committed.body).await;
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(&raw), "alias restored to original: {text}");
+        assert!(!text.contains(&alias), "alias leaked downstream: {text}");
+        assert!(text.contains(&unknown), "unknown ses_ untouched: {text}");
     }
 
     // B15 go_session_header fallback: a Go request carrying only
@@ -6943,6 +8067,37 @@ mod tests {
             ErrorClass::Quota
         );
         assert_eq!(classify_walk_error(503, "boom"), ErrorClass::Server);
+    }
+
+    // Live-verbatim account console gate: one Go account refuses free
+    // models until its owner enables paid endpoints that train on
+    // request data. Account-level, not a bad key and not a malformed
+    // request — the walk must fail over to the sibling account
+    // serving the same model instead of stopping terminally.
+    #[test]
+    fn training_data_gate_400_fails_over_not_terminal() {
+        let body = r#"{"error":{"message":"Every provider serving this model trains on request data. Turn on \"Allow paid endpoints that train on request data\" at https://opencode.ai/console/settings to use this model."}}"#;
+        let class = classify_walk_error(400, body);
+        assert_eq!(
+            class,
+            ErrorClass::Auth,
+            "training-data gate must classify as fallback Auth, got {class:?}"
+        );
+        assert!(class.is_fallback(), "training-data gate must walk");
+        let err = UpstreamError::at(400, class, body);
+        assert!(
+            FailoverWalk::should_walk(&err),
+            "training-data gate must fail over to the sibling account"
+        );
+        assert!(
+            crate::failover::is_session_entitlement_failure(&err),
+            "training-data gate is an account gate: never-cool like MissingSessionID"
+        );
+        assert_eq!(
+            FailoverWalk::cooldown_ms_for(&err),
+            None,
+            "training-data gate must not cool the ref as a bad-key failure"
+        );
     }
 
     // Incidental "model" wording must not cool a healthy ref: a retired

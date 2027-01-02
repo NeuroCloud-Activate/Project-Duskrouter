@@ -1975,7 +1975,8 @@ async fn handle_chat_dialect(
                 &headers,
                 "auto".to_string(),
                 crate::pipeline::parse_auto_config(&config).default_router.clone(),
-            );
+            )
+            .with_aliases(&state.0.aliases());
             let synth = crate::pipeline::ResolvedRouter {
                 router_key: "auto".to_string(),
                 router_cfg: ctx.router_cfg.clone(),
@@ -2015,7 +2016,8 @@ async fn handle_chat_dialect(
         &headers,
         resolved.router_key.clone(),
         resolved.router_cfg.clone(),
-    );
+    )
+    .with_aliases(&state.0.aliases());
     let candidates = if resolved.is_direct {
         // Direct pick (spec §1.4): catalog-backed candidates only —
         // never candidate_from_config (empty meta resurrects unknown-api).
@@ -2481,6 +2483,7 @@ async fn handle_chat_dialect(
             requested_stream,
             est,
             modality_req,
+            state.0.aliases(),
         )
         .await;
     }
@@ -3374,7 +3377,7 @@ async fn handle_chat_dialect(
         let translated = client_dialect == crate::upstream::Dialect::OpenAiChat
             && target.native_dialect() == crate::upstream::Dialect::AnthropicMessages;
         if translated {
-            attempt_body = crate::anthropic::openai_to_anthropic(&attempt_body, target);
+            attempt_body = crate::anthropic::openai_to_anthropic_aliased(&attempt_body, target, &ctx.aliases, Some(&state.0.aliases()));
         }
         // hy4.1-flash: its streaming tool deltas omit id/name; force
         // a non-stream upstream call and re-emit SSE after the 200.
@@ -3467,6 +3470,7 @@ async fn handle_chat_dialect(
             opts.request_received_ms = request_received_ms;
             opts.upstream_send_started_ms = upstream_send_started_ms;
             opts.jev_ms = jev_ms.unwrap_or_default().max(0) as u64;
+            opts.aliases = Some(state.0.aliases());
             match buffer_and_commit(up, opts, runtime.pricer.clone(), runtime.observer.clone()).await {
                 Ok(_) => unreachable!("non-200 cannot commit"),
                 Err(e) => {
@@ -3563,6 +3567,7 @@ async fn handle_chat_dialect(
         opts.request_received_ms = request_received_ms;
         opts.upstream_send_started_ms = upstream_send_started_ms;
         opts.jev_ms = jev_ms.unwrap_or_default().max(0) as u64;
+        opts.aliases = Some(state.0.aliases());
         let capture = std::sync::Arc::new(CaptureObserver::default());
         let pricer: Arc<dyn crate::upstream::UsageCostHook> = runtime.pricer.clone();
         let chained: Arc<dyn crate::upstream::StreamObserver> = std::sync::Arc::new(ChainedObserver { inner: runtime.observer.clone(), capture: capture.clone() });
@@ -5828,6 +5833,7 @@ async fn serve_direct_walk(
     requested_stream: bool,
     est: u64,
     modality_req: crate::context_fit::ModalityReq,
+    aliases: Arc<crate::session_alias::SessionAliasStore>,
 ) -> Response {
     // A direct pick is always really sent, whatever the router mode:
     // record it non-shadow (tier "" / cause "direct") so the GUI rule
@@ -6032,7 +6038,7 @@ async fn serve_direct_walk(
         let translated = client_dialect == crate::upstream::Dialect::OpenAiChat
             && target.native_dialect() == crate::upstream::Dialect::AnthropicMessages;
         if translated {
-            attempt_body = crate::anthropic::openai_to_anthropic(&attempt_body, target);
+            attempt_body = crate::anthropic::openai_to_anthropic_aliased(&attempt_body, target, &ctx.aliases, Some(&*aliases));
         }
         // hy4.1-flash: its streaming tool deltas omit id/name; force
         // a non-stream upstream call and re-emit SSE after the 200.
@@ -6082,6 +6088,7 @@ async fn serve_direct_walk(
             opts.request_received_ms = request_received_ms;
             opts.upstream_send_started_ms = request_received_ms;
             opts.jev_ms = 0;
+            opts.aliases = Some(aliases.clone());
             match buffer_and_commit(up, opts, runtime.pricer.clone(), runtime.observer.clone()).await {
                 Ok(_) => unreachable!("non-200 cannot commit"),
                 Err(e) => {
@@ -6154,6 +6161,7 @@ async fn serve_direct_walk(
         opts.request_received_ms = request_received_ms;
         opts.upstream_send_started_ms = request_received_ms;
         opts.jev_ms = 0;
+        opts.aliases = Some(aliases.clone());
         let capture = Arc::new(CaptureObserver {
             inner: std::sync::Mutex::new(None),
             done: tokio::sync::Notify::new(),
@@ -7007,6 +7015,16 @@ mod tests {
             .with_config_for_pricing(model_cfg)
     }
 
+    /// Bootstrapped-auth variant of `test_state`: `with_auth_service`
+    /// must come AFTER the keys/CSRF wiring in `test_state` (it replaces
+    /// the static verifier with `MasterAwareVerifier`). The virtual keys
+    /// keep the same `VALID_KEY`/`VIEW_KEY` values so callers need no
+    /// changes; the CSRF gate is then exercised with a real GUI session
+    /// instead of short-circuiting to 401 in the outer middleware.
+    fn test_state_with_auth(base_url: &str, svc: Arc<crate::auth::AuthService>) -> crate::AppState {
+        test_state(base_url).with_auth_service(svc)
+    }
+
     async fn spawn(state: crate::AppState) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7039,6 +7057,66 @@ mod tests {
     /// give the client an immediate first byte and `: ping`
     /// keepalives during the stall, so the tunnel never times out
     /// waiting for time-to-first-response.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parent_session_response_restores_child_alias_from_store() {
+        let parent_raw = format!("ses_{}", "prodparent123456");
+        let child_raw = format!("ses_{}", "prodchild1234567");
+        for stream in [false, true] {
+            let server = MockServer::start().await;
+            let state = test_state(&server.uri());
+            let store = state.aliases();
+            let child_alias = store.alias_for(&child_raw);
+            if stream {
+                let chunk = json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": {"content": format!("to {child_alias}")}, "finish_reason": null}]
+                });
+                let stop = json!({
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                });
+                let sse = format!("data: {chunk}\n\ndata: {stop}\n\ndata: [DONE]\n\n");
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(sse)
+                        .insert_header("content-type", "text/event-stream"))
+                    .mount(&server)
+                    .await;
+            } else {
+                let mut completion = completion_json();
+                completion["choices"][0]["message"]["content"] = json!(format!("to {child_alias}"));
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(completion)
+                        .insert_header("content-type", "application/json"))
+                    .mount(&server)
+                    .await;
+            }
+            let (base, handle) = spawn(state).await;
+            let cli = client();
+            let resp = cli
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(VALID_KEY)
+                .header("x-opencode-session-id", &parent_raw)
+                .json(&json!({
+                    "model": "fast-cheap",
+                    "messages": [{"role": "user", "content": format!("child {child_raw} report")}],
+                    "stream": stream,
+                    "stream_options": {"include_usage": true}
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "stream={stream}");
+            let body = resp.text().await.unwrap();
+            assert!(body.contains(&child_raw), "stream={stream} child alias restored to real id: {body}");
+            assert!(!body.contains(&child_alias), "stream={stream} child alias leaked: {body}");
+            handle.abort();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn streaming_slow_upstream_first_byte_immediate_and_keepalive() {
         let server = MockServer::start().await;
@@ -7371,7 +7449,40 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abcd"));
 
         let upstream = upstream_ok().await;
-        let (base, handle) = spawn(test_state(&upstream.uri())).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = crate::auth::AuthService::open(
+            dir.path().to_path_buf(),
+            Arc::new(crate::store::Store::open(dir.path()).unwrap()),
+        )
+        .unwrap();
+        let _master = svc.bootstrap("admin", "test-password-123").unwrap();
+        // Seed virtual keys with the same values the legacy static list
+        // used (create_key generates its own, so upsert rows directly).
+        {
+            let now = crate::upstream::now_ms() as i64;
+            let seed = |id: &str, plain: &str, profile: &str| {
+                let row = crate::store::AuthKeyRow {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    profile: profile.to_string(),
+                    owner: None,
+                    key_hash: crate::keys::hash_token(plain),
+                    budget_amount: None,
+                    budget_period: "daily".to_string(),
+                    budget_basis: "api".to_string(),
+                    created_ms: now,
+                    last_used_ms: None,
+                    expires_ms: None,
+                    allowed_models_json: None,
+                    key_plain: Some(plain.to_string()),
+                };
+                svc.store().auth_upsert_key(&row).unwrap();
+            };
+            svc.keys().create_profile("NoChat", &[]).unwrap();
+            seed("csrf-valid", VALID_KEY, "Chat");
+            seed("csrf-view", VIEW_KEY, "NoChat");
+        }
+        let (base, handle) = spawn(test_state_with_auth(&upstream.uri(), Arc::clone(&svc))).await;
         let cli = client();
         let url = format!("{base}/v1/chat/completions");
 
@@ -7445,11 +7556,18 @@ mod tests {
         assert_eq!(resp.headers()["x-should-retry"], "false");
         assert_eq!(resp.json::<Value>().await.unwrap()["error"]["code"], "forbidden");
 
-        // /api non-GET: missing CSRF → 403.
+        // /api non-GET: the OUTER auth layer now fails closed before the
+        // legacy CSRF gate, so every write below carries a real GUI
+        // session minted by the attached auth service. Missing or bad
+        // CSRF then still 403s at the legacy gate, exactly as before.
         let api = format!("{base}/api/overview");
+        // The session cookie the outer `/api` auth middleware reads.
+        let (session_id, good_csrf) = svc.create_session();
+        let cookie = format!("session={session_id}");
         let resp = cli
             .post(&api)
             .header("host", format!("127.0.0.1:{port}"))
+            .header("cookie", &cookie)
             .json(&json!({}))
             .send()
             .await
@@ -7459,6 +7577,7 @@ mod tests {
         let resp = cli
             .post(&api)
             .header("host", format!("127.0.0.1:{port}"))
+            .header("cookie", &cookie)
             .header("x-csrf-token", "wrong")
             .json(&json!({}))
             .send()
@@ -7469,7 +7588,8 @@ mod tests {
         let resp = cli
             .post(&api)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("x-csrf-token", "csrf-test-token")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &good_csrf)
             .header("origin", "https://evil.example.com")
             .json(&json!({}))
             .send()
@@ -7482,7 +7602,8 @@ mod tests {
         let resp = cli
             .post(&api)
             .header("host", "evil.example.com")
-            .header("x-csrf-token", "csrf-test-token")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &good_csrf)
             .json(&json!({}))
             .send()
             .await
@@ -7494,17 +7615,21 @@ mod tests {
         let resp = cli
             .post(&api)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("x-csrf-token", "csrf-test-token")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &good_csrf)
             .header("origin", format!("http://127.0.0.1:{port}"))
             .json(&json!({}))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 405);
-        // GET /api with bad Origin passes (non-GET only rule).
+        // GET /api with bad Origin passes (non-GET only rule). Carries the
+        // GUI session so the outer auth layer admits it (legacy mode
+        // skipped auth entirely; the fail-closed layer now requires it).
         let resp = cli
             .get(&api)
             .header("host", format!("127.0.0.1:{port}"))
+            .header("cookie", &cookie)
             .header("origin", "https://evil.example.com")
             .send()
             .await
@@ -9605,16 +9730,16 @@ mod tests {
         assert_eq!(sent["model"], "resp-model");
         assert_eq!(sent["stream_options"], Value::Null);
         assert_eq!(sent["prompt_cache_key"], Value::Null);
-        // Identity anonymization end-to-end: only a derived opaque
-        // x-opencode-session + duskrouter/1.0 UA go upstream; raw
-        // caller ids are never relayed.
+        // Identity anonymization end-to-end: only the affinity's
+        // session ALIAS (affinity is a session_raw candidate) +
+        // duskrouter/1.0 UA go upstream; raw caller ids never relay.
         let h = &received[0].headers;
         let derived = h
             .get("x-opencode-session")
             .and_then(|v| v.to_str().ok())
             .expect("derived opaque session header");
-        assert_eq!(derived.len(), 32, "32-hex derived id: {derived}");
-        assert!(derived.bytes().all(|b| b.is_ascii_hexdigit()), "hex derived: {derived}");
+        assert!(derived.starts_with("ses_"), "affinity aliased (ses_ shape): {derived}");
+        assert_eq!(derived.len(), 30, "session alias shape: {derived}");
         assert_ne!(derived, "aff-1", "raw caller session must not relay");
         assert_eq!(
             h.get("user-agent").and_then(|v| v.to_str().ok()),
@@ -9848,6 +9973,7 @@ mod tests {
                     .cloned()
                     .unwrap_or_default(),
                 relay_headers: Vec::new(),
+                aliases: crate::session_alias::SessionAliases::default(),
             };
             let entry = sessions.entry_for(&ctx, crate::upstream::now_ms());
             let mut g = entry.lock().unwrap();
@@ -13970,6 +14096,7 @@ mod tests {
                 turn_index: None, router_key: "cap-router".into(),
                 router_cfg: crate::pipeline::parse_auto_config(&state.config_value()).routers.get("cap-router").cloned().unwrap_or_default(),
                 relay_headers: Vec::new(),
+                aliases: crate::session_alias::SessionAliases::default(),
             };
             let entry = sessions.entry_for(&ctx, crate::upstream::now_ms());
             entry.lock().unwrap().core.last_ref = Some(autorouter_core_impl::ModelRef { provider: "conA".into(), model: "big-m".into(), variant: None, cost_per_1k: None });
@@ -14259,6 +14386,7 @@ mod tests {
                     .default_router
                     .clone(),
                 relay_headers: Vec::new(),
+                aliases: crate::session_alias::SessionAliases::default(),
             };
             let entry = sessions.entry_for(&ctx, crate::upstream::now_ms());
             let mut g = entry.lock().unwrap();
