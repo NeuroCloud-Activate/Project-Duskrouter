@@ -1379,13 +1379,18 @@ fn callable_model_objects_explicit_names_only_deduped() {
     assert_eq!(tr["owned_by"], json!("duskrouter"));
     assert_eq!(tr["provider"], json!("duskrouter"));
     // Transcription row shape is owned by the sibling audio strand
-    // (api "audio" + audioKind/capabilities); repair keeps text/repair.
+    // (api "audio" + audioKind/capabilities); repair advertises as a
+    // regular text chat model (Spokenly custom provider posts to
+    // /v1/chat/completions).
     assert_eq!(tr["api"], json!("audio"));
     assert_eq!(tr["audioKind"], json!("transcription"));
     assert_eq!(tr["capabilities"]["supportsAudio"], json!(true));
     assert!(tr["created"].as_i64().is_some());
     let rp = by_id["dictation-cleanup"];
-    assert_eq!(rp["api"], json!("text/repair"));
+    assert_eq!(rp["api"], json!("chat-completions"));
+    assert_eq!(rp["name"], json!("dictation-cleanup"));
+    assert_eq!(rp["capabilities"]["inputModalities"], json!(["text"]));
+    assert_eq!(rp["capabilities"]["outputModalities"], json!(["text"]));
     assert_eq!(rp["owned_by"], json!("duskrouter"));
     assert_eq!(rp["provider"], json!("duskrouter"));
     // No explicit override -> the sibling-owned transcription row
@@ -1452,11 +1457,14 @@ async fn custom_callable_names_advertised_and_repair_resolves() {
     assert_eq!(tr["api"], json!("audio"));
     assert_eq!(tr["provider"], json!("duskrouter"));
     let rp = find("dictation-cleanup").expect("repair callable listed");
-    assert_eq!(rp["api"], json!("text/repair"));
+    assert_eq!(rp["api"], json!("chat-completions"));
+    assert_eq!(rp["name"], json!("dictation-cleanup"));
+    assert_eq!(rp["capabilities"]["inputModalities"], json!(["text"]));
+    assert_eq!(rp["capabilities"]["outputModalities"], json!(["text"]));
     assert_eq!(rp["provider"], json!("duskrouter"));
 
     // Single-model lookup agrees.
-    for (id, api) in [("dictation-local", "audio"), ("dictation-cleanup", "text/repair")] {
+    for (id, api) in [("dictation-local", "audio"), ("dictation-cleanup", "chat-completions")] {
         let resp = client.get(format!("{base}/v1/models/{id}")).bearer_auth(CLIENT_KEY).send().await.unwrap();
         assert_eq!(resp.status(), 200, "lookup {id}");
         let obj: Value = resp.json().await.unwrap();
@@ -1493,5 +1501,171 @@ async fn custom_callable_names_advertised_and_repair_resolves() {
     assert_eq!(resp.status(), 404, "unticked callable lookup 404s (list/lookup parity)");
     let resp = client.get(format!("{base}/v1/models/dictation-cleanup")).bearer_auth("sk-dkr-callable-test").send().await.unwrap();
     assert_eq!(resp.status(), 200, "ticked callable lookup succeeds");
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Spokenly custom provider: repair callable name as a regular chat model
+// ---------------------------------------------------------------------------
+
+fn repair_chat_config(local_base: &str, cloud_base: &str) -> Value {
+    let mut cfg = repair_config(local_base, cloud_base);
+    cfg["duskrouter"]["audio"] = json!({"repairName": "dictation-repair"});
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_completions_repair_callable_name_nonstream_and_models() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Hello world.")))
+        .expect(1..)
+        .mount_as_scoped(&local)
+        .await;
+    let cloud = MockServer::start().await;
+    let _g2 = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("cloud cleaned")))
+        .mount(&cloud)
+        .await;
+    let cfg = repair_chat_config(&local.uri(), &cloud.uri());
+    let (base, handle) = spawn(live_state(cfg)).await;
+    let client = reqwest::Client::new();
+
+    // Advertised as a regular text chat model in list + lookup.
+    let resp = client.get(format!("{base}/v1/models")).bearer_auth(CLIENT_KEY).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let list: Value = resp.json().await.unwrap();
+    let rp = list["data"]
+        .as_array()
+        .expect("models list")
+        .iter()
+        .find(|o| o["id"] == json!("dictation-repair"))
+        .expect("repair callable listed")
+        .clone();
+    assert_eq!(rp["api"], json!("chat-completions"));
+    assert_eq!(rp["name"], json!("dictation-repair"));
+    assert_eq!(rp["capabilities"]["inputModalities"], json!(["text"]));
+    assert_eq!(rp["capabilities"]["outputModalities"], json!(["text"]));
+    let resp = client
+        .get(format!("{base}/v1/models/dictation-repair"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "single-model lookup");
+    let obj: Value = resp.json().await.unwrap();
+    assert_eq!(obj["api"], json!("chat-completions"));
+    assert_eq!(obj["name"], json!("dictation-repair"));
+    assert_eq!(obj["capabilities"]["inputModalities"], json!(["text"]));
+    assert_eq!(obj["capabilities"]["outputModalities"], json!(["text"]));
+
+    // Exact live repro shape: chat completions with the custom name.
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "um hello world"}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "chat completions via repair callable name");
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "local/fast-repair"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], json!("chat.completion"), "{body}");
+    assert_eq!(body["model"], json!("dictation-repair"), "{body}");
+    assert!(body["id"].as_str().is_some_and(|s| !s.is_empty()), "{body}");
+    assert!(body["created"].as_i64().is_some(), "{body}");
+    assert_eq!(body["choices"][0]["message"]["role"], json!("assistant"), "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], json!("Hello world."), "{body}");
+    assert_eq!(body["choices"][0]["finish_reason"], json!("stop"), "{body}");
+
+    // Case-insensitive name and optional duskrouter/ prefix also delegate.
+    for model in ["Dictation-Repair", "duskrouter/dictation-repair"] {
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(CLIENT_KEY)
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "um hello world"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "chat completions via {model}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["object"], json!("chat.completion"), "{body}");
+        assert_eq!(body["choices"][0]["message"]["content"], json!("Hello world."), "{body}");
+    }
+
+    let received = local.received_requests().await.unwrap();
+    assert_eq!(received.len(), 3, "all chat calls reached the repair upstream");
+    for req in &received {
+        let sent = body_str(req);
+        assert!(sent.contains("\"reasoning_effort\":\"none\""), "no-thinking forced: {sent}");
+        assert!(sent.contains("fast-repair"), "upstream model set: {sent}");
+        assert!(sent.contains("hello world"), "dictated text forwarded: {sent}");
+    }
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_completions_repair_callable_name_stream_sse() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Hello world.")))
+        .expect(1..)
+        .mount_as_scoped(&local)
+        .await;
+    let cloud = MockServer::start().await;
+    let _g2 = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("cloud cleaned")))
+        .mount(&cloud)
+        .await;
+    let cfg = repair_chat_config(&local.uri(), &cloud.uri());
+    let (base, handle) = spawn(live_state(cfg)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "um hello world"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "streaming chat completions via repair callable name");
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "local/fast-repair"
+    );
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "content-type: {ct}");
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("chat.completion.chunk"), "chunk object: {text}");
+    assert!(text.contains("\"role\":\"assistant\""), "delta role: {text}");
+    assert!(text.contains("\"content\":\"Hello world.\""), "cleaned delta: {text}");
+    assert!(text.contains("data: [DONE]"), "stream terminator: {text}");
+
+    let received = local.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let sent = body_str(&received[0]);
+    assert!(sent.contains("\"reasoning_effort\":\"none\""), "no-thinking forced: {sent}");
     handle.abort();
 }

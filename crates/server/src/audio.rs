@@ -199,8 +199,10 @@ pub(crate) fn transcription_model_object(config: &Value) -> Option<Value> {
 /// `GET /v1/models` (mirrors `systemone::judge_model_objects`): the
 /// transcription callable name (`transcription_model_object`, api
 /// `"audio"`) and the explicit `repairName` override (api
-/// `"text/repair"`), deduped case-insensitively. Pure over config;
-/// no chain/catalog lookup.
+/// `"chat-completions"` — a regular text chat model, so chat-only
+/// clients such as Spokenly's custom provider can call it via
+/// `POST /v1/chat/completions`), deduped case-insensitively. Pure
+/// over config; no chain/catalog lookup.
 pub fn callable_model_objects(config: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -215,11 +217,16 @@ pub fn callable_model_objects(config: &Value) -> Vec<Value> {
     if !repair_id.is_empty() && seen.insert(repair_id.to_ascii_lowercase()) {
         out.push(json!({
             "id": repair_id,
+            "name": repair_id.clone(),
             "object": "model",
             "created": crate::upstream::now_ms() / 1000,
             "owned_by": "duskrouter",
-            "api": "text/repair",
+            "api": "chat-completions",
             "provider": "duskrouter",
+            "capabilities": {
+                "inputModalities": ["text"],
+                "outputModalities": ["text"],
+            },
         }));
     }
     out

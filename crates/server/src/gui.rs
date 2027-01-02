@@ -16059,10 +16059,12 @@ async fn build_models(
                     continue;
                 }
                 let api = obj.get("api").and_then(Value::as_str).unwrap_or("");
-                let (caps, note) = if api == "text/repair" {
-                    ("repair", "POST /v1/text/repair")
-                } else {
+                let (caps, note) = if api == "audio" {
                     ("audio", "POST /v1/audio/transcriptions")
+                } else {
+                    // Repair callable advertises as a chat model
+                    // (`chat-completions`) but serves /v1/text/repair.
+                    ("repair", "POST /v1/text/repair")
                 };
                 model_rows.push(callable_model_row(name, caps, note));
             }

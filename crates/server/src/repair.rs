@@ -1179,27 +1179,21 @@ fn ordered_try_refs(tiers: &[RepairTier], screened: &str) -> Vec<String> {
     out
 }
 
-pub async fn handle_text_repair(
-    state: axum::extract::State<crate::AppState>,
-    req: Request<Body>,
-) -> Response {
-    let config = state.config_value();
-    let runtime = state.proxy_runtime();
-    let grant = req.extensions().get::<crate::pipeline::KeyGrant>().cloned();
-    if let Err(resp) = check_budget(&req, &runtime) {
-        return resp;
-    }
-    let body: Value = match serde_json::from_slice::<Value>(&buffered_body(&req)) {
-        Ok(v) if v.is_object() => v,
-        _ => return bad_request("request body must be JSON object"),
-    };
-    let (text, requested) = match parse_repair_body(&body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let (profile, tiers) = resolve_tiers(&config, &requested);
+/// Shared repair core for `/v1/text/repair` and the chat-completions
+/// callable name: screening, grouped expansion, per-key gate,
+/// no-thinking, lane escalation and TTFT/quality stats. Returns
+/// `(cleaned text, served ref)`; errors are ready-to-return
+/// responses identical across both entry points.
+async fn repair_dispatch(
+    config: &Value,
+    runtime: &crate::proxy::ProxyRuntime,
+    grant: Option<crate::pipeline::KeyGrant>,
+    body: &Value,
+) -> Result<(String, String), Response> {
+    let (text, requested) = parse_repair_body(body)?;
+    let (profile, tiers) = resolve_tiers(config, &requested);
     if tiers.iter().all(|t| t.models.is_empty()) {
-        return no_capacity("no repair candidates configured");
+        return Err(no_capacity("no repair candidates configured"));
     }
     // Expand bare grouped keys to live members before the per-key
     // gate (which speaks `conn/model` only); unresolved keys drop
@@ -1228,16 +1222,16 @@ pub async fn handle_text_repair(
                     })
                     .collect()
             }
-            Err(resp) => return resp,
+            Err(resp) => return Err(resp),
         }
     };
     if tiers.iter().all(|t| t.models.is_empty()) {
-        return no_capacity("no repair candidates configured");
+        return Err(no_capacity("no repair candidates configured"));
     }
     let screened = screen_tier(&text, &profile);
     let try_refs = ordered_try_refs(&tiers, &screened);
     if try_refs.is_empty() {
-        return no_capacity("no repair candidates configured");
+        return Err(no_capacity("no repair candidates configured"));
     }
 
     let mut errors: Vec<UpstreamError> = Vec::new();
@@ -1271,11 +1265,7 @@ pub async fn handle_text_repair(
             Ok((cleaned, ttft_ms, ttlt_ms)) => {
                 REPAIR_REST.clear(&rest_key(ref_str));
                 record_call(ref_str, ttft_ms, ttlt_ms);
-                let mut resp = axum::Json(json!({"text": cleaned, "model": ref_str})).into_response();
-                if let Ok(v) = HeaderValue::from_str(ref_str) {
-                    resp.headers_mut().insert("x-duskrouter-model", v);
-                }
-                return resp;
+                return Ok((cleaned, ref_str.clone()));
             }
             Err(e) => {
                 REPAIR_REST.mark_reason(&rest_key(ref_str), upstream::class_wire_name(e.class));
@@ -1284,7 +1274,7 @@ pub async fn handle_text_repair(
         }
     }
     if errors.is_empty() {
-        return no_capacity("no eligible repair candidates");
+        return Err(no_capacity("no eligible repair candidates"));
     }
     let err = crate::proxy::exhaustion_response(&errors, false, false);
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
@@ -1297,7 +1287,105 @@ pub async fn handle_text_repair(
     if !err.should_retry_false {
         resp.headers_mut().remove("x-should-retry");
     }
-    resp
+    Err(resp)
+}
+
+pub async fn handle_text_repair(
+    state: axum::extract::State<crate::AppState>,
+    req: Request<Body>,
+) -> Response {
+    let config = state.config_value();
+    let runtime = state.proxy_runtime();
+    let grant = req.extensions().get::<crate::pipeline::KeyGrant>().cloned();
+    if let Err(resp) = check_budget(&req, &runtime) {
+        return resp;
+    }
+    let body: Value = match serde_json::from_slice::<Value>(&buffered_body(&req)) {
+        Ok(v) if v.is_object() => v,
+        _ => return bad_request("request body must be JSON object"),
+    };
+    match repair_dispatch(&config, &runtime, grant, &body).await {
+        Ok((cleaned, ref_str)) => {
+            let mut resp = axum::Json(json!({"text": cleaned, "model": ref_str})).into_response();
+            if let Ok(v) = HeaderValue::from_str(&ref_str) {
+                resp.headers_mut().insert("x-duskrouter-model", v);
+            }
+            resp
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// Chat-completions entry for the repair callable name (Spokenly's
+/// custom provider): same repair core, budget/key gate and errors as
+/// `/v1/text/repair`, but standard OpenAI chat-completion shapes —
+/// non-stream JSON, or one SSE chunk plus `[DONE]` when
+/// `"stream": true`.
+pub async fn handle_chat_repair(
+    state: crate::AppState,
+    req: Request<Body>,
+    bytes: Bytes,
+) -> Response {
+    let config = state.config_value();
+    let runtime = state.proxy_runtime();
+    let grant = req.extensions().get::<crate::pipeline::KeyGrant>().cloned();
+    if let Err(resp) = check_budget(&req, &runtime) {
+        return resp;
+    }
+    let body: Value = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) if v.is_object() => v,
+        _ => return bad_request("request body must be JSON object"),
+    };
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| repair_callable_name(&config));
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    match repair_dispatch(&config, &runtime, grant, &body).await {
+        Ok((cleaned, ref_str)) => {
+            let created = crate::upstream::now_ms() / 1000;
+            let id = format!("chatcmpl-{}", crate::upstream::now_ms());
+            let mut resp = if stream {
+                let chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": requested_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": cleaned},
+                        "finish_reason": "stop",
+                    }],
+                });
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let mut resp = Response::new(Body::from(sse));
+                if let Ok(v) = HeaderValue::from_str("text/event-stream") {
+                    resp.headers_mut().insert("content-type", v);
+                }
+                resp
+            } else {
+                axum::Json(json!({
+                    "id": id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": requested_model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": cleaned},
+                        "finish_reason": "stop",
+                    }],
+                }))
+                .into_response()
+            };
+            if let Ok(v) = HeaderValue::from_str(&ref_str) {
+                resp.headers_mut().insert("x-duskrouter-model", v);
+            }
+            resp
+        }
+        Err(resp) => resp,
+    }
 }
 
 #[cfg(test)]

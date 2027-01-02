@@ -1871,11 +1871,23 @@ async fn handle_chat_dialect(
         return resp;
     }
     let headers = req.headers().clone();
-    // Body bytes (cap middleware fell back: read once here).
-    let bytes = if let Some(buffered) = req.extensions().get::<BufferedBody>() {
-        buffered.0.clone()
+    // Body bytes (cap middleware fell back: read once here). Keep the
+    // request parts so the repair callable-name delegation below can
+    // rebuild `req` with its extensions intact on either path.
+    let mut req_opt = Some(req);
+    let mut saved_parts = None;
+    let buffered_bytes = req_opt
+        .as_ref()
+        .unwrap()
+        .extensions()
+        .get::<BufferedBody>()
+        .map(|b| b.0.clone());
+    let bytes = if let Some(buffered) = buffered_bytes {
+        buffered
     } else {
-        let (_parts, body) = req.into_parts();
+        let req = req_opt.take().unwrap();
+        let (parts, body) = req.into_parts();
+        saved_parts = Some(parts);
         let mut stream = body.into_data_stream();
         let mut collected = bytes::BytesMut::new();
         while let Some(item) = stream.next().await {
@@ -1926,6 +1938,33 @@ async fn handle_chat_dialect(
         .unwrap_or("")
         .trim()
         .to_string();
+    // Repair callable name (`duskrouter.audio.repairName`): advertised
+    // as a regular chat model, so chat-completions requests for it go
+    // to the repair handler before normal resolution (its budget
+    // check is read-only — already checked above, no double charge;
+    // the per-key model gate inside repair still applies).
+    if client_dialect == crate::upstream::Dialect::OpenAiChat {
+        let callable = crate::repair::repair_callable_name(&config);
+        if !callable.is_empty() {
+            let bare = match requested_model
+                .get(.."duskrouter/".len())
+                .filter(|p| p.eq_ignore_ascii_case("duskrouter/"))
+            {
+                Some(_) => requested_model["duskrouter/".len()..].trim(),
+                None => requested_model.trim(),
+            };
+            if bare.eq_ignore_ascii_case(&callable) {
+                let mut repair_req = match saved_parts.take() {
+                    Some(parts) => Request::from_parts(parts, Body::from(bytes.clone())),
+                    None => req_opt.take().unwrap(),
+                };
+                if repair_req.extensions().get::<KeyGrant>().is_none() {
+                    repair_req.extensions_mut().insert(grant.clone());
+                }
+                return crate::repair::handle_chat_repair(state.0.clone(), repair_req, bytes).await;
+            }
+        }
+    }
     let resolved = match resolve_router(&config, &requested_model) {
         Ok(r) => r,
         Err(_) => {
