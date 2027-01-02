@@ -923,8 +923,6 @@ pub async fn call_repair_upstream(
     };
     let url = upstream::chat_request_url(&base, upstream::Dialect::OpenAiChat);
     let client = upstream::pinned_http_client_for_url(&url).await?;
-    let mut headers = HeaderMap::new();
-    crate::audio::apply_auth(&mut headers, false, &crate::audio::upstream_key(runtime, cand));
     let mut effective_send_none = send_no_thinking && !omit_none_remembered(&cand.display());
     let first_started = Instant::now();
     loop {
@@ -939,10 +937,13 @@ pub async fn call_repair_upstream(
         if effective_send_none {
             payload["reasoning_effort"] = json!("none");
         }
+        let mut headers = HeaderMap::new();
+        crate::audio::apply_auth(&mut headers, false, &crate::audio::upstream_key(runtime, cand));
+        crate::audio::apply_connection_headers(&mut headers, config, &cand.conn, &payload);
         let attempt = async {
             let resp = client
                 .post(&url)
-                .headers(headers.clone())
+                .headers(headers)
                 .json(&payload)
                 .send()
                 .await
@@ -1118,6 +1119,7 @@ pub async fn probe_repair_ttft(
     }
     let mut headers = HeaderMap::new();
     crate::audio::apply_auth(&mut headers, false, &crate::audio::upstream_key(runtime, cand));
+    crate::audio::apply_connection_headers(&mut headers, config, &cand.conn, &payload);
     let attempt = async {
         let started = Instant::now();
         let resp = client

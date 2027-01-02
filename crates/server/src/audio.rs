@@ -447,6 +447,37 @@ pub(crate) fn apply_auth(headers: &mut HeaderMap, is_eleven: bool, key: &Option<
     }
 }
 
+/// Connection-aware identity headers for a candidate call, shared by
+/// the repair, transcription and speech paths: Go/Zen get the opaque
+/// `x-opencode-session` + duskrouter UA, CommandCode its
+/// `CommandCode-Session-Id`, Claude kinds the claude-cli identity — the
+/// same set the chat router sends via
+/// `connections::headers_for_connection`. The session context is
+/// internal/opaque (derived inside `headers_for_connection`, never a
+/// caller raw id); kinds with no extra headers (incl. ElevenLabs) add
+/// nothing, so ElevenLabs keeps `apply_auth`'s `xi-api-key` +
+/// node-fetch UA.
+pub(crate) fn apply_connection_headers(
+    headers: &mut HeaderMap,
+    config: &Value,
+    conn: &str,
+    body: &Value,
+) {
+    let kind = crate::connections::ConnectionKind::parse(&upstream::connection_type(config, conn));
+    let ctx = crate::pipeline::SessionContext {
+        router_key: "duskrouter".to_string(),
+        ..Default::default()
+    };
+    for (name, value) in crate::connections::headers_for_connection(&kind, &ctx, body) {
+        if let (Ok(k), Ok(v)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.insert(k, v);
+        }
+    }
+}
+
 fn exhausted_response(errors: &[UpstreamError]) -> Response {
     // Every candidate 404'd (model unavailable upstream): report that
     // real cause instead of collapsing into the generic exhausted
@@ -944,6 +975,7 @@ pub async fn handle_transcriptions(
         };
         let mut headers = HeaderMap::new();
         apply_auth(&mut headers, is_eleven, &upstream_key(&runtime, cand));
+        apply_connection_headers(&mut headers, &config, &cand.conn, &json!({"model": cand.model}));
         // SSRF pin parity with chat: per-candidate resolved+vetted
         // DNS pin (hostname URL kept for TLS). Pin failure is a
         // candidate failure, recorded like any other attempt.
@@ -1228,6 +1260,7 @@ pub async fn handle_speech(
         };
         let mut headers = HeaderMap::new();
         apply_auth(&mut headers, is_eleven, &upstream_key(&runtime, cand));
+        apply_connection_headers(&mut headers, &config, &cand.conn, &payload);
         let attempt = async {
             let resp = client
                 .post(&url)

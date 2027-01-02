@@ -2531,3 +2531,101 @@ async fn text_repair_endpoint_removed_returns_404() {
     assert_eq!(resp.status(), 400, "text-only body rejected, messages required");
     handle.abort();
 }
+
+// ---------------------------------------------------------------------------
+// Connection-aware headers (live v0.1.12/0.1.13 regression)
+// ---------------------------------------------------------------------------
+
+/// Live bug: Go/Zen-backed repair candidates 400 `MissingSessionID`
+/// because the repair path sent only Bearer + node-fetch UA. The
+/// repair/quality call must carry the connection-aware headers the
+/// chat router sends (`x-opencode-session` + duskrouter UA for Go),
+/// while a non-Go kind keeps its existing headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quality_test_go_candidate_sends_session_header_and_plain_kind_unchanged() {
+    use wiremock::matchers::header_regex;
+
+    // Go candidate: the mock only matches when the Go session header is
+    // present (an unmatched request gets wiremock's 404, mirroring the
+    // upstream `MissingSessionID` 400 that failed case S012 live).
+    let go = MockServer::start().await;
+    let _go_mock = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header_regex("x-opencode-session", ".+"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Go cleaned.")))
+        .mount_as_scoped(&go)
+        .await;
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"local": {"type": "opencode-go", "baseUrl": go.uri()}},
+            "repair": {
+                "tiers": [{"name": "simple", "models": ["local/glm-5.3-flash"]}],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            }
+        }
+    });
+    let state = live_state(cfg.clone());
+    let rt = state.proxy_runtime();
+    let out = duskrouter_server::repair::run_quality_test(&cfg, &rt, "local/glm-5.3-flash", None)
+        .await
+        .unwrap_or_else(|e| panic!("Go repair quality test must carry x-opencode-session: {e}"));
+    assert_eq!(out["model"], json!("local/glm-5.3-flash"), "request reached the Go upstream: {out}");
+
+    let received = go.received_requests().await.unwrap();
+    assert!(!received.is_empty(), "Go upstream was called");
+    let req = &received[0];
+    let header = |name: &str| {
+        req.headers
+            .get(name)
+            .map(|v| v.to_str().unwrap_or("").to_string())
+            .unwrap_or_default()
+    };
+    assert!(
+        !header("x-opencode-session").is_empty(),
+        "Go request must carry x-opencode-session"
+    );
+    assert_eq!(header("user-agent"), "duskrouter/1.0", "Go request uses duskrouter UA");
+    assert_eq!(header("authorization"), format!("Bearer {UP_KEY}"), "Go API key still sent");
+
+    // Non-Go kind keeps the previous repair headers: Bearer + node-fetch
+    // UA and no Go session header.
+    let cloud = MockServer::start().await;
+    let _cloud_mock = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Cloud cleaned.")))
+        .mount(&cloud)
+        .await;
+    let cfg2 = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"cloud": {"type": "openrouter", "baseUrl": cloud.uri()}},
+            "repair": {
+                "tiers": [{"name": "simple", "models": ["cloud/z-ai/glm-5.3-flash"]}],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            }
+        }
+    });
+    let state2 = live_state(cfg2.clone());
+    let rt2 = state2.proxy_runtime();
+    duskrouter_server::repair::run_quality_test(&cfg2, &rt2, "cloud/z-ai/glm-5.3-flash", None)
+        .await
+        .expect("non-Go repair quality test succeeds");
+    let received2 = cloud.received_requests().await.unwrap();
+    assert!(!received2.is_empty(), "non-Go upstream was called");
+    let req2 = &received2[0];
+    let header2 = |name: &str| {
+        req2.headers
+            .get(name)
+            .map(|v| v.to_str().unwrap_or("").to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(header2("user-agent"), "node-fetch/2.6.9", "non-Go keeps node-fetch UA");
+    assert_eq!(header2("authorization"), format!("Bearer {UP_KEY}"));
+    assert!(
+        req2.headers.get("x-opencode-session").is_none(),
+        "non-Go must not send the Go session header"
+    );
+}
