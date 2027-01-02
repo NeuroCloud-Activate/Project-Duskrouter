@@ -1938,31 +1938,32 @@ async fn handle_chat_dialect(
         .unwrap_or("")
         .trim()
         .to_string();
-    // Repair callable name (`duskrouter.audio.repairName`): advertised
-    // as a regular chat model, so chat-completions requests for it go
+    // Repair callable name (`duskrouter.audio.repairName`) and named
+    // `kind=repair` routers: advertised as regular chat models, so
+    // chat-completions requests for them go
     // to the repair handler before normal resolution (its budget
     // check is read-only — already checked above, no double charge;
     // the per-key model gate inside repair still applies).
     if client_dialect == crate::upstream::Dialect::OpenAiChat {
         let callable = crate::repair::repair_callable_name(&config);
-        if !callable.is_empty() {
-            let bare = match requested_model
-                .get(.."duskrouter/".len())
-                .filter(|p| p.eq_ignore_ascii_case("duskrouter/"))
-            {
-                Some(_) => requested_model["duskrouter/".len()..].trim(),
-                None => requested_model.trim(),
+        let bare = match requested_model
+            .get(.."duskrouter/".len())
+            .filter(|p| p.eq_ignore_ascii_case("duskrouter/"))
+        {
+            Some(_) => requested_model["duskrouter/".len()..].trim(),
+            None => requested_model.trim(),
+        };
+        if (!callable.is_empty() && bare.eq_ignore_ascii_case(&callable))
+            || crate::repair::is_named_repair_router(&config, bare)
+        {
+            let mut repair_req = match saved_parts.take() {
+                Some(parts) => Request::from_parts(parts, Body::from(bytes.clone())),
+                None => req_opt.take().unwrap(),
             };
-            if bare.eq_ignore_ascii_case(&callable) {
-                let mut repair_req = match saved_parts.take() {
-                    Some(parts) => Request::from_parts(parts, Body::from(bytes.clone())),
-                    None => req_opt.take().unwrap(),
-                };
-                if repair_req.extensions().get::<KeyGrant>().is_none() {
-                    repair_req.extensions_mut().insert(grant.clone());
-                }
-                return crate::repair::handle_chat_repair(state.0.clone(), repair_req, bytes).await;
+            if repair_req.extensions().get::<KeyGrant>().is_none() {
+                repair_req.extensions_mut().insert(grant.clone());
             }
+            return crate::repair::handle_chat_repair(state.0.clone(), repair_req, bytes).await;
         }
     }
     let resolved = match resolve_router(&config, &requested_model) {

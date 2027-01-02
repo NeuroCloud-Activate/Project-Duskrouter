@@ -201,8 +201,9 @@ pub(crate) fn transcription_model_object(config: &Value) -> Option<Value> {
 /// `"audio"`) and the explicit `repairName` override (api
 /// `"chat-completions"` — a regular text chat model, so chat-only
 /// clients such as Spokenly's custom provider can call it via
-/// `POST /v1/chat/completions`), deduped case-insensitively. Pure
-/// over config; no chain/catalog lookup.
+/// `POST /v1/chat/completions`), plus each named `kind=repair`
+/// router key under the same shape, deduped case-insensitively.
+/// Pure over config; no chain/catalog lookup.
 pub fn callable_model_objects(config: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -214,10 +215,18 @@ pub fn callable_model_objects(config: &Value) -> Vec<Value> {
         }
     }
     let repair_id = crate::repair::repair_callable_name(config);
-    if !repair_id.is_empty() && seen.insert(repair_id.to_ascii_lowercase()) {
+    let mut chat_ids: Vec<String> = Vec::new();
+    if !repair_id.is_empty() {
+        chat_ids.push(repair_id);
+    }
+    chat_ids.extend(crate::repair::named_repair_router_keys(config));
+    for chat_id in chat_ids {
+        if chat_id.is_empty() || !seen.insert(chat_id.to_ascii_lowercase()) {
+            continue;
+        }
         out.push(json!({
-            "id": repair_id,
-            "name": repair_id.clone(),
+            "id": chat_id,
+            "name": chat_id.clone(),
             "object": "model",
             "created": crate::upstream::now_ms() / 1000,
             "owned_by": "duskrouter",

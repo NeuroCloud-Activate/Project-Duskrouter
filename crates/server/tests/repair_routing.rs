@@ -1,7 +1,8 @@
 //! Transcription-repair routing tests (offline wiremock/axum only,
 //! dummy keys): profile resolution, local screening, lane-skip
 //! escalation, thinking-only gating, quality-test scoring and the
-//! `/v1/text/repair` end-to-end contract.
+//! repair callable name as a regular chat model via
+//! `POST /v1/chat/completions`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,7 +38,8 @@ fn repair_config(local_base: &str, cloud_base: &str) -> Value {
                 ],
                 "allowThinkingOnly": false,
                 "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
-            }
+            },
+            "audio": {"repairName": "dictation-repair"}
         }
     })
 }
@@ -312,7 +314,7 @@ fn gold_set_is_embedded_and_sanitized() {
 }
 
 // ---------------------------------------------------------------------------
-// End-to-end /v1/text/repair
+// End-to-end via POST /v1/chat/completions (repair callable name)
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -334,9 +336,12 @@ async fn text_repair_end_to_end_simple_tier_and_no_thinking() {
     let (base, handle) = spawn(live_state(cfg)).await;
 
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": "um book the room for tomorrow"}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "um book the room for tomorrow"}]
+        }))
         .send()
         .await
         .unwrap();
@@ -346,10 +351,14 @@ async fn text_repair_end_to_end_simple_tier_and_no_thinking() {
         "local/fast-repair"
     );
     let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], json!("chat.completion"), "{body}");
+    assert_eq!(body["model"], json!("dictation-repair"), "{body}");
     assert_eq!(
-        body,
-        json!({"text": "Book the room for tomorrow.", "model": "local/fast-repair"})
+        body["choices"][0]["message"]["content"],
+        json!("Book the room for tomorrow."),
+        "{body}"
     );
+    assert_eq!(body["choices"][0]["finish_reason"], json!("stop"), "{body}");
 
     let received = local.received_requests().await.unwrap();
     assert_eq!(received.len(), 1);
@@ -382,16 +391,26 @@ async fn text_repair_complex_text_uses_complex_tier_and_messages_shape() {
     let long = "please evaluate the whole rollout plan and tell me whether the order \
                 still makes sense for the team next week at all";
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"messages": [{"role": "user", "content": long}]}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": long}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud/big-repair"
+    );
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["model"], json!("cloud/big-repair"));
-    assert_eq!(body["text"], json!("Cloud cleaned text."));
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Cloud cleaned text."),
+        "{body}"
+    );
     assert_eq!(local.received_requests().await.unwrap().len(), 0, "simple model untouched");
     handle.abort();
 }
@@ -407,31 +426,77 @@ async fn text_repair_named_router_and_auth_gate() {
         .await;
     let cloud = MockServer::start().await;
     let mut cfg = repair_config(&local.uri(), &cloud.uri());
+    // repairName stays "dictation-repair" (from repair_config); the named
+    // router key is distinct so the two namespaces do not collide.
     cfg["duskrouter"]["routers"] = json!({
-        "dictation-repair": {"kind": "repair", "chain": ["local/fast-repair"]}
+        "named-dictation-repair": {"kind": "repair", "chain": ["local/fast-repair"]}
     });
     let (base, handle) = spawn(live_state(cfg)).await;
 
     // No key -> 401, upstream untouched.
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
-        .json(&json!({"text": "hello there friend"}))
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "named-dictation-repair",
+            "messages": [{"role": "user", "content": "hello there friend"}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 401);
 
-    // Named repair router called by its key.
+    // Named repair router called by its key via chat completions:
+    // the chat interceptor delegates and resolve_tiers picks the
+    // named chain first.
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": "hello there friend", "model": "dictation-repair"}))
+        .json(&json!({
+            "model": "named-dictation-repair",
+            "messages": [{"role": "user", "content": "hello there friend"}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "local/fast-repair"
+    );
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["model"], json!("local/fast-repair"));
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Named cleaned."),
+        "{body}"
+    );
+
+    // Advertised as a regular chat model in the list and by id.
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let list: Value = resp.json().await.unwrap();
+    let row = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == json!("named-dictation-repair"))
+        .unwrap_or_else(|| panic!("named repair router advertised: {list}"));
+    assert_eq!(row["api"], json!("chat-completions"), "{row}");
+
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/v1/models/named-dictation-repair"))
+        .bearer_auth(CLIENT_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let one: Value = resp.json().await.unwrap();
+    assert_eq!(one["id"], json!("named-dictation-repair"), "{one}");
+    assert_eq!(one["api"], json!("chat-completions"), "{one}");
     handle.abort();
 }
 
@@ -467,15 +532,27 @@ async fn lane_saturation_skips_to_next_tier() {
     let (base, handle) = spawn(state).await;
 
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": "book the room tomorrow"}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "book the room tomorrow"}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud/big-repair",
+        "busy lanes escalate"
+    );
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["model"], json!("cloud/big-repair"), "busy lanes escalate: {body}");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Cloud cleaned."),
+        "busy lanes escalate: {body}"
+    );
     assert_eq!(local.received_requests().await.unwrap().len(), 0, "busy local model untouched");
     handle.abort();
 }
@@ -529,7 +606,8 @@ async fn thinking_only_model_gated_unless_allowed() {
                     ],
                     "allowThinkingOnly": allow,
                     "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
-                }
+                },
+                "audio": {"repairName": "dictation-repair"}
             }
         })
     };
@@ -537,15 +615,27 @@ async fn thinking_only_model_gated_unless_allowed() {
     // allowThinkingOnly=false: thinker skipped, fast serves.
     let (base, handle) = spawn(live_state_rt(mk_cfg(false, "plain-repair"), Some(store.clone()))).await;
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": "book the room tomorrow"}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "book the room tomorrow"}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "fast/plain-repair",
+        "thinking-only excluded"
+    );
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["model"], json!("fast/plain-repair"), "thinking-only excluded: {body}");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Fast cleaned."),
+        "thinking-only excluded: {body}"
+    );
     assert_eq!(thinker.received_requests().await.unwrap().len(), 0);
     handle.abort();
 
@@ -556,15 +646,27 @@ async fn thinking_only_model_gated_unless_allowed() {
     // the never-served thinker regardless of configured order.
     let (base, handle) = spawn(live_state_rt(mk_cfg(true, "plain-repair-allowed"), Some(store))).await;
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": "book the room tomorrow"}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "book the room tomorrow"}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "local/thinker-repair",
+        "thinking-only allowed"
+    );
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["model"], json!("local/thinker-repair"), "thinking-only allowed: {body}");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Thinker cleaned."),
+        "thinking-only allowed: {body}"
+    );
     handle.abort();
 }
 
@@ -638,13 +740,22 @@ async fn quality_test_endpoint_scores_mocked_model_and_records_stats() {
     assert!(ttft.is_some(), "ttft stat recorded");
 
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": "Router system"}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "Router system"}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        json!("Router system"),
+        "{body}"
+    );
     handle.abort();
     up_handle.abort();
     let _ = state;
@@ -693,7 +804,8 @@ fn grouped_repair_config(a_base: &str, b_base: &str, group_key: &str) -> Value {
                 ],
                 "allowThinkingOnly": false,
                 "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
-            }
+            },
+            "audio": {"repairName": "dictation-repair"}
         }
     })
 }
@@ -832,17 +944,25 @@ async fn bare_grouped_key_dispatches_to_live_member() {
     let (base, handle) = spawn(state).await;
 
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": LONG_TEXT}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": LONG_TEXT}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud-a/glm-5.3-flash-dispatch",
+        "bare grouped key expanded to first live member"
+    );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
-        body["model"],
-        json!("cloud-a/glm-5.3-flash-dispatch"),
+        body["choices"][0]["message"]["content"],
+        json!("Grouped cleaned."),
         "bare grouped key expanded to first live member: {body}"
     );
     let received = a.received_requests().await.unwrap();
@@ -887,17 +1007,25 @@ async fn bare_grouped_key_lane_busy_member_skips_to_next_member() {
     let (base, handle) = spawn(state).await;
 
     let resp = reqwest::Client::new()
-        .post(format!("{base}/v1/text/repair"))
+        .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(CLIENT_KEY)
-        .json(&json!({"text": LONG_TEXT}))
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": LONG_TEXT}]
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud-b/glm-5.3-flash-lane",
+        "busy member skipped to next group member"
+    );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
-        body["model"],
-        json!("cloud-b/glm-5.3-flash-lane"),
+        body["choices"][0]["message"]["content"],
+        json!("B cleaned."),
         "busy member skipped to next group member: {body}"
     );
     assert_eq!(a.received_requests().await.unwrap().len(), 0, "busy member untouched");
@@ -1476,15 +1604,27 @@ async fn custom_callable_names_advertised_and_repair_resolves() {
     // to the profile tiers (simple tier here).
     for model in ["dictation-cleanup", "Dictation-Cleanup", "duskrouter/dictation-cleanup"] {
         let resp = client
-            .post(format!("{base}/v1/text/repair"))
+            .post(format!("{base}/v1/chat/completions"))
             .bearer_auth(CLIENT_KEY)
-            .json(&json!({"text": "book the room tomorrow", "model": model}))
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "book the room tomorrow"}]
+            }))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 200, "repair via {model}");
+        assert_eq!(
+            resp.headers().get("x-duskrouter-model").unwrap(),
+            "local/fast-repair",
+            "custom name resolves to profile tiers"
+        );
         let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["model"], json!("local/fast-repair"), "custom name resolves to profile tiers: {body}");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            json!("Cleaned via custom name."),
+            "custom name resolves to profile tiers: {body}"
+        );
     }
     handle.abort();
 
@@ -1667,5 +1807,44 @@ async fn chat_completions_repair_callable_name_stream_sse() {
     assert_eq!(received.len(), 1);
     let sent = body_str(&received[0]);
     assert!(sent.contains("\"reasoning_effort\":\"none\""), "no-thinking forced: {sent}");
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_repair_endpoint_removed_returns_404() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Cleaned.")))
+        .mount(&local)
+        .await;
+    let cloud = MockServer::start().await;
+    let cfg = repair_config(&local.uri(), &cloud.uri());
+    let (base, handle) = spawn(live_state(cfg)).await;
+    let client = reqwest::Client::new();
+
+    // The non-standard endpoint is gone: no route is registered.
+    let resp = client
+        .post(format!("{base}/v1/text/repair"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "book the room tomorrow"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "removed endpoint must 404");
+
+    // The legacy `{"text": ...}` shape is not accepted on chat
+    // completions either: standard `messages` are required.
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({"model": "dictation-repair", "text": "book the room tomorrow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "text-only body rejected, messages required");
     handle.abort();
 }

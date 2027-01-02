@@ -111,7 +111,7 @@
 {% endfor %}
 <section class="card" id="repair-audio-card">
 <h2>Transcription repair</h2>
-<p class="muted">Dictation cleanup (text in, cleaned text out) for <code>POST /v1/text/repair</code>. Short, plain text uses the simple tier; self-corrections, number-heavy or long text uses the complex tier. Thinking is forced off unless a model can only think. A local model whose lanes are all busy is skipped to the next tier.</p>
+<p class="muted">Fast dictation cleanup via a regular chat model, with local tier screening and automatic escalation when local lanes are busy.</p>
 {% if repair_callable_name != "" %}<p class="muted audio-callable">Call this repair router as <code>{{ repair_callable_name }}</code> in repair requests.</p>{% endif %}
 {% for tier in repair_tiers %}
 <section class="card" id="{{ tier.card_id }}">

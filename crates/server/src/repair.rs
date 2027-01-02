@@ -1,5 +1,6 @@
-//! Transcription repair: `POST /v1/text/repair` — LLM cleanup of
-//! dictated text (distinct from ASR transcription in `audio.rs`).
+//! Transcription repair: `POST /v1/chat/completions` with the custom
+//! callable model name — LLM cleanup of dictated text (distinct
+//! from ASR transcription in `audio.rs`).
 //!
 //! Config: `duskrouter.repair` profile
 //! (`{tiers:[{name,models}], allowThinkingOnly, screening:{tieMarginP90,
@@ -28,7 +29,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::audio::AudioRef;
-use crate::proxy::{error_response, BufferedBody};
+use crate::proxy::error_response;
 use crate::rest;
 use crate::upstream::{self, ErrorClass, UpstreamError, MAX_UPSTREAM_BODY_BYTES};
 
@@ -285,6 +286,27 @@ fn expand_grouped_refs(
         }
     }
     out
+}
+
+/// Whether `name` (bare, optional `duskrouter/` prefix already
+/// stripped by caller) keys a named `kind=repair` router.
+pub fn is_named_repair_router(config: &Value, name: &str) -> bool {
+    named_repair_chain(config, name.trim()).is_some()
+}
+
+/// Keys of every named `kind=repair` router, in config order.
+pub fn named_repair_router_keys(config: &Value) -> Vec<String> {
+    config
+        .pointer("/duskrouter/routers")
+        .and_then(Value::as_object)
+        .map(|routers| {
+            routers
+                .iter()
+                .filter(|(_, v)| v.get("kind").and_then(Value::as_str) == Some("repair"))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Custom callable name for the repair profile: trimmed
@@ -1078,13 +1100,6 @@ fn no_capacity(message: &str) -> Response {
     error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "no_capacity", message)
 }
 
-fn buffered_body(req: &Request<Body>) -> Bytes {
-    req.extensions()
-        .get::<BufferedBody>()
-        .map(|b| b.0.clone())
-        .unwrap_or_default()
-}
-
 fn check_budget(req: &Request<Body>, runtime: &crate::proxy::ProxyRuntime) -> Result<(), Response> {
     let Some(grant) = req.extensions().get::<crate::pipeline::KeyGrant>() else {
         return Err(error_response(
@@ -1110,39 +1125,34 @@ fn check_budget(req: &Request<Body>, runtime: &crate::proxy::ProxyRuntime) -> Re
     Ok(())
 }
 
-fn parse_repair_body(body: &Value) -> Result<(String, String), Response> {
+fn parse_repair_messages(body: &Value) -> Result<(String, String), Response> {
     let Some(obj) = body.as_object() else {
         return Err(bad_request("request body must be JSON object"));
     };
-    let text = match obj.get("text").and_then(Value::as_str).map(str::to_string) {
-        Some(t) => t,
-        None => {
-            let parts: Vec<String> = obj
-                .get("messages")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
-                        .filter_map(|m| match m.get("content") {
-                            Some(Value::String(s)) => Some(s.clone()),
-                            Some(Value::Array(parts)) => Some(
-                                parts
-                                    .iter()
-                                    .filter_map(|p| p.get("text").and_then(Value::as_str).map(str::to_string))
-                                    .collect::<Vec<_>>()
-                                    .join(""),
-                            ),
-                            _ => None,
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect()
+    let parts: Vec<String> = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+                .filter_map(|m| match m.get("content") {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Array(parts)) => Some(
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str).map(str::to_string))
+                            .collect::<Vec<_>>()
+                            .join(""),
+                    ),
+                    _ => None,
                 })
-                .unwrap_or_default();
-            parts.join("\n")
-        }
-    };
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let text = parts.join("\n");
     if text.trim().is_empty() {
-        return Err(bad_request("`text` is required"));
+        return Err(bad_request("`messages` is required"));
     }
     let model = obj
         .get("model")
@@ -1179,18 +1189,17 @@ fn ordered_try_refs(tiers: &[RepairTier], screened: &str) -> Vec<String> {
     out
 }
 
-/// Shared repair core for `/v1/text/repair` and the chat-completions
-/// callable name: screening, grouped expansion, per-key gate,
-/// no-thinking, lane escalation and TTFT/quality stats. Returns
-/// `(cleaned text, served ref)`; errors are ready-to-return
-/// responses identical across both entry points.
+/// Repair core for the chat-completions callable name: screening,
+/// grouped expansion, per-key gate, no-thinking, lane escalation
+/// and TTFT/quality stats. Returns `(cleaned text, served ref)`;
+/// errors are ready-to-return responses.
 async fn repair_dispatch(
     config: &Value,
     runtime: &crate::proxy::ProxyRuntime,
     grant: Option<crate::pipeline::KeyGrant>,
     body: &Value,
 ) -> Result<(String, String), Response> {
-    let (text, requested) = parse_repair_body(body)?;
+    let (text, requested) = parse_repair_messages(body)?;
     let (profile, tiers) = resolve_tiers(config, &requested);
     if tiers.iter().all(|t| t.models.is_empty()) {
         return Err(no_capacity("no repair candidates configured"));
@@ -1290,37 +1299,10 @@ async fn repair_dispatch(
     Err(resp)
 }
 
-pub async fn handle_text_repair(
-    state: axum::extract::State<crate::AppState>,
-    req: Request<Body>,
-) -> Response {
-    let config = state.config_value();
-    let runtime = state.proxy_runtime();
-    let grant = req.extensions().get::<crate::pipeline::KeyGrant>().cloned();
-    if let Err(resp) = check_budget(&req, &runtime) {
-        return resp;
-    }
-    let body: Value = match serde_json::from_slice::<Value>(&buffered_body(&req)) {
-        Ok(v) if v.is_object() => v,
-        _ => return bad_request("request body must be JSON object"),
-    };
-    match repair_dispatch(&config, &runtime, grant, &body).await {
-        Ok((cleaned, ref_str)) => {
-            let mut resp = axum::Json(json!({"text": cleaned, "model": ref_str})).into_response();
-            if let Ok(v) = HeaderValue::from_str(&ref_str) {
-                resp.headers_mut().insert("x-duskrouter-model", v);
-            }
-            resp
-        }
-        Err(resp) => resp,
-    }
-}
-
 /// Chat-completions entry for the repair callable name (Spokenly's
-/// custom provider): same repair core, budget/key gate and errors as
-/// `/v1/text/repair`, but standard OpenAI chat-completion shapes —
-/// non-stream JSON, or one SSE chunk plus `[DONE]` when
-/// `"stream": true`.
+/// custom provider): same repair core, budget/key gate and errors,
+/// with standard OpenAI chat-completion shapes — non-stream JSON,
+/// or one SSE chunk plus `[DONE]` when `"stream": true`.
 pub async fn handle_chat_repair(
     state: crate::AppState,
     req: Request<Body>,

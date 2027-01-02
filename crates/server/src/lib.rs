@@ -942,7 +942,6 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/audio/transcriptions", post(audio::handle_transcriptions))
         .route("/v1/audio/speech", post(audio::handle_speech))
-        .route("/v1/text/repair", post(repair::handle_text_repair))
         .route("/v1/embeddings", post(embeddings::handle_embeddings))
         .route("/v1/systemone", post(systemone::handle_systemone))
 .route("/v1/chat/completions", post(proxy::handle_chat))

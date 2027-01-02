@@ -16062,9 +16062,9 @@ async fn build_models(
                 let (caps, note) = if api == "audio" {
                     ("audio", "POST /v1/audio/transcriptions")
                 } else {
-                    // Repair callable advertises as a chat model
-                    // (`chat-completions`) but serves /v1/text/repair.
-                    ("repair", "POST /v1/text/repair")
+                    // Repair callable serves standard chat
+                    // completions under the callable name.
+                    ("repair", "POST /v1/chat/completions")
                 };
                 model_rows.push(callable_model_row(name, caps, note));
             }
