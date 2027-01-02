@@ -1124,6 +1124,94 @@ async fn gui_repair_tier_save_accepts_bare_grouped_key() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gui_repair_save_tier_none_persists_empty_simple_tier() {
+    let cfg = repair_config("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let state = live_state(cfg).with_data_dir(dir.path().to_path_buf());
+    let (base, handle) = spawn(state.clone()).await;
+    let (sid, csrf) = state.auth_service().expect("data dir wires auth").create_session();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/gui/routers/repair"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", format!("session={sid}"))
+        .body(format!(
+            "_csrf={csrf}&repair_action=save_tier&repair_tier_name=simple&audio_chain=%5B%5D"
+        ))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    assert!(status == 303 || status == 302, "set-none save redirects, got {status}: {text}");
+    let saved = state.config_value();
+    assert_eq!(
+        saved.pointer("/duskrouter/repair/tiers/0/models").cloned(),
+        Some(json!([])),
+        "empty simple tier persisted: {saved}"
+    );
+    assert_eq!(
+        saved.pointer("/duskrouter/repair/tiers/0/name"),
+        Some(&json!("simple")),
+        "simple tier kept (none, not removed): {saved}"
+    );
+    handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_repair_skips_none_simple_tier_to_complex() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("local cleaned")))
+        .mount(&local)
+        .await;
+    let cloud = MockServer::start().await;
+    let _g2 = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Cloud cleaned text.")))
+        .expect(1..)
+        .mount_as_scoped(&cloud)
+        .await;
+    // Simple tier set to none (empty models, as persisted by the GUI
+    // set-none save above); short text screens to simple, so dispatch
+    // must fall through to the complex tier.
+    let mut cfg = repair_config(&local.uri(), &cloud.uri());
+    cfg["duskrouter"]["repair"]["tiers"][0]["models"] = json!([]);
+    let (base, handle) = spawn(live_state(cfg)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "um book the room for tomorrow"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "cloud/big-repair",
+        "empty simple tier skipped to complex"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], json!("Cloud cleaned text."), "{body}");
+    assert_eq!(local.received_requests().await.unwrap().len(), 0, "none tier model untouched");
+    handle.abort();
+}
+
 // ---------------------------------------------------------------------------
 // Cloud TTFT polling + quality-band selection
 // ---------------------------------------------------------------------------
@@ -1755,6 +1843,123 @@ async fn chat_completions_repair_callable_name_nonstream_and_models() {
         assert!(sent.contains("hello world"), "dictated text forwarded: {sent}");
     }
     handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Decision recording: a repair execution must land in the Activity table
+// (decision rows), with the served repair ref as the row model.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_repair_records_decision_row_for_served_model() {
+    let local = MockServer::start().await;
+    let _g = Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_json("Cleaned text.")))
+        .mount(&local)
+        .await;
+    let cloud = MockServer::start().await;
+    // Unique model ref: repair rest/stats are process-global, so a
+    // ref shared with parallel tests could be skipped as resting.
+    let mut cfg = repair_config(&local.uri(), &cloud.uri());
+    cfg["duskrouter"]["repair"]["tiers"][0]["models"] = json!(["local/decrow-model"]);
+    cfg["duskrouter"]["repair"]["tiers"][1]["models"] = json!(["cloud/decrow-big"]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(duskrouter_server::store::Store::open(dir.path()).unwrap());
+    let (base, handle) = spawn(live_state_rt(cfg, Some(store.clone()))).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({
+            "model": "dictation-repair",
+            "messages": [{"role": "user", "content": "um book the room for tomorrow"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-duskrouter-model").unwrap(),
+        "local/decrow-model",
+        "short text screens to the simple tier"
+    );
+    handle.abort();
+
+    // record_decision is fire-and-forget; flush, then poll briefly for
+    // the async writer under parallel-test load.
+    store.flush().unwrap();
+    let filter = duskrouter_server::store::DecisionFilter {
+        router: Some("dictation-repair".to_string()),
+        limit: 10,
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = store.decisions_query(&filter).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1, "one decision row for the repair execution");
+    // Regression: repair rows must not break savings (NULL token columns
+    // read as i64 errored the whole query) and must store the bare model
+    // with conn separately (full ref made analytics{conn}/{model} double).
+    let savings = store
+        .savings_rows(None, None)
+        .expect("savings_rows over a repair row");
+    assert_eq!(savings.len(), 1);
+    assert_eq!(savings[0].prompt_tokens, 0);
+    assert_eq!(savings[0].cached_tokens, 0);
+    assert_eq!(savings[0].completion_tokens, 0);
+    assert_eq!(savings[0].model.as_deref(), Some("decrow-model"));
+    assert_eq!(savings[0].conn.as_deref(), Some("local"));
+    let by_conn = store
+        .savings_rows_conn("local", None, None)
+        .expect("savings_rows_conn over a repair row");
+    assert_eq!(by_conn.len(), 1);
+    assert_eq!(by_conn[0].prompt_tokens, 0);
+    assert_eq!(by_conn[0].cached_tokens, 0);
+    assert_eq!(by_conn[0].completion_tokens, 0);
+    let row = &rows[0].row;
+    assert_eq!(row.model.as_deref(), Some("decrow-model"));
+    assert_eq!(row.conn.as_deref(), Some("local"));
+    assert_eq!(row.prompt_tokens, Some(0));
+    assert_eq!(row.cached_tokens, Some(0));
+    assert_eq!(row.completion_tokens, Some(0));
+    assert_eq!(row.status, "ok");
+    assert_eq!(row.tier.as_deref(), Some("SIMPLE"));
+    // Legacy NULL-token rows also survive via COALESCE in the savings queries.
+    store
+        .record_decision(duskrouter_server::store::DecisionRow {
+            ts_ms: row.ts_ms,
+            request_id: "repair-legacy-null-tokens".to_string(),
+            conn: Some("local".to_string()),
+            model: Some("decrow-model".to_string()),
+            status: "ok".to_string(),
+            attempts_json: "{}".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.flush().unwrap();
+    let mut all = Vec::new();
+    for _ in 0..50 {
+        all = store
+            .savings_rows(None, None)
+            .expect("savings_rows over a legacy NULL-token row");
+        if all.iter().any(|r| r.request_id == "repair-legacy-null-tokens") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let legacy = all
+        .iter()
+        .find(|r| r.request_id == "repair-legacy-null-tokens")
+        .expect("legacy row survives savings_rows");
+    assert_eq!(legacy.prompt_tokens, 0);
+    assert_eq!(legacy.cached_tokens, 0);
+    assert_eq!(legacy.completion_tokens, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1189,6 +1189,53 @@ fn ordered_try_refs(tiers: &[RepairTier], screened: &str) -> Vec<String> {
     out
 }
 
+/// Monotonic suffix so same-millisecond repair rows cannot collide on
+/// `request_id` (settle is idempotent on it and would drop the later row).
+static REPAIR_ROW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One decision row per successful repair execution when a store
+/// exists, so the served repair model appears in the Activity table
+/// (built solely from decision rows). The repair path bypasses the
+/// normal pipeline settlement, so it records directly; skipped
+/// silently without a store — same posture as audio rows.
+fn record_repair_decision(
+    runtime: &crate::proxy::ProxyRuntime,
+    router_key: &str,
+    cand: &AudioRef,
+    _ref_str: &str,
+    tier: Option<String>,
+    ttft_ms: u64,
+    sends: usize,
+    key_id: Option<String>,
+) {
+    let Some(store) = runtime.store.as_ref() else { return };
+    let now_ms = crate::upstream::now_ms();
+    let row = crate::store::DecisionRow {
+        ts_ms: now_ms as i64,
+        request_id: format!(
+            "repair-{}-{}",
+            now_ms,
+            REPAIR_ROW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ),
+        router_key: router_key.to_string(),
+        model_requested: Some(router_key.to_string()),
+        conn: Some(cand.conn.clone()),
+        model: Some(cand.model.clone()),
+        prompt_tokens: Some(0),
+        cached_tokens: Some(0),
+        completion_tokens: Some(0),
+        tier: tier.map(|t| t.to_ascii_uppercase()),
+        cause: Some("repair".to_string()),
+        ttft_ms: Some(ttft_ms as i64),
+        status: "ok".to_string(),
+        attempts_json: json!({"repair": router_key, "attempts": [], "sends": sends}).to_string(),
+        key_id,
+        purpose: Some("repair".to_string()),
+        ..Default::default()
+    };
+    let _ = store.record_decision(row);
+}
+
 /// Repair core for the chat-completions callable name: screening,
 /// grouped expansion, per-key gate, no-thinking, lane escalation
 /// and TTFT/quality stats. Returns `(cleaned text, served ref)`;
@@ -1201,6 +1248,17 @@ async fn repair_dispatch(
 ) -> Result<(String, String), Response> {
     let (text, requested) = parse_repair_messages(body)?;
     let (profile, tiers) = resolve_tiers(config, &requested);
+    let router_name = if requested.is_empty() {
+        repair_callable_name(config)
+    } else {
+        // Mirror resolve_tiers: drop the optional `duskrouter/` prefix
+        // so the row's router_key matches the advertised callable name.
+        requested
+            .trim()
+            .strip_prefix("duskrouter/")
+            .unwrap_or_else(|| requested.trim())
+            .to_string()
+    };
     if tiers.iter().all(|t| t.models.is_empty()) {
         return Err(no_capacity("no repair candidates configured"));
     }
@@ -1244,6 +1302,7 @@ async fn repair_dispatch(
     }
 
     let mut errors: Vec<UpstreamError> = Vec::new();
+    let mut sends = 0usize;
     for ref_str in &try_refs {
         let Some(cand) = AudioRef::parse(ref_str) else { continue };
         if REPAIR_REST.is_resting(&rest_key(ref_str)) {
@@ -1270,10 +1329,26 @@ async fn repair_dispatch(
             }
         };
         let send_none = send_no_thinking_for(&runtime, &cand, &profile);
+        sends += 1;
         match call_repair_upstream(&config, &runtime, &cand, &text, send_none).await {
             Ok((cleaned, ttft_ms, ttlt_ms)) => {
                 REPAIR_REST.clear(&rest_key(ref_str));
                 record_call(ref_str, ttft_ms, ttlt_ms);
+                let served_tier = tiers
+                    .iter()
+                    .find(|t| t.models.iter().any(|m| m == ref_str))
+                    .map(|t| t.name.clone())
+                    .or_else(|| Some(screened.clone()));
+                record_repair_decision(
+                    runtime,
+                    &router_name,
+                    &cand,
+                    ref_str,
+                    served_tier,
+                    ttft_ms,
+                    sends,
+                    grant.as_ref().and_then(|g| g.key_id.clone()),
+                );
                 return Ok((cleaned, ref_str.clone()));
             }
             Err(e) => {

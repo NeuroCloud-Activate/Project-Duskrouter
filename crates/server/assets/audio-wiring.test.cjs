@@ -105,6 +105,37 @@ function fire(w, el, type, props) {
     console.log("T4 ok (source guards in all four listeners)");
   }
 
+  // T5: repair quality-test form reveals its status section on click
+  // and disables the submit button on submit (no navigation involved:
+  // events are dispatched directly).
+  {
+    const qform =
+      '<form method="post" action="/gui/routers/repair-quality-test" class="repair-quality-form">' +
+      '<input type="hidden" name="_csrf" value="t">' +
+      '<input type="hidden" name="repair_model" value="prov/m1">' +
+      '<button type="submit" class="btn-secondary">Run repair quality test</button>' +
+      '<p class="repair-quality-status" data-repair-quality-status hidden role="status"><span>Running repair quality test…</span></p></form>';
+    const dom = new JSDOM(
+      '<!DOCTYPE html><html><head><meta name="csrf-token" content="t"></head><body><div id="live-region"></div>' + qform + "</body></html>",
+      { url: "http://127.0.0.1/gui/routers?tab=audio", runScripts: "outside-only" }
+    );
+    const w = dom.window;
+    w.fetch = mkFetch({ posts: 0 });
+    w.eval(SRC);
+    w.document.dispatchEvent(new w.Event("DOMContentLoaded", { bubbles: true }));
+    const doc = w.document;
+    const status = doc.querySelector("[data-repair-quality-status]");
+    const btn = doc.querySelector("form.repair-quality-form button[type='submit']");
+    assert.ok(status && btn, "T5 setup: quality form, status section, and button present");
+    assert.equal(status.hidden, true, "T5 setup: status starts hidden");
+    fire(w, btn, "click");
+    assert.equal(status.hidden, false, "T5: click reveals the status section");
+    assert.equal(btn.disabled, false, "T5: click alone does not disable (submit still proceeds)");
+    fire(w, doc.querySelector("form.repair-quality-form"), "submit");
+    assert.equal(btn.disabled, true, "T5: submit disables the button (no double-clicks)");
+    console.log("T5 ok (quality-test status reveals on click, button disables on submit)");
+  }
+
   console.log("audio-wiring.test.cjs: all checks passed");
 })().catch(function (e) {
   console.error(e && e.stack ? e.stack : e);

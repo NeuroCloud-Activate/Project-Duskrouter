@@ -6,22 +6,31 @@
 <input type="hidden" name="config_revision" value="{{ router_new_transcription.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="kind" value="{{ router_new_transcription.kind }}">
-<label>{{ router_new_transcription.label }} <input name="name" type="text" placeholder="{{ router_new_transcription.placeholder }}" required></label>
-<button type="submit" class="btn-secondary">{{ router_new_transcription.label }}</button>
+<details>
+<summary class="btn-secondary">{{ router_new_transcription.label }}</summary>
+<p><label>Name <input name="name" type="text" placeholder="{{ router_new_transcription.placeholder }}" required></label></p>
+<button type="submit" class="btn-primary">Add router</button>
+</details>
 </form>
 <form method="post" action="{{ router_new_speech.action }}" id="router-new-audio-speech-form" data-config-revision="{{ router_new_speech.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ router_new_speech.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="kind" value="{{ router_new_speech.kind }}">
-<label>{{ router_new_speech.label }} <input name="name" type="text" placeholder="{{ router_new_speech.placeholder }}" required></label>
-<button type="submit" class="btn-secondary">{{ router_new_speech.label }}</button>
+<details>
+<summary class="btn-secondary">{{ router_new_speech.label }}</summary>
+<p><label>Name <input name="name" type="text" placeholder="{{ router_new_speech.placeholder }}" required></label></p>
+<button type="submit" class="btn-primary">Add router</button>
+</details>
 </form>
 <form method="post" action="{{ router_new_repair.action }}" id="router-new-audio-repair-form" data-config-revision="{{ router_new_repair.config_revision }}">
 <input type="hidden" name="config_revision" value="{{ router_new_repair.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="kind" value="{{ router_new_repair.kind }}">
-<label>{{ router_new_repair.label }} <input name="name" type="text" placeholder="{{ router_new_repair.placeholder }}" required></label>
-<button type="submit" class="btn-secondary">{{ router_new_repair.label }}</button>
+<details>
+<summary class="btn-secondary">{{ router_new_repair.label }}</summary>
+<p><label>Name <input name="name" type="text" placeholder="{{ router_new_repair.placeholder }}" required></label></p>
+<button type="submit" class="btn-primary">Add router</button>
+</details>
 </form>
 </section>
 <section class="card" id="{{ audio_wrapper_id }}">
@@ -136,9 +145,22 @@
 <form method="post" action="/gui/routers/repair-quality-test" class="repair-quality-form">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="repair_model" value="{{ r.ref_str }}">
-<span>{{ r.label }} — {{ r.quality_label }}</span> <button type="submit" class="btn-secondary">Run repair quality test</button>
+<button type="submit" class="btn-secondary">Run repair quality test</button>
+<p class="repair-quality-status" data-repair-quality-status hidden role="status"><span class="muted">Running repair quality test…</span><span class="repair-progress" aria-hidden="true"><span class="repair-progress-bar"></span></span></p>
 </form>
 {% endfor %}
+{% if tier.is_base_tier %}
+{% if tier.empty %}<p class="muted">none — this tier is skipped</p>{% else %}
+<form method="post" action="/gui/routers/repair">
+<input type="hidden" name="config_revision" value="{{ tier.config_revision }}">
+<input type="hidden" name="_csrf" value="{{ shell.csrf }}">
+<input type="hidden" name="repair_action" value="save_tier">
+<input type="hidden" name="repair_tier_name" value="{{ tier.name }}">
+<input type="hidden" name="audio_chain" value='[]'>
+<button type="submit" class="btn-secondary">Set {{ tier.name }} tier to none</button>
+</form>
+{% endif %}
+{% else %}
 <form method="post" action="/gui/routers/repair">
 <input type="hidden" name="config_revision" value="{{ tier.config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
@@ -146,6 +168,7 @@
 <input type="hidden" name="repair_tier_name" value="{{ tier.name }}">
 <button type="submit" class="btn-secondary">Remove {{ tier.name }} tier</button>
 </form>
+{% endif %}
 </section>
 {% endfor %}
 <form method="post" action="/gui/routers/repair">
@@ -154,14 +177,16 @@
 <input type="hidden" name="repair_action" value="add_tier">
 <p><label>New tier name <input name="repair_new_tier_name" type="text" placeholder="e.g. formal" required></label> <button type="submit" class="btn-secondary">Add tier</button></p>
 </form>
-<form method="post" action="/gui/routers/repair">
+<form method="post" action="/gui/routers/repair" id="repair-options-form" data-autosave data-config-revision="{{ repair_config_revision }}">
 <input type="hidden" name="config_revision" value="{{ repair_config_revision }}">
 <input type="hidden" name="_csrf" value="{{ shell.csrf }}">
 <input type="hidden" name="repair_action" value="save_options">
+<p class="autosave-status" role="status"><span data-autosave-status>All saved</span></p>
 <p><label>Callable model name <input name="repair_name" type="text" value="{{ repair_callable_name_input }}" placeholder="{{ repair_callable_name }}"></label> <span class="muted">Leave blank to use the profile tiers.</span></p>
 <p><label><input type="checkbox" name="allow_thinking_only" value="true"{% if repair_allow_thinking_only %} checked{% endif %}> Allow models that can only think</label></p>
 <p><label>Simple up to (words) <input name="simple_max_words" type="number" min="0" value="{{ repair_simple_max_words }}"></label> <label>Tie margin (words) <input name="tie_margin_p90" type="number" min="0" value="{{ repair_tie_margin_p90 }}"></label> <label>Cloud TTFT poll (seconds) <input name="ttft_poll_interval_secs" type="number" min="0" max="3600" value="{{ repair_ttft_poll_interval_secs }}"></label></p>
-<p><span class="muted">Polls cloud repair models so each quality band picks the fastest available; 0 disables.</span> <button type="submit" class="btn-primary">Save repair options</button></p>
+<p><span class="muted">Polls cloud repair models so each quality band picks the fastest available; 0 disables.</span></p>
+<noscript><button type="submit" class="btn-primary">Save repair options</button></noscript>
 </form>
 </section>
 {% for card in named_repair_cards %}

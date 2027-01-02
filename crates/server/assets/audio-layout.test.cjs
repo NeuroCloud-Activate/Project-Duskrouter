@@ -69,4 +69,58 @@ assert.ok(rbSrc.indexOf('setAttribute("data-audio-move", "up")') >= 0, "rebuildR
 assert.ok(rbSrc.indexOf('setAttribute("data-audio-move", "down")') >= 0, "rebuildRow keeps down attrs");
 assert.ok(rbSrc.indexOf('setAttribute("data-audio-remove"') >= 0, "rebuildRow keeps remove attr");
 
+// (d) Named-routers add forms are <details> disclosures (summary button,
+// name field inside, confirm button) — no permanent name fields.
+const detailsBlocks = tpl.match(/<details[\s\S]*?<\/details>/g) || [];
+assert.equal(detailsBlocks.length, 3, "template has 3 add-router <details> disclosures");
+for (const labelVar of ["router_new_transcription.label", "router_new_speech.label", "router_new_repair.label"]) {
+  assert.ok(tpl.indexOf('<summary class="btn-secondary">{{ ' + labelVar + " }}</summary>") >= 0, "summary button for " + labelVar);
+}
+for (const block of detailsBlocks) {
+  assert.ok(block.indexOf('name="name"') >= 0, "name field inside details disclosure");
+  assert.ok(block.indexOf(">Add router</button>") >= 0, "confirm button inside details disclosure");
+}
+{
+  const outside = tpl.replace(/<details[\s\S]*?<\/details>/g, "");
+  const namedSection = outside.slice(0, outside.indexOf('id="{{ audio_wrapper_id }}"'));
+  assert.ok(namedSection.indexOf('name="name"') < 0, "no permanent name field outside details");
+  for (const id of ["router-new-audio-transcription-form", "router-new-audio-speech-form", "router-new-audio-repair-form"]) {
+    assert.ok(tpl.indexOf('id="' + id + '"') >= 0, "add-router form id kept: " + id);
+  }
+}
+
+// (e) Repair base tiers: "none" option instead of remove; custom tiers
+// keep remove_tier.
+assert.ok(tpl.indexOf("tier.is_base_tier") >= 0, "base-tier gate present in template");
+assert.ok(tpl.indexOf("Set {{ tier.name }} tier to none") >= 0, "set-none button for base tiers");
+assert.ok(tpl.indexOf("this tier is skipped") >= 0, "empty base tier shows skipped note");
+assert.ok(tpl.indexOf('value="remove_tier"') >= 0, "remove_tier kept for custom tiers");
+
+// (f) Repair quality test: status section + progress bar revealed on
+// submit (app.js), duplicate label/stats span removed, CSS animation
+// respects reduced motion.
+const appCss = fs.readFileSync(path.join(assets, "app.css"), "utf8");
+assert.ok(tpl.indexOf("data-repair-quality-status") >= 0, "quality status section in template");
+assert.ok(tpl.indexOf("repair-progress-bar") >= 0, "progress bar fill in template");
+assert.ok(tpl.indexOf("Running repair quality test") >= 0, "running status text in template");
+assert.ok(tpl.indexOf("<span>{{ r.label }} — {{ r.quality_label }}</span>") < 0, "duplicate label/stats span removed from quality form");
+assert.ok(tpl.indexOf(">Run repair quality test</button>") >= 0, "quality-test button kept");
+assert.ok(appJs.indexOf("function wireRepairQualityTest") >= 0, "wireRepairQualityTest present in app.js");
+assert.ok(appJs.indexOf("repair-quality-form") >= 0, "app.js wires repair-quality-form elements");
+assert.ok(appJs.indexOf("data-repair-quality-status") >= 0, "app.js finds the status section");
+assert.ok(appJs.indexOf("btn.disabled = true") >= 0, "app.js disables submit button on submit");
+assert.ok(appCss.indexOf(".repair-progress-bar") >= 0, "progress bar styled in app.css");
+assert.ok(appCss.indexOf("@keyframes repair-progress-slide") >= 0, "indeterminate progress keyframes in app.css");
+assert.ok(appCss.indexOf("prefers-reduced-motion") >= 0, "reduced-motion guard in app.css");
+
+// (g) Repair options form auto-saves live; no manual Save button.
+const optionsForm = (tpl.split("<form").find(function (s) { return s.indexOf('value="save_options"') >= 0; }) || "").split("</form>")[0];
+assert.ok(optionsForm.length > 0, "repair options form present");
+assert.ok(optionsForm.indexOf('id="repair-options-form"') >= 0, "repair options form has stable id for autosave");
+assert.ok(optionsForm.indexOf("data-autosave") >= 0, "repair options form opts into autosave");
+assert.ok(optionsForm.indexOf('data-config-revision="{{ repair_config_revision }}"') >= 0, "repair options form carries config revision");
+assert.ok(optionsForm.indexOf('name="config_revision"') >= 0, "repair options form carries revision input");
+assert.ok(optionsForm.indexOf("data-autosave-status") >= 0, "repair options form shows autosave status");
+assert.ok(optionsForm.replace(/<noscript>[\s\S]*?<\/noscript>/g, "").indexOf(">Save repair options</button>") < 0, "manual save button removed from repair options (noscript fallback kept)");
+
 console.log("audio-layout.test.cjs: all assertions passed");

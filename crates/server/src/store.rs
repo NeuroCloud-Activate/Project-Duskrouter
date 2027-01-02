@@ -2401,7 +2401,7 @@ impl Store {
     pub fn savings_rows(&self, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<Vec<SavingsRow>> {
         self.with_read(|c| {
             let mut stmt = c.prepare(
-                "SELECT id, ts_ms, request_id, key_id, conn, model, model_requested, tier, cause, prompt_tokens, cached_tokens, completion_tokens, est_cost, baseline_cost, is_shadow, overhead_ms, ttft_ms, jev_ms, attempts_json, COALESCE(router_key,''), COALESCE(status,''), COALESCE(cache_write_tokens,0), actual_cost, actual_basis, reasoning_tokens FROM decisions WHERE (ts_ms >= ?1 OR ?1 IS NULL) AND (ts_ms < ?2 OR ?2 IS NULL) AND id IN (SELECT MIN(id) FROM decisions WHERE (ts_ms >= ?1 OR ?1 IS NULL) AND (ts_ms < ?2 OR ?2 IS NULL) GROUP BY request_id) ORDER BY id ASC",
+                "SELECT id, ts_ms, request_id, key_id, conn, model, model_requested, tier, cause, COALESCE(prompt_tokens,0), COALESCE(cached_tokens,0), COALESCE(completion_tokens,0), est_cost, baseline_cost, is_shadow, overhead_ms, ttft_ms, jev_ms, attempts_json, COALESCE(router_key,''), COALESCE(status,''), COALESCE(cache_write_tokens,0), actual_cost, actual_basis, reasoning_tokens FROM decisions WHERE (ts_ms >= ?1 OR ?1 IS NULL) AND (ts_ms < ?2 OR ?2 IS NULL) AND id IN (SELECT MIN(id) FROM decisions WHERE (ts_ms >= ?1 OR ?1 IS NULL) AND (ts_ms < ?2 OR ?2 IS NULL) GROUP BY request_id) ORDER BY id ASC",
             )?;
             let mut out = Vec::new();
             for row in stmt.query_map(params![from_ms, to_ms], |r| {
@@ -2452,7 +2452,7 @@ impl Store {
         self.with_read(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, ts_ms, request_id, key_id, conn, model, model_requested, tier, cause, \
-                 prompt_tokens, cached_tokens, completion_tokens, est_cost, baseline_cost, \
+                 COALESCE(prompt_tokens,0), COALESCE(cached_tokens,0), COALESCE(completion_tokens,0), est_cost, baseline_cost, \
                  is_shadow, overhead_ms, ttft_ms, jev_ms, attempts_json, \
                  COALESCE(router_key,''), COALESCE(status,''), COALESCE(cache_write_tokens,0), \
                  actual_cost, actual_basis, reasoning_tokens \

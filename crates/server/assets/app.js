@@ -564,6 +564,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireMoveButtons();
     wireComboButtons();
     wireAudioChains(wireRoot);
+    wireRepairQualityTest(wireRoot);
     wireEmbeddings(wireRoot);
     wireModelComboboxes(wireRoot);
     wireJudgePick();
@@ -635,6 +636,7 @@ if (!isNode) document.addEventListener("htmx:afterSwap", function (ev) {
     wireJudgePick();
     wireJudgeFallbacks(document);
     wireAudioChains(document);
+    wireRepairQualityTest(document);
     wireEmbeddings(document);
     wireModelComboboxes(document);
     wireWizardModels(document);
@@ -1225,6 +1227,33 @@ function wireEmbeddings(scope) {
       writeList(readList().filter(function (x) { return x !== ref; }));
     });
   } catch (e) { /* best-effort: noscript Save still works */ }
+}
+function wireRepairQualityTest(scope) {
+  try {
+    var root = scope && scope.querySelector ? scope : null;
+    var forms = [];
+    if (root) {
+      if (root.querySelectorAll) {
+        try { forms = Array.prototype.slice.call(root.querySelectorAll("form.repair-quality-form")); } catch (e) { forms = []; }
+      }
+      if (root.tagName === "FORM" && root.classList && root.classList.contains("repair-quality-form")) forms.push(root);
+    }
+    if (!forms.length && typeof document !== "undefined" && document.querySelectorAll) {
+      forms = Array.prototype.slice.call(document.querySelectorAll("form.repair-quality-form"));
+    }
+    forms.forEach(function (form) {
+      if (!form || form.getAttribute("data-repair-quality-wired") === "1") return;
+      form.setAttribute("data-repair-quality-wired", "1");
+      var statusEl = form.querySelector("[data-repair-quality-status]");
+      var btn = form.querySelector("button[type='submit']");
+      function reveal() { if (statusEl) statusEl.hidden = false; }
+      if (btn) btn.addEventListener("click", function () { reveal(); });
+      form.addEventListener("submit", function () {
+        reveal();
+        if (btn) btn.disabled = true;
+      });
+    });
+  } catch (e) { /* best-effort: plain POST + redirect still works */ }
 }
 function wireAudioChains(scope) {
   var root = scope && scope.querySelector ? scope : null;
@@ -5233,6 +5262,10 @@ function wireGrids(scope) {
           form.setAttribute("data-auto-from", from);
           form.setAttribute("data-auto-to", to);
         }
+        // Apply the new preset immediately. requestSubmit (not submit())
+        // so the submit handler below still disables unchanged auto dates.
+        if (form.requestSubmit) form.requestSubmit();
+        else if (form.submit) form.submit();
       });
       form.addEventListener("submit", function () {
         if (activityDateIsAuto(fromIn.value, form.getAttribute("data-auto-from"))) fromIn.disabled = true;

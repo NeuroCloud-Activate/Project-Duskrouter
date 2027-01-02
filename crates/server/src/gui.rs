@@ -5769,6 +5769,9 @@ pub struct RepairTierView {
     pub rows: Vec<RepairModelRowView>,
     pub chain_json: String,
     pub empty: bool,
+    /// Fixed `simple`/`complex` tiers: not removable — they offer a
+    /// "none" (empty chain) option instead. Custom tiers stay removable.
+    pub is_base_tier: bool,
     pub config_revision: String,
 }
 
@@ -5935,8 +5938,6 @@ pub struct ActivityTemplate {
     pub csv_href: String,
     pub jsonl_href: String,
     pub weight_routers: Vec<WeightRouterView>,
-    pub show_more: bool,
-    pub show_more_href: String,
 }
 
 #[derive(Template)]
@@ -8400,9 +8401,9 @@ fn shadow_pick_label(decisions: &[Value], router_key: &str, tier: &str, is_shado
     }
 }
 
-/// Activity paging: "all" means every stored row (offset still applies);
-/// empty limit means the newest 30; a numeric limit keeps the offset so
-/// "Show more" can page with `?limit=50&offset=50` and reach every row.
+/// Activity paging: "all" (and the empty default) means every matching
+/// row in the selected range on one page; a numeric limit keeps the
+/// offset so `?limit=50&offset=50` can still page explicitly.
 /// Stored status for the Activity `result=ok` filter, pushed into the
 /// keyset query; `failover`/`shadow` are derived, never stored status.
 fn activity_status_filter(result: &str) -> Option<String> {
@@ -8420,7 +8421,7 @@ fn activity_limit_offset(limit: &str, offset: &str) -> (usize, usize) {
     } else {
         match limit.trim().parse::<usize>() {
             Ok(n) if n > 0 => n,
-            _ => 30,
+            _ => usize::MAX,
         }
     };
     (lim, off)
@@ -16596,6 +16597,8 @@ async fn build_routers_audio(
                 ))
                 .unwrap_or_else(|_| "[]".to_string()),
                 empty: tier.models.is_empty(),
+                is_base_tier: tier.name.eq_ignore_ascii_case("simple")
+                    || tier.name.eq_ignore_ascii_case("complex"),
                 config_revision: gui_config_revision(config),
                 rows,
             }
@@ -18482,8 +18485,7 @@ async fn build_activity(
     let mut qs = format!("tier={}&router={}&result={}&q={}&range={}", url_encode(f_tier), url_encode(f_router), url_encode(f_result), url_encode(f_q), url_encode(&range_norm));
     if !f_from.trim().is_empty() { qs.push_str(&format!("&from={}", url_encode(f_from.trim()))); }
     if !f_to.trim().is_empty() { qs.push_str(&format!("&to={}", url_encode(f_to.trim()))); }
-    // Review A4: rows below are shown via skip(offset).take(limit);
-    // show-more/next-offset derive from the rows actually shown.
+    // Review A4: rows below are shown via skip(offset).take(limit).
     let conn_names = conn_display_names_from_config(Some(&config));
     let caller_names: BTreeMap<String, String> = backend.keys_json().await.iter().filter_map(|k| {
         let id = vstr(k, "id");
@@ -18506,13 +18508,6 @@ async fn build_activity(
         })
         .collect();
     let shown_count = shown.len();
-    let show_more = limit != usize::MAX && shown_count > 0 && matched.len() > offset.saturating_add(shown_count);
-    let next_offset = offset.saturating_add(shown_count);
-    let show_more_href = if limit == usize::MAX {
-        format!("/gui/activity?{qs}&limit=all&offset={next_offset}")
-    } else {
-        format!("/gui/activity?{qs}&limit={}&offset={next_offset}", limit)
-    };
     let (matched_earliest_ms, latest_ms) = activity_matched_span(&matched);
     // Unbounded-from displays (`all`, dropped preset start) use the true
     // earliest MATCHING decision (ascending keyset page, same SQL
@@ -18573,8 +18568,6 @@ async fn build_activity(
         paired_savings: paired_label,
         csv_href: format!("/gui/activity/export.csv?{qs}"),
         jsonl_href: format!("/gui/activity/export.jsonl?{qs}"),
-        show_more,
-        show_more_href,
         weight_routers: {
             let providers = backend.providers().await;
             let allow_doc = allowance_doc_for(backend, &providers).await;
@@ -23100,6 +23093,96 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(resp2.status().as_u16(), 200);
         let body2 = resp2.text().await.unwrap();
         assert!(body2.contains("Chain is empty"), "empty-state explanation shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routers_audio_base_tiers_offer_none_not_remove_and_named_add_uses_details() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["repair"] = json!({
+                "tiers": [
+                    {"name": "simple", "models": ["openrouter/openai/plain-chat"]},
+                    {"name": "complex", "models": []},
+                    {"name": "formal", "models": ["openrouter/openai/plain-chat"]}
+                ],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            });
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+
+        // Base tiers: simple (non-empty) offers "none"; complex (empty)
+        // shows the skipped note. Neither offers a remove button.
+        let simple_at = body.find("id=\"repair-tier-simple-0-card\"").expect("simple tier card");
+        let complex_at = body.find("id=\"repair-tier-complex-1-card\"").expect("complex tier card");
+        let formal_at = body.find("id=\"repair-tier-formal-2-card\"").expect("custom tier card");
+        let simple_seg = &body[simple_at..complex_at];
+        let complex_seg = &body[complex_at..formal_at];
+        let formal_seg = &body[formal_at..body.find("New tier name").expect("add-tier form")];
+        assert!(simple_seg.contains("Set simple tier to none"), "simple tier offers none option");
+        assert!(simple_seg.contains("name=\"repair_action\" value=\"save_tier\""), "none option saves the tier");
+        assert!(simple_seg.contains("name=\"audio_chain\" value='[]'"), "none option submits empty chain");
+        assert!(!simple_seg.contains("Remove simple tier"), "simple tier has no remove button");
+        assert!(!simple_seg.contains("value=\"remove_tier\""), "simple tier has no remove_tier action");
+        assert!(complex_seg.contains("none — this tier is skipped"), "empty complex tier shows none note");
+        assert!(!complex_seg.contains("Set complex tier to none"), "empty complex tier needs no none button");
+        assert!(!complex_seg.contains("value=\"remove_tier\""), "complex tier has no remove_tier action");
+        assert!(formal_seg.contains("Remove formal tier"), "custom tier still removable");
+        assert!(formal_seg.contains("value=\"remove_tier\""), "custom tier remove_tier present");
+
+        // Repair quality test: button kept, duplicate label/stats span
+        // gone (stats show once, in the chain row), and a hidden status
+        // section with progress bar sits below the button in the form.
+        assert_eq!(body.matches("class=\"repair-quality-form\"").count(), 2, "one quality-test form per non-empty tier row (simple+formal)");
+        let q_at = body.find("class=\"repair-quality-form\"").expect("quality-test form");
+        let q_seg = &body[q_at..q_at + body[q_at..].find("</form>").expect("quality form close")];
+        assert!(q_seg.contains(">Run repair quality test</button>"), "quality-test button kept");
+        assert!(!q_seg.contains("not tested yet"), "duplicate stats line removed from quality form");
+        assert!(!q_seg.contains("<span>openrouter/openai/plain-chat"), "duplicate model label span removed from quality form");
+        assert!(q_seg.contains("data-repair-quality-status"), "quality status section present");
+        assert!(q_seg.contains("hidden"), "quality status starts hidden (revealed on submit)");
+        assert!(q_seg.contains("Running repair quality test"), "quality status text present");
+        assert!(q_seg.contains("repair-progress"), "progress bar markup present");
+        assert!(q_seg.contains("repair-progress-bar"), "progress bar fill present");
+
+        // Named routers: three add forms, each a <details> disclosure
+        // whose summary acts as the button; the name field sits inside.
+        let card_at = body.find("id=\"router-new-audio-card\"").expect("named routers card");
+        let card_end = body.find("id=\"routers-audio-card\"").expect("audio wrapper");
+        let named_seg = &body[card_at..card_end];
+        assert_eq!(named_seg.matches("<details").count(), 3, "three add-router disclosures");
+        assert_eq!(named_seg.matches("name=\"name\"").count(), 3, "three name fields, all inside disclosures");
+        for (label, placeholder) in [
+            ("Add transcription router", "Name for new transcription router"),
+            ("Add speech router", "Name for new speech router"),
+            ("Add repair router", "Name for new repair router"),
+        ] {
+            assert!(named_seg.contains(&format!("<summary class=\"btn-secondary\">{label}</summary>")), "summary button for {label}");
+            assert!(named_seg.contains(&format!("placeholder=\"{placeholder}\"")), "placeholder for {label}");
+        }
+        assert_eq!(named_seg.matches(">Add router</button>").count(), 3, "three confirm buttons");
+        for id in ["router-new-audio-transcription-form", "router-new-audio-speech-form", "router-new-audio-repair-form"] {
+            assert!(named_seg.contains(&format!("id=\"{id}\"")), "form id kept: {id}");
+        }
+        // No permanent name field outside a <details> disclosure.
+        {
+            let mut rest = named_seg;
+            loop {
+                let Some(open_at) = rest.find("<details") else { break };
+                let Some(close_rel) = rest[open_at..].find("</details>") else { panic!("unclosed details") };
+                let block = &rest[open_at..open_at + close_rel];
+                assert!(block.contains("name=\"name\""), "name field inside details");
+                assert!(!rest[..open_at].contains("name=\"name\""), "no permanent name field outside details");
+                rest = &rest[open_at + close_rel + "</details>".len()..];
+            }
+            assert!(!rest.contains("name=\"name\""), "no name field after last details");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -29925,7 +30008,7 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(!tpl.contains("Direct pick"), "no long direct pill on the closed row");
         assert_eq!(v.router, "Direct");
         assert_eq!(v2.router, "Direct");
-        assert!(tpl.contains("show_more"), "newest-30 Show more link present");
+        assert!(!tpl.contains("show_more"), "no Show more link: whole range renders on one page");
 
         // --- Issue #32(b): judge note strips a leading `~` and never repeats
         // the same model twice (label == model on a fallback).
@@ -30378,10 +30461,10 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             "activity limit/offset parsing is a unit-testable helper");
         assert_eq!(activity_limit_offset("all", ""), (usize::MAX, 0usize));
         assert_eq!(activity_limit_offset("all", "60"), (usize::MAX, 60usize));
-        assert_eq!(activity_limit_offset("", ""), (30usize, 0usize));
+        assert_eq!(activity_limit_offset("", ""), (usize::MAX, 0usize));
         assert_eq!(activity_limit_offset("50", "30"), (50usize, 30usize));
         let tpl = include_str!("../templates/activity.html");
-        assert!(tpl.contains("show_more_href"), "Show more link kept");
+        assert!(!tpl.contains("show_more_href"), "no Show more link");
     }
 
     #[test]
@@ -33090,8 +33173,8 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert_eq!(loc(&resp), "/gui/login?next=%2Fgui%2Fdynamic-weighting");
     }
 
-    // A4: offset pagination skips earlier rows; last page hides
-    // show-more; limit=all returns everything from offset.
+    // A4: offset pagination skips earlier rows; explicit pages carry
+    // no Show more link; limit=all returns everything from offset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn review_a4_activity_offset_pagination() {
         let (_dir, state) = authed_state();
@@ -33122,20 +33205,54 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         let html2 = page2.text().await.unwrap();
         assert!(html2.contains("page-model-34") && html2.contains("page-model-05"), "page2 rows 31..60 newest-first");
         assert!(!html2.contains("page-model-64"), "newest row is on page 1, not page 2");
-        assert!(html2.contains("Show more"), "page2 has more after it");
-        assert!(html2.contains("offset=60"), "next link advances to 60");
+        assert!(!html2.contains("Show more"), "explicit page2 has no Show more link");
 
         let page3 = client.get(format!("{base}/gui/activity?limit=30&offset=60&range=all")).header("cookie", &cookie).send().await.unwrap();
         assert_eq!(page3.status().as_u16(), 200);
         let html3 = page3.text().await.unwrap();
         assert!(html3.contains("page-model-04") && html3.contains("page-model-00"), "last page oldest rows");
-        assert!(!html3.contains("Show more"), "last page hides show-more");
+        assert!(!html3.contains("Show more"), "last page has no Show more");
 
         let all = client.get(format!("{base}/gui/activity?limit=all&offset=0&range=all")).header("cookie", &cookie).send().await.unwrap();
         assert_eq!(all.status().as_u16(), 200);
         let htm_all = all.text().await.unwrap();
         assert!(htm_all.contains("page-model-64") && htm_all.contains("page-model-00"), "limit=all returns all rows");
         assert!(!htm_all.contains("Show more"), "limit=all never shows more");
+    }
+
+    // Task A: default Activity page shows the whole selected range in
+    // one page (no 30-row cap, no Show more link).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_default_shows_all_matching_rows_in_one_page() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        for i in 0..65 {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: 1_700_000_100_000 + i as i64 * 1000,
+                request_id: format!("task-a-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some(format!("whole-range-model-{i:02}")),
+                tier: Some("SIMPLE".to_string()),
+                status: "ok".to_string(),
+                cause: Some("route".to_string()),
+                rule: Some("choice".to_string()),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        // No limit param: the default must render every matching row.
+        let resp = client.get(format!("{base}/gui/activity?range=all")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("whole-range-model-64") && html.contains("whole-range-model-00"), "default page shows newest and oldest of 65 rows");
+        assert!(html.contains("whole-range-model-34"), "default page shows middle rows beyond the old 30 cap");
+        assert!(!html.contains("Show more"), "no Show more link on the whole-range page");
     }
 
     // A6: duplicate router key create must not wipe the existing
