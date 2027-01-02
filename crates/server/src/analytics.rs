@@ -1291,8 +1291,27 @@ pub fn et_day(ms: i64) -> String {
         .to_string()
 }
 
+fn is_claude_sidecar_cfg(cfg: &Value) -> bool {
+    cfg.get("claudeSidecar").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_claude_sidecar_id(conn: &str) -> bool {
+    conn.eq_ignore_ascii_case("claude-sidecar")
+}
+
+/// Claude subscription detection including the browser-OAuth sidecar
+/// connection id (cfg may be absent on legacy history rows).
+fn is_claude_conn_for(conn: &str, cfg: Option<&Value>) -> bool {
+    is_claude_conn(cfg) || is_claude_sidecar_id(conn)
+}
+
 pub fn is_claude_conn(cfg: Option<&Value>) -> bool {
     let Some(cfg) = cfg else { return false };
+    // The browser-OAuth sidecar is type anthropic with claudeSidecar:true;
+    // it rides a Claude CLI subscription, never API-key pay-per-use.
+    if is_claude_sidecar_cfg(cfg) {
+        return true;
+    }
     // Type first (finding #1): an explicit non-subscription type
     // (openai-compatible / custom / anthropic / ...) is
     // never a Claude subscription, whatever plan/name says. Only
@@ -1302,6 +1321,67 @@ pub fn is_claude_conn(cfg: Option<&Value>) -> bool {
     }
     let plan = cfg.get("plan").and_then(Value::as_str).unwrap_or("");
     claude_plan_price(plan).is_some()
+}
+
+fn url_host_is_local(base: &str) -> bool {
+    let u = base.trim();
+    if u.is_empty() {
+        return false;
+    }
+    let hostport = u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host = crate::proxy::host_of(hostport).trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host == "::1" || host == "host.docker.internal" {
+        return true;
+    }
+    if host.starts_with("127.") && host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    crate::proxy::is_private_ip_literal(&host)
+}
+
+/// True for local/self-hosted connections (no API billing): known local
+/// kinds/ids (swift, torchcast, ninfer, local...) or a custom/unknown
+/// endpoint pointed at loopback/private network. Claude subscriptions
+/// and paid API kinds never qualify.
+pub fn is_local_self_hosted_conn(conn: &str, cfg: Option<&Value>) -> bool {
+    let c = conn.trim().to_ascii_lowercase();
+    let kind = cfg.and_then(conn_explicit_type).unwrap_or_default();
+    if is_claude_conn_for(conn, cfg) || kind == "claude-sidecar" {
+        return false;
+    }
+    let local_hint = |s: &str| {
+        s.contains("swift") || s.contains("torchcast") || s.contains("ninfer")
+            || s == "local" || s.starts_with("local-") || s.contains("-local") || s.contains("(local)")
+    };
+    if local_hint(&c) || local_hint(&kind) {
+        return true;
+    }
+    let paid_kind = is_go_type(&kind)
+        || is_od_type(&kind)
+        || matches!(
+            kind.as_str(),
+            "opencode-zen" | "zen" | "openrouter" | "elevenlabs" | "claude-bridge"
+                | "claude-token" | "claude-max" | "anthropic" | "claude" | "openai"
+                | "gemini" | "google" | "deepseek" | "nvidia" | "cloudflare"
+                | "command-code" | "commandcode"
+        );
+    if paid_kind {
+        return false;
+    }
+    let cfg = match cfg {
+        Some(c) => c,
+        None => return false,
+    };
+    let name = cfg.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    if name.contains("local") || name.contains("self-host") {
+        return true;
+    }
+    let base = cfg.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+    url_host_is_local(base)
 }
 
 /// (price, estimated-default) for a Claude plan connection.
@@ -1600,14 +1680,17 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
         let list = row_list_cost(r, input.rates);
         let caps: &HashMap<String, f64> = rates.map(|x| &x.caps).unwrap_or_else(|| empty_caps());
         let go = go_actual_factor(cfg, caps);
-        let claude = is_claude_conn(cfg);
+        let claude = is_claude_conn_for(&conn, cfg);
         // Task C: OD credit plan — rows consume credits at face, so
         // their actual is the list cost (no factor amortization);
         // the prepaid fee is the subscription line, counted once.
         // #15: free credit grants are plan-like credit lines too.
         let credit_plan = credit_fee_line(cfg).is_some();
 
-        let mut actual = stored_actual_cost(r);
+        // Claude subscription rows (bridge, token, sidecar) never carry
+        // a billed API snapshot: a stale settle snapshot from before the
+        // classification fix must not keep them pay-per-use.
+        let mut actual = if claude { None } else { stored_actual_cost(r) };
         let mut estimated = false;
         if actual.is_none() {
             if let Some((factor, est, _)) = go {
@@ -1951,6 +2034,7 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
             })
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let claude_entry = is_claude_conn_for(conn, cfg) || (cfg.is_none() && conn.to_ascii_lowercase().contains("claude"));
         let line = if let Some((_, est, price)) = go_actual_factor(cfg, empty_caps()) {
             // D3: never invent plan "go" for a plan-less connection;
             // typed price+cap lines label themselves "custom".
@@ -1962,7 +2046,7 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
                 .unwrap_or("custom")
                 .to_string();
             Some((Some(price), est, plan, acct.clone(), None))
-        } else if is_claude_conn(cfg) || (cfg.is_none() && conn.to_ascii_lowercase().contains("claude")) {
+        } else if claude_entry {
             // fixes6: a Claude connection is a subscription even when
             // neither plan nor typed monthlyPrice is known — list it
             // with price unknown (null, never $0) instead of dropping
@@ -2029,7 +2113,7 @@ pub fn summarize(rows: &[SavingsRow], range: &str, input: &AnalyticsInputs) -> A
             // not a monthly anchor. Weekly-only falls through to the
             // flagged flat fallback below.
             let reset = fresh_reset(input.resets, &canon, "monthly", input.now_ms);
-            let is_claude_line = is_claude_conn(cfg) || (cfg.is_none() && conn.to_ascii_lowercase().contains("claude"));
+            let is_claude_line = claude_entry;
             let windowed = if is_claude_line {
                 fresh_reset(input.resets, &canon, "weekly", input.now_ms)
                     .and_then(|r| claude_weekly_fee(p, range_start, range_end, first_use, r, input.now_ms))
@@ -3634,6 +3718,80 @@ fn non_claude_missing_write_rate_is_estimated() {
         assert_eq!(s.subscriptions[0].conn, "claude-bridge");
         assert_eq!(s.subscriptions[0].monthly_price_usd, Some(20.0));
         assert!((s.subscription_usd.unwrap() - 20.0).abs() < 1e-9, "counted once, got {:?}", s.subscription_usd);
+    }
+
+    #[test]
+    fn claude_sidecar_is_subscription_not_billed_api_pay_per_use() {
+        // Issue 6: the browser-OAuth Claude sidecar (type anthropic +
+        // claudeSidecar) is a Claude CLI subscription connection. A row
+        // settled before the classification fix as a billed API row must
+        // not stay pay-per-use API spend.
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        cfgs.insert("claude-sidecar".to_string(), json!({
+            "type": "anthropic", "name": "Claude (sidecar)", "baseUrl": "http://claude-sidecar:4142",
+            "claudeSidecar": true, "models": ["sonnet"]
+        }));
+        let mut r = base_row(309);
+        r.ts_ms = now - 30 * 86_400_000;
+        r.conn = Some("claude-sidecar".to_string());
+        r.model = Some("sonnet".to_string());
+        r.est_cost = Some(0.001);
+        r.actual_cost = Some(0.001);
+        r.actual_basis = Some("api".to_string());
+        let s = summarize(&[r], "all", &AnalyticsInputs {
+            rates: &HashMap::new(), conn_cfg: &cfgs, from_ms: None, to_ms: None,
+            now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+        });
+        assert!(is_claude_conn(cfgs.get("claude-sidecar")), "sidecar is a Claude subscription");
+        let line = s.subscriptions.iter().find(|l| l.conn == "claude-sidecar")
+            .unwrap_or_else(|| panic!("Claude sidecar subscription line must exist: {:?}", s.subscriptions));
+        assert_eq!(line.plan, "claude");
+        assert!(line.monthly_price_usd.is_none(), "unknown plan price stays null, never invented: {:?}", line.monthly_price_usd);
+        assert!(line.period_usd.is_none(), "unknown price -> null period");
+        assert!(line.estimated, "unknown-price sidecar plan is marked estimated");
+        let bp = s.by_provider.iter().find(|x| x.key == "claude-sidecar").expect("by_provider sidecar row");
+        assert!(bp.actual_usd.is_none(), "sidecar is not a billed API row: {:?}", bp.actual_usd);
+    }
+
+    #[test]
+    fn claude_sidecar_builtin_plan_price_is_estimated() {
+        // Issue 7: once a plan is chosen the built-in Claude price is
+        // listed and marked estimated (same convention as claude-bridge).
+        let now = 1_798_300_000_000i64;
+        let mut cfgs = Map::new();
+        cfgs.insert("claude-sidecar".to_string(), json!({
+            "type": "anthropic", "name": "Claude (sidecar)", "baseUrl": "http://claude-sidecar:4142",
+            "claudeSidecar": true, "plan": "claude-pro"
+        }));
+        let mut r = base_row(310);
+        r.ts_ms = now - 30 * 86_400_000;
+        r.conn = Some("claude-sidecar".to_string());
+        r.model = Some("sonnet".to_string());
+        r.est_cost = Some(0.001);
+        let s = summarize(&[r], "all", &AnalyticsInputs {
+            rates: &HashMap::new(), conn_cfg: &cfgs, from_ms: None, to_ms: None,
+            now_ms: now, baselines: &HashMap::new(), resets: empty_resets2(),
+        });
+        let line = s.subscriptions.iter().find(|l| l.conn == "claude-sidecar").expect("sidecar line");
+        assert_eq!(line.monthly_price_usd, Some(20.0), "built-in Claude Pro price");
+        assert!(line.estimated, "built-in plan price is estimated, marked est.");
+    }
+
+    #[test]
+    fn local_self_hosted_conns_detected_and_never_claude_sub() {
+        // Issue 6: local/self-hosted endpoints have no API billing and
+        // must not be classified as pay-as-you-go or Claude subscriptions.
+        let swift = json!({"type": "custom", "name": "Swift (local)", "baseUrl": "http://192.168.1.10:8090/v1"});
+        let cohere = json!({"type": "openai-compat", "name": "Local Cohere", "baseUrl": "http://127.0.0.1:8765/v1"});
+        let remote = json!({"type": "custom", "name": "Remote API", "baseUrl": "https://example.invalid/v1"});
+        let or = json!({"type": "openrouter", "baseUrl": "https://openrouter.ai/api/v1"});
+        let sidecar = json!({"type": "anthropic", "name": "Claude (sidecar)", "baseUrl": "http://claude-sidecar:4142", "claudeSidecar": true});
+        assert!(is_local_self_hosted_conn("swift-(local)", Some(&swift)), "swift private LAN is local");
+        assert!(is_local_self_hosted_conn("local-cohere", Some(&cohere)), "loopback local is local");
+        assert!(!is_local_self_hosted_conn("remote-api", Some(&remote)), "public custom endpoint is not local");
+        assert!(!is_local_self_hosted_conn("openrouter", Some(&or)), "paid provider is not local");
+        assert!(!is_local_self_hosted_conn("claude-sidecar", Some(&sidecar)), "Claude sidecar is subscription, not local");
     }
 
     #[test]

@@ -989,6 +989,48 @@ function audioChainRemove(list, index) {
   src.splice(index, 1);
   return src;
 }
+// C1: a grouped-label row stands for a group of underlying saved refs.
+// A group is either a plain refs array or a {label, refs} object (the
+// wiring's shape); move/remove act on the whole group and preserve
+// the group's shape. Flattening yields the hidden chain with curated
+// member order/exclusions intact.
+function audioChainGroupRefs(group) {
+  if (Array.isArray(group)) return group;
+  return group && Array.isArray(group.refs) ? group.refs : [];
+}
+function audioChainGroupWithRefs(group, refs) {
+  if (Array.isArray(group)) return refs;
+  var copy = {};
+  if (group) for (var k in group) copy[k] = group[k];
+  copy.refs = refs;
+  return copy;
+}
+function audioChainGroupFlatten(groups) {
+  var out = [];
+  (Array.isArray(groups) ? groups : []).forEach(function (g) {
+    audioChainGroupRefs(g).forEach(function (r) {
+      var t = (r == null ? "" : String(r)).trim();
+      if (t) out.push(t);
+    });
+  });
+  return out;
+}
+function audioChainGroupMove(groups, index, dir) {
+  var src = (Array.isArray(groups) ? groups : []).map(function (g) { return audioChainGroupWithRefs(g, audioChainGroupRefs(g).slice()); });
+  if (index < 0 || index >= src.length) return src;
+  var j = dir === "up" ? index - 1 : dir === "down" ? index + 1 : -1;
+  if (j < 0 || j >= src.length) return src;
+  var t = src[index];
+  src[index] = src[j];
+  src[j] = t;
+  return src;
+}
+function audioChainGroupRemove(groups, index) {
+  var src = (Array.isArray(groups) ? groups : []).map(function (g) { return audioChainGroupWithRefs(g, audioChainGroupRefs(g).slice()); });
+  if (index < 0 || index >= src.length) return src;
+  src.splice(index, 1);
+  return src;
+}
 function audioChainValidCustom(text) {
   if (typeof text !== "string") return false;
   var t = text.trim();
@@ -1020,10 +1062,63 @@ function wireJudgeFallbacks(scope) {
     var prov = dprov === "openrouter" ? "openrouter" : "local-judge";
     return { provider: prov, model: modelSel ? modelSel.value : "" };
   }
+  // Server-rendered per-row markers (not-available / status incl.
+  // the resting ice crystal) are not in the hidden JSON, so a JS rebuild
+  // preserves them by cloning the live span keyed by provider|model.
+  function cloneStatusNode(node) {
+    if (!node) return null;
+    if (typeof node.cloneNode === "function") return node.cloneNode(true);
+    var c = document.createElement(node.tagName || "span");
+    c.className = node.className || "";
+    c.textContent = node.textContent || "";
+    return c;
+  }
+  function captureRowStatus(lst) {
+    var map = {};
+    if (!lst || !lst.querySelectorAll) return map;
+    Array.prototype.forEach.call(lst.querySelectorAll(".judge-fallback-row"), function (row) {
+      var key = (row.getAttribute("data-fallback-provider") || "") + "|" + (row.getAttribute("data-fallback-model") || "");
+      var keep = {};
+      var unavEl = row.querySelector ? row.querySelector(".judge-fallback-unavailable") : null;
+      var statusEl = row.querySelector ? row.querySelector(".judge-fallback-status") : null;
+      if (unavEl) keep.unavailable = cloneStatusNode(unavEl);
+      if (statusEl && ((statusEl.textContent || "").trim() || (statusEl.querySelector && statusEl.querySelector(".cool-mark")))) keep.status = cloneStatusNode(statusEl);
+      if (keep.unavailable || keep.status) map[key] = keep;
+    });
+    return map;
+  }
+  function appendPreserved(li, entry, saved) {
+    if (!saved) return;
+    var keep = saved[entry.provider + "|" + entry.model];
+    if (!keep) return;
+    if (keep.unavailable) { li.appendChild(document.createTextNode(" ")); li.appendChild(keep.unavailable); }
+    if (keep.status) { li.appendChild(document.createTextNode(" ")); li.appendChild(keep.status); }
+  }
+  // Mirror the template's Test button + result span (routers_decisions.html)
+  // in every JS rebuild; wireJudgeTest handles clicks via [data-judge-test].
+  function appendJudgeTest(actions, entry, label) {
+    var testBtn = document.createElement("button");
+    testBtn.type = "button";
+    testBtn.className = "btn-secondary judge-test-btn";
+    testBtn.setAttribute("data-judge-test", "");
+    testBtn.setAttribute("data-provider", entry.provider);
+    testBtn.setAttribute("data-model", entry.model);
+    testBtn.setAttribute("aria-label", "Test fallback " + label);
+    testBtn.textContent = "Test";
+    actions.appendChild(document.createTextNode(" "));
+    actions.appendChild(testBtn);
+    var testResult = document.createElement("span");
+    testResult.className = "judge-test-result";
+    testResult.setAttribute("data-judge-test-result", "");
+    testResult.setAttribute("role", "status");
+    actions.appendChild(document.createTextNode(" "));
+    actions.appendChild(testResult);
+  }
   function writeList(list) {
     hidden.value = JSON.stringify(list);
     var lst = root.querySelector("#judge-fallback-list") || form.querySelector("#judge-fallback-list");
     if (lst) {
+      var savedStatus = captureRowStatus(lst);
       lst.innerHTML = "";
       if (!list.length) {
         var empty = document.createElement("li");
@@ -1051,7 +1146,11 @@ function wireJudgeFallbacks(scope) {
         li.appendChild(lab);
         li.appendChild(document.createTextNode(" "));
         li.appendChild(mod);
+        appendPreserved(li, entry, savedStatus);
+        var actions = document.createElement("span");
+        actions.className = "judge-fallback-actions";
         li.appendChild(document.createTextNode(" "));
+        li.appendChild(actions);
         var up = document.createElement("button");
         up.type = "button";
         up.className = "btn-icon";
@@ -1072,12 +1171,12 @@ function wireJudgeFallbacks(scope) {
         rm.setAttribute("data-fallback-remove", "");
         rm.setAttribute("aria-label", "Remove fallback " + label);
         rm.textContent = "\u00d7";
-        li.appendChild(document.createTextNode(" "));
-        li.appendChild(up);
-        li.appendChild(document.createTextNode(" "));
-        li.appendChild(down);
-        li.appendChild(document.createTextNode(" "));
-        li.appendChild(rm);
+        actions.appendChild(up);
+        actions.appendChild(document.createTextNode(" "));
+        actions.appendChild(down);
+        actions.appendChild(document.createTextNode(" "));
+        actions.appendChild(rm);
+        appendJudgeTest(actions, entry, label);
         lst.appendChild(li);
       });
     }
@@ -1145,6 +1244,7 @@ function wireJudgeFallbacks(scope) {
       } else {
         liveHidden.value = JSON.stringify(next);
         var liveList = lstEl;
+        var savedStatusLive = captureRowStatus(liveList);
         liveList.innerHTML = "";
         if (!next.length) {
           var emptyEl = document.createElement("li");
@@ -1172,7 +1272,11 @@ function wireJudgeFallbacks(scope) {
           li.appendChild(labEl);
           li.appendChild(document.createTextNode(" "));
           li.appendChild(modEl);
+          appendPreserved(li, entry, savedStatusLive);
+          var actionsEl = document.createElement("span");
+          actionsEl.className = "judge-fallback-actions";
           li.appendChild(document.createTextNode(" "));
+          li.appendChild(actionsEl);
           var upEl = document.createElement("button");
           upEl.type = "button"; upEl.className = "btn-icon";
           upEl.setAttribute("data-fallback-move", "up");
@@ -1190,12 +1294,12 @@ function wireJudgeFallbacks(scope) {
           rmEl.setAttribute("data-fallback-remove", "");
           rmEl.setAttribute("aria-label", "Remove fallback " + label);
           rmEl.textContent = "\u00d7";
-          li.appendChild(document.createTextNode(" "));
-          li.appendChild(upEl);
-          li.appendChild(document.createTextNode(" "));
-          li.appendChild(downEl);
-          li.appendChild(document.createTextNode(" "));
-          li.appendChild(rmEl);
+          actionsEl.appendChild(upEl);
+          actionsEl.appendChild(document.createTextNode(" "));
+          actionsEl.appendChild(downEl);
+          actionsEl.appendChild(document.createTextNode(" "));
+          actionsEl.appendChild(rmEl);
+          appendJudgeTest(actionsEl, entry, label);
           liveList.appendChild(li);
         });
         liveHidden.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1274,6 +1378,22 @@ function wireAudioChains(scope) {
     var modeEl = form.querySelector("[name='audio_mode']");
     var mode = modeEl ? String(modeEl.value || "") : "";
     var prefix = mode === "speech" ? "speech" : "transcription";
+    var voiceConnsAttr = form.getAttribute("data-voice-conns") || "";
+    var voiceConns = voiceConnsAttr ? voiceConnsAttr.split(",") : [];
+    function voiceSupported(ref) {
+      if (!voiceConns.length) return false;
+      var slash = ref.indexOf("/");
+      return slash > 0 && voiceConns.indexOf(ref.slice(0, slash)) >= 0;
+    }
+    function currentVoices() {
+      var map = {};
+      var inputs = form.querySelectorAll('input[name^="speech_voice:"]');
+      for (var i = 0; i < inputs.length; i++) {
+        var nm = inputs[i].getAttribute("name") || "";
+        if (nm.indexOf("speech_voice:") === 0) map[nm.slice("speech_voice:".length)] = inputs[i].value;
+      }
+      return map;
+    }
     var addSel = form.querySelector("select[data-audio-add]");
     var addBtn = form.querySelector("[data-audio-add-btn]");
     var statusEl = form.querySelector("[data-audio-status]");
@@ -1287,14 +1407,45 @@ function wireAudioChains(scope) {
     function setStatus(msg) {
       if (statusEl) statusEl.textContent = msg;
     }
-    function writeList(list) {
-      hidden.value = JSON.stringify(list);
-      renderRows(list);
+    // Groups are derived from the rendered rows: each row's label is
+    // its display ref, its data-audio-group the underlying saved refs
+    // (fallback: the label itself). Flattening the groups is the
+    // hidden chain state, so grouped rows move/remove as a unit
+    // while curated per-provider refs stay intact (C1).
+    function currentGroups() {
+      var lst = form.querySelector(".audio-chain-list");
+      var groups = [];
+      if (lst && lst.querySelectorAll) {
+        Array.prototype.slice.call(lst.querySelectorAll(".audio-chain-row")).forEach(function (row) {
+          var label = row.getAttribute ? String(row.getAttribute("data-audio-ref") || "") : "";
+          var refs = [];
+          try {
+            var raw = row.getAttribute ? row.getAttribute("data-audio-group") : null;
+            var parsed = raw ? JSON.parse(raw) : null;
+            if (Array.isArray(parsed)) refs = parsed.filter(function (e) { return typeof e === "string" && e.trim(); }).map(function (e) { return e.trim(); });
+          } catch (e) { refs = []; }
+          if (!refs.length && label) refs = [label];
+          if (label && refs.length) groups.push({ label: label, refs: refs });
+        });
+      }
+      if (!groups.length) {
+        groups = readList().map(function (r) { return { label: r, refs: [r] }; });
+      }
+      return groups;
+    }
+    function flattenGroups(groups) {
+      return audioChainGroupFlatten(groups);
+    }
+    function writeGroups(groups) {
+      hidden.value = JSON.stringify(flattenGroups(groups));
+      renderRows(groups);
       hidden.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    function rebuildRow(li, ref, i, total) {
+    function rebuildRow(li, group, i, total, voices) {
+      var ref = group.label;
       li.className = "audio-chain-row";
       li.setAttribute("data-audio-ref", ref);
+      li.setAttribute("data-audio-group", JSON.stringify(group.refs));
       var num = document.createElement("span");
       num.className = "audio-chain-num";
       num.textContent = (i + 1) + ".";
@@ -1304,6 +1455,20 @@ function wireAudioChains(scope) {
       li.appendChild(num);
       li.appendChild(document.createTextNode(" "));
       li.appendChild(lab);
+      if (voiceSupported(ref)) {
+        var voiceWrap = document.createElement("label");
+        voiceWrap.className = "audio-chain-voice";
+        voiceWrap.appendChild(document.createTextNode("Voice "));
+        var vin = document.createElement("input");
+        vin.type = "text";
+        vin.name = "speech_voice:" + ref;
+        vin.value = (voices && voices[ref]) || "";
+        vin.placeholder = "voice id";
+        vin.setAttribute("autocomplete", "off");
+        vin.setAttribute("spellcheck", "false");
+        voiceWrap.appendChild(vin);
+        li.appendChild(voiceWrap);
+      }
       var actions = document.createElement("span");
       actions.className = "audio-chain-actions";
       var up = document.createElement("button");
@@ -1333,41 +1498,47 @@ function wireAudioChains(scope) {
       actions.appendChild(rm);
       li.appendChild(actions);
     }
-    function renderRows(list) {
+    function renderRows(groups) {
       var lst = form.querySelector(".audio-chain-list");
       if (!lst) return;
+      var voices = currentVoices();
       lst.innerHTML = "";
-      if (!list.length) {
+      if (!groups.length) {
         var emptyEl = document.createElement("li");
         emptyEl.className = "muted audio-chain-empty";
         emptyEl.textContent = "Chain is empty. Add a model below to set the order this mode tries.";
         lst.appendChild(emptyEl);
         return;
       }
-      list.forEach(function (ref, i) {
+      groups.forEach(function (group, i) {
         var li = document.createElement("li");
-        rebuildRow(li, ref, i, list.length);
+        rebuildRow(li, group, i, groups.length, voices);
         lst.appendChild(li);
       });
     }
-    function syncAddOptions(list) {
+    function syncAddOptions(groups) {
       if (!addSel || !addSel.options) return;
+      var flat = flattenGroups(groups);
       Array.prototype.forEach.call(addSel.options, function (o) {
         if (!o.value) { o.disabled = false; return; }
-        o.disabled = list.indexOf(o.value) >= 0;
+        o.disabled = flat.indexOf(o.value) >= 0 || groups.some(function (g) { return g.label === o.value; });
       });
     }
     if (addBtn) {
       addBtn.addEventListener("click", function (ev) {
         ev.preventDefault();
         if (!addSel || !addSel.value) return;
-        var list = readList();
-        var next = audioChainAdd(list, addSel.value);
+        var groups = currentGroups();
+        var list = flattenGroups(groups);
+        var value = addSel.value;
+        var next = audioChainAdd(list, value);
         if (next.length === list.length) return;
+        if (groups.some(function (g) { return g.label === value; })) return;
         addSel.value = "";
         setStatus("");
-        writeList(next);
-        syncAddOptions(next);
+        groups.push({ label: value, refs: [value] });
+        writeGroups(groups);
+        syncAddOptions(groups);
       });
     }
     if (form.getAttribute("data-audio-chain-rows") !== "1") {
@@ -1384,17 +1555,14 @@ function wireAudioChains(scope) {
         var row = btn.closest ? btn.closest(".audio-chain-row") : null;
         var idx = row ? rows.indexOf(row) : -1;
         if (idx < 0) return;
-        var liveList;
-        try {
-          var v = JSON.parse(liveHidden.value || "[]");
-          liveList = Array.isArray(v) ? v.filter(function (e) { return typeof e === "string" && e.trim(); }).map(function (e) { return e.trim(); }) : [];
-        } catch (e) { liveList = []; }
-        var next = btn.hasAttribute("data-audio-remove")
-          ? audioChainRemove(liveList, idx)
-          : audioChainMove(liveList, idx, btn.getAttribute("data-audio-move"));
-        liveHidden.value = JSON.stringify(next);
-        renderRows(next);
-        syncAddOptions(next);
+        var groups = currentGroups();
+        if (idx >= groups.length) return;
+        groups = btn.hasAttribute("data-audio-remove")
+          ? audioChainGroupRemove(groups, idx)
+          : audioChainGroupMove(groups, idx, btn.getAttribute("data-audio-move"));
+        liveHidden.value = JSON.stringify(flattenGroups(groups));
+        renderRows(groups);
+        syncAddOptions(groups);
         liveHidden.dispatchEvent(new Event("change", { bubbles: true }));
       });
     }
@@ -4487,8 +4655,10 @@ function formatNumThreshold(n) {
     // wrapper keeps the pinned data-grid-scroll marker; the wrapper gets
     // a class so CSS drops the phone scroll-grid rules for this table.
     var collapsibleGrid = id === "grid-models";
+    var activityGrid = id === "grid-activity";
     var isScrollGrid = !collapsibleGrid && !!(table.closest && table.closest("[data-grid-scroll]"));
     if (collapsibleGrid && wrap && wrap.classList) wrap.classList.add("grid-wrap-collapsible");
+    if (activityGrid && wrap && wrap.classList) wrap.classList.add("grid-wrap-activity");
     if (!id) { id = "grid-" + Math.random().toString(36).slice(2, 8); table.id = id; }
 
     // ":scope >" everywhere below: a row's nested <table class="mini">
@@ -4550,16 +4720,30 @@ function formatNumThreshold(n) {
       return window.innerWidth < 760 || !!document.querySelector(".app-shell.frame-390");
     }
     function phoneKeepIdx() {
+      // Phones that show a card row deliberately pick the key columns;
+      // everything else rides the tapped row (with labels).
+      if (activityGrid) return [0, 2, 4, 6, 7, 8]; // Time, Model, Result, Tokens, API list, Actual cost
+      if (id === "grid-models") return cols.map(function (_, i) { return i; });
       return phoneKeepIndices(cols);
     }
+    function visibleHeaderCount() {
+      var n = 0;
+      ths.forEach(function (th) { if (th && !th.hidden) n += 1; });
+      return n || cols.length;
+    }
     function hidePhoneExtraCols() {
-      // Scroll grids never hide columns (server renders none hidden):
-      // the old branch looped every column x row just to re-show them.
-      if (isScrollGrid) return;
+      // Scroll grids never shed columns (server renders none hidden);
+      // Activity is the exception: on phones it shows a card row.
+      if (isScrollGrid && !activityGrid) return;
       var phone = phoneNarrow();
       var keep = phoneKeepIdx();
+      if (activityGrid || id === "grid-models") {
+        var cardMode = phone;
+        if (table.classList) table.classList.toggle("grid-card", cardMode);
+        if (wrap && wrap.classList) wrap.classList.toggle("grid-wrap-card", cardMode);
+      }
       cols.forEach(function (col, i) {
-        if (col.detail || col.action) return;
+        if (!activityGrid && (col.detail || col.action)) return;
         var hide = phone && keep.indexOf(i) < 0;
         var th = ths[i];
         if (th) th.hidden = hide;
@@ -4571,6 +4755,12 @@ function formatNumThreshold(n) {
           if (td) td.hidden = hide;
         });
       });
+      if (activityGrid) {
+        var vis = String(visibleHeaderCount());
+        table.querySelectorAll(":scope > tbody > tr.act-detail > td").forEach(function (td) {
+          if (td.setAttribute) td.setAttribute("colspan", vis);
+        });
+      }
     }
     hidePhoneExtraCols();
     if (window.matchMedia) {
@@ -4615,7 +4805,7 @@ function formatNumThreshold(n) {
       // clips. Shares sum to 100%; the template colgroup carries the
       // same widths so first paint aligns before this runs.
       var activityWidths = id === "grid-activity"
-        ? ["6%", "4%", "10%", "5%", "5%", "6%", "4%", "6%", "6%", "5%", "8%", "4%", "9%", "8%", "7%", "7%"]
+        ? ["5.6%", "4.6%", "8.9%", "4.4%", "4%", "5.8%", "4.5%", "5.4%", "5.4%", "4%", "7.1%", "3.3%", "11.6%", "7.1%", "6.3%", "12%"]
         : null;
       var vi = 0;
       cols.forEach(function (c, ci) {
@@ -4670,6 +4860,11 @@ function formatNumThreshold(n) {
         if (tr.classList && tr.classList.contains("act-detail")) return;
         var r = readRow(tr);
         r.el = tr;
+        if (id === "grid-models" || id === "grid-activity") {
+          tr.querySelectorAll(":scope > td").forEach(function (td, ti) {
+            if (cols[ti] && !td.hasAttribute("data-label")) td.setAttribute("data-label", cols[ti].label);
+          });
+        }
         var nx = tr.nextElementSibling;
         while (nx && nx.classList && nx.classList.contains("grid-detail-row")) nx = nx.nextElementSibling;
         r.detailEl = (nx && nx.classList && nx.classList.contains("act-detail")) ? nx : null;
@@ -4819,12 +5014,13 @@ function formatNumThreshold(n) {
 
     function columnVisibleInRow(r, i) {
       // Actual visibility at the current size, not a per-grid rule:
-      // the column counts as visible only when its header and this
-      // row's cell both render with a real width and the cell text
-      // is not clipped mid-word behind overflow:hidden.
+      // the column counts as visible only when its header is not
+      // hidden and this row's cell renders with a real width and the
+      // cell text is not clipped mid-word behind overflow:hidden.
+      // The header row itself can be display:none in the phone card
+      // layouts (models/activity); the row cell still carries it.
       var th = ths[i];
-      if (!th || th.hidden || getComputedStyle(th).display === "none") return false;
-      if (th.getBoundingClientRect().width < 2) return false;
+      if (!th || th.hidden) return false;
       var td = r.el.querySelectorAll(":scope > td")[i];
       if (!td || td.hidden || getComputedStyle(td).display === "none") return false;
       if (td.getBoundingClientRect().width < 2) return false;
@@ -5151,14 +5347,14 @@ function formatNumThreshold(n) {
 // ids wrap at separators, never mid-word (CSS caps the column at 58vw).
 function addBreakHints(root) {
   if (!root || !root.querySelectorAll) return;
-  // The Activity grid keeps cells nowrap at every width, so a <wbr> hint
-  // never shows there; skipping it avoids rewriting 3 cells per row on
-  // the whole-range page. Other scroll grids keep their hints.
+  // Scroll grids keep cells nowrap at every width, so a <wbr> hint never
+  // shows there; skipping them avoids rewriting 3 cells per row on the
+  // whole-range Activity page.
   var tables = [];
   if (root.tagName === "TABLE" && root.classList && root.classList.contains("grid")) tables.push(root);
   else root.querySelectorAll("table.grid").forEach(function (t) { tables.push(t); });
   tables.forEach(function (t) {
-    if (t.id === "grid-activity") return;
+    if (t.closest && t.closest("[data-grid-scroll]")) return;
     t.querySelectorAll(":scope > tbody > tr > td:first-child, :scope > tbody > tr > td:nth-child(3), :scope > tbody > tr > td:nth-child(6)").forEach(function (td) {
       if (td.querySelector("wbr")) return;
       var nodes = Array.prototype.slice.call(td.childNodes);
@@ -5243,7 +5439,7 @@ function wireGrids(scope) {
       detailTr = tbody.querySelector(":scope > tr.act-detail");
       if (!detailTr) {
         var table = tbody.closest ? tbody.closest("table") : null;
-        var ncols = table ? (table.querySelectorAll(":scope > thead > tr > th").length || 16) : 16;
+        var ncols = table ? (table.querySelectorAll(":scope > thead > tr > th:not([hidden])").length || 16) : 16;
         detailTr = document.createElement("tr");
         detailTr.className = "act-detail";
         detailTr.hidden = true;
@@ -5355,7 +5551,7 @@ function wireGrids(scope) {
       if (!tbody.querySelector(":scope > tr.act-row")) return;
       // Column count computed once per table (was once per detail cell).
       var table = tbody.closest ? tbody.closest("table") : null;
-      var n = table ? table.querySelectorAll(":scope > thead > tr > th").length : 0;
+      var n = table ? table.querySelectorAll(":scope > thead > tr > th:not([hidden])").length : 0;
       if (n) {
         tbody.querySelectorAll(":scope > tr.act-detail > td").forEach(function (td) {
           if (td.getAttribute && td.getAttribute("colspan") !== String(n) && td.setAttribute) {
@@ -5527,6 +5723,9 @@ function wireGrids(scope) {
     audioChainAdd: audioChainAdd,
     audioChainMove: audioChainMove,
     audioChainRemove: audioChainRemove,
+    audioChainGroupMove: audioChainGroupMove,
+    audioChainGroupRemove: audioChainGroupRemove,
+    audioChainGroupFlatten: audioChainGroupFlatten,
     audioChainValidCustom: audioChainValidCustom,
     wireAudioChains: wireAudioChains,
     wireEmbeddings: wireEmbeddings,

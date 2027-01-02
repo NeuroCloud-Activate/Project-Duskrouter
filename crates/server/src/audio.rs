@@ -1085,8 +1085,29 @@ fn parse_speech(body: &Value) -> Result<SpeechInput, Response> {
     })
 }
 
-fn voice_ok(voice: &str) -> bool {
-    !voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric())
+/// Longest accepted voice id (ElevenLabs ids are 20 chars; generous
+/// bound for OpenAI-style names). Shared with config validation.
+pub(crate) const MAX_VOICE_ID_LEN: usize = 64;
+
+pub(crate) fn voice_ok(voice: &str) -> bool {
+    !voice.is_empty()
+        && voice.len() <= MAX_VOICE_ID_LEN
+        && voice
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Saved default voice for a speech ref from
+/// `duskrouter.audio.speechVoices` (`{"conn/model": "voiceId"}`); a
+/// missing or invalid entry means no default (request must supply one).
+pub(crate) fn saved_speech_voice(config: &Value, cand: &AudioRef) -> Option<String> {
+    config
+        .pointer("/duskrouter/audio/speechVoices")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(&cand.display()))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| voice_ok(s))
 }
 
 pub async fn handle_speech(
@@ -1160,9 +1181,17 @@ pub async fn handle_speech(
             continue;
         };
         let (url, payload): (String, Value) = if is_eleven {
-            let Some(voice) = input.voice.as_deref().filter(|v| voice_ok(v)) else {
-                record_audio_row(&runtime, "speech", &input.model, None, key_id, &[UpstreamError::new(ErrorClass::BadRequest, "`voice` is required and must be ASCII alphanumeric")], 0, &[], None, None);
-                return bad_request("`voice` is required and must be ASCII alphanumeric");
+            // Request `voice` wins when supplied; otherwise fall back to the
+            // saved default for this ref. An invalid supplied voice is a 400
+            // (never silently replaced by the saved default).
+            let voice: Option<String> = match input.voice.as_deref() {
+                Some(v) if voice_ok(v) => Some(v.to_string()),
+                Some(_) => None,
+                None => saved_speech_voice(&config, cand),
+            };
+            let Some(voice) = voice else {
+                record_audio_row(&runtime, "speech", &input.model, None, key_id, &[UpstreamError::new(ErrorClass::BadRequest, "`voice` is required and must be ASCII alphanumeric or '-'/'_'")], 0, &[], None, None);
+                return bad_request("`voice` is required and must be ASCII alphanumeric or '-'/'_'");
             };
             let format = input.response_format.as_deref().unwrap_or("mp3");
             let Some((_, eleven_format)) = ELEVEN_FORMATS.iter().find(|(k, _)| *k == format) else {
@@ -1359,7 +1388,14 @@ mod tests {
     }
 
     fn speech_request2(model: &str, text: &str) -> Request<Body> {
-        let body = json!({"model": model, "input": text, "voice": "alloy"});
+        speech_request_voice(model, text, Some("alloy"))
+    }
+
+    fn speech_request_voice(model: &str, text: &str, voice: Option<&str>) -> Request<Body> {
+        let mut body = json!({"model": model, "input": text});
+        if let Some(v) = voice {
+            body["voice"] = json!(v);
+        }
         let bytes = serde_json::to_vec(&body).unwrap();
         let mut req = Request::builder()
             .method("POST")
@@ -1865,5 +1901,102 @@ mod tests {
         assert_eq!(resp.status(), 200, "sanity: named chain still serves");
         let _ = body_text(resp).await;
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn voice_ok_allows_hyphen_underscore_and_bounds_length() {
+        assert!(voice_ok("voice42"));
+        assert!(voice_ok("Voice_42-abc"));
+        assert!(!voice_ok(""));
+        assert!(!voice_ok("bad/voice"));
+        assert!(!voice_ok("has space"));
+        assert!(voice_ok(&"a".repeat(64)));
+        assert!(!voice_ok(&"a".repeat(65)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn elevenlabs_speech_uses_saved_default_voice_and_request_voice_wins() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/text-to-speech/savedVoice-01"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![1u8, 2, 3], "audio/mpeg"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/text-to-speech/reqVoice-02"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![4u8, 5], "audio/mpeg"))
+            .mount(&server)
+            .await;
+        let cfg = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": {"taspeech": {"type": "elevenlabs", "baseUrl": server.uri()}},
+                "audio": {
+                    "speech": ["taspeech/voice-m-t9"],
+                    "speechVoices": {"taspeech/voice-m-t9": "savedVoice-01"}
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(dir.path()).unwrap());
+        let state = audio_state(cfg, store);
+        let rest_key = chain_key("speech", "taspeech", "voice-m-t9");
+        AUDIO_REST.clear(&rest_key);
+        // Request omits voice -> the saved default voice is used.
+        let resp = handle_speech(
+            axum::extract::State(state.clone()),
+            speech_request_voice("voice-m-t9", "hello", None),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200, "saved default voice serves");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), &[1u8, 2, 3], "saved-voice mock body");
+        // Request supplies voice -> request wins over the saved default.
+        let resp2 = handle_speech(
+            axum::extract::State(state.clone()),
+            speech_request_voice("voice-m-t9", "hello", Some("reqVoice-02")),
+        )
+        .await;
+        assert_eq!(resp2.status().as_u16(), 200, "request voice serves");
+        let body2 = axum::body::to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body2.as_ref(), &[4u8, 5], "request-voice mock body");
+        // Invalid request-supplied voice is rejected, never silently replaced
+        // with the saved default.
+        let resp3 = handle_speech(
+            axum::extract::State(state.clone()),
+            speech_request_voice("voice-m-t9", "hello", Some("bad/voice")),
+        )
+        .await;
+        assert_eq!(resp3.status().as_u16(), 400, "invalid supplied voice is 400");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn elevenlabs_speech_missing_voice_without_saved_entry_is_400() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/text-to-speech/anything"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![9u8], "audio/mpeg"))
+            .mount(&server)
+            .await;
+        let cfg = json!({
+            "version": 1,
+            "duskrouter": {
+                "connections": {"taspeech": {"type": "elevenlabs", "baseUrl": server.uri()}},
+                "audio": {"speech": ["taspeech/voice-m-t9b"]}
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open(dir.path()).unwrap());
+        let state = audio_state(cfg, store);
+        let rest_key = chain_key("speech", "taspeech", "voice-m-t9b");
+        AUDIO_REST.clear(&rest_key);
+        let resp = handle_speech(
+            axum::extract::State(state),
+            speech_request_voice("voice-m-t9b", "hello", None),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400, "missing voice with no saved entry stays 400");
+        let text = body_text(resp).await;
+        assert!(text.contains("voice"), "error names voice: {text}");
     }
 }

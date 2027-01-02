@@ -51,7 +51,7 @@ test("#4 judge ZDR persistence + provider dropdown removal", () => {
 test("#13 callable model name uses the lighter selected-router highlight colour", () => {
   assert.ok(routersTpl.includes('Call this router as model <code>{{ router_slug_key }}</code>'), "callable code keeps exact markup");
   assert.ok(/\.router-mode-line \+ p\.muted code\s*\{[^}]*color:\s*var\(--text-primary\)/.test(enhanceCss), "callable code highlight rule");
-  assert.equal(audioTpl.match(/Call this router as <code class="router-call-model">\{\{ card\.router_key \}\}<\/code>/g).length, 2, "transcription and speech slug codes highlighted");
+  assert.equal(audioTpl.match(/Call this router as <code class="router-call-model">\{\{ card\.router_key \}\}<\/code>/g).length, 3, "transcription, speech and repair slug codes highlighted");
   assert.ok(decisionsTpl.includes('Call this router as <code class="router-call-model">{{ card.key }}</code>'), "decision slug code highlighted");
   assert.ok(/\.router-call-model\s*\{[^}]*color:\s*var\(--text-primary\)/.test(enhanceCss), "shared highlight rule matches Selected router name colour");
 });
@@ -119,4 +119,23 @@ test("#27 judge fallback UI drops reasoning; 3-key fallback objects; function st
   const fb = appJs.slice(appJs.indexOf("function wireJudgeFallbacks"), appJs.indexOf("function wireEmbeddings"));
   assert.ok(fb.indexOf("judge-fallback-reasoning") < 0, "no reasoning select built in JS");
   assert.ok(fb.indexOf("reasoningChange") < 0, "no reasoning change handler");
+});
+
+test("judge fallback rows: actions wrapper, per-row status with ice crystal", () => {
+  assert.ok(decisionsTpl.includes('class="judge-fallback-actions"'), "template row wraps buttons in judge-fallback-actions");
+  const rowAt = decisionsTpl.indexOf('class="judge-fallback-row"');
+  const actionsAt = decisionsTpl.indexOf("judge-fallback-actions", rowAt);
+  const testAt = decisionsTpl.indexOf("data-judge-test", rowAt);
+  assert.ok(actionsAt > rowAt && testAt > actionsAt, "Test button sits inside the actions wrapper");
+  assert.ok(decisionsTpl.includes('class="judge-fallback-status'), "template row has a per-row status span");
+  assert.ok(!decisionsTpl.includes("judge-fallback-free"), "template row shows no free marker");
+  assert.ok(decisionsTpl.includes('<svg class="cool-icon"'), "resting status uses the ice-crystal svg");
+  assert.ok(decisionsTpl.includes("f.status_text") && !decisionsTpl.includes("f.free"), "template renders row status field only");
+  assert.ok(/\.judge-fallback-row\s*\{[^}]*display:\s*flex[^}]*flex-wrap:\s*wrap/.test(enhanceCss), "fallback row is flex-wrap");
+  assert.ok(/\.judge-fallback-actions\s*\{[^}]*flex:\s*1 0 100%/.test(enhanceCss), "actions take their own full-width line");
+  assert.ok(/\.judge-fallback-model\s*\{[^}]*overflow-wrap:\s*anywhere/.test(enhanceCss), "model text wraps on the first line");
+  const fb = appJs.slice(appJs.indexOf("function wireJudgeFallbacks"), appJs.indexOf("function wireEmbeddings"));
+  assert.ok(fb.includes("judge-fallback-actions"), "JS rebuild wraps buttons in judge-fallback-actions");
+  assert.ok(fb.includes("judge-fallback-status"), "JS rebuild preserves the status span");
+  assert.ok(fb.includes("cloneNode"), "JS rebuild clones the server-rendered status markup");
 });

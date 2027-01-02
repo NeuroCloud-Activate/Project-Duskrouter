@@ -477,21 +477,20 @@ table.grid .grid-detail-row td:first-child { position: static; overflow: visible
    cell is td:first-child and must not inherit sticky/ellipsis. */
 table.grid tr.act-detail > td:first-child { position: static; left: auto; overflow: visible; text-overflow: clip; }
 /* Activity column widths live in the template colgroup (mirrored by
-   sizeCols in app.js); Time is usually the first of these shares. */
-#grid-activity col.grid-col-time { width: 6%; }
+   sizeCols in app.js); Time is the first share. */
+#grid-activity col.grid-col-time { width: 5.6%; }
 /* Activity (whole range on one page, 10k+ rows): ONE fixed layout.
    The generic auto/max-content rules above and in enhance.css make
    the browser measure every column across all rows on every toggle;
    fixed layout + colgroup widths sizes from the first row only, so
    headers and cells align by construction. min-width keeps the
    table wider than the scroll box; shares in the colgroup sum to
-   100% (Time 6% of 125rem ~= 7.5rem). The enhance.css end-of-file
-   copy of this block wins ties against its phone !important rules.
-   The copies differ in one declaration: the ellipsis overflow on
-   th,td lives only here (app.css); enhance.css must not carry it. */
-table#grid-activity { table-layout: fixed !important; width: 100% !important; min-width: 125rem !important; max-width: none !important; }
+   100% (Time 5.6% of 140rem ~= 7.8rem). The enhance.css end-of-file
+   copy of this block wins ties against its phone !important rules; on
+   phones both copies switch to a stacked card row (no sideways scroll). */
+table#grid-activity { table-layout: fixed !important; width: 100% !important; min-width: 140rem !important; max-width: none !important; }
 table#grid-activity th, table#grid-activity td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-table#grid-activity tr.act-detail > td { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; cursor: default; }
+table#grid-activity tr.act-detail > td { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .act-row[data-group-href] { cursor: pointer; }
 .act-group-count { display: inline-block; padding: 0 0.35rem; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.8em; font-weight: 600; white-space: nowrap; }
 table#grid-activity tr.act-detail > td.act-detail-cell { position: static; left: auto; max-width: none; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }

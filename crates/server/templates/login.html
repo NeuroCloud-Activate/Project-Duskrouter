@@ -16,6 +16,7 @@
   </form>
   {% else %}
     {% if error != "" %}<p class="field-error" role="alert">{{ error }}</p>{% endif %}
+  {% if shell.auth_enabled %}
   <form method="post" action="/gui/login" id="login-form">
     <input type="hidden" name="next" value="{{ next }}">
     <label for="login-user">Username</label>
@@ -25,6 +26,9 @@
     <button type="submit" class="btn-primary" title="Sign in with your username and password">Sign in</button>
   </form>
   <p class="muted"><a href="/gui/wizard" title="Open the three-step setup wizard">Open the setup wizard</a> · <a href="/gui/models" title="Provider connections and the model catalog">Models</a></p>
+  {% else %}
+  <p class="muted"><a href="/gui/models" title="Provider connections and the model catalog">Models</a></p>
+  {% endif %}
   {% endif %}
 </section>
 {% endblock %}

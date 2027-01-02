@@ -62,6 +62,7 @@ function makeDom(opts) {
     + "<tbody>" + body + "</tbody></table></div></div></section></body></html>";
   const dom = new JSDOM(html, { url: "http://localhost/", runScripts: "outside-only" });
   const w = dom.window;
+  if (opts && opts.width) Object.defineProperty(w, "innerWidth", { value: opts.width, configurable: true });
   // Count listeners attached directly to tr.act-row elements.
   const perRow = { click: 0, keydown: 0 };
   const orig = w.EventTarget.prototype.addEventListener;
@@ -234,7 +235,7 @@ const mainRun = (async function () {
   assert.equal(cols.length, 16, "colgroup has 16 cols, got " + cols.length);
   cols.forEach((c, i) => assert.ok(c.style.width, "col " + i + " has a width"));
   assert.ok(cols[0].classList.contains("grid-col-time"), "Time col carries grid-col-time");
-  assert.equal(cols[0].style.width, "6%", "Time col width share is 6%");
+  assert.equal(cols[0].style.width, "5.6%", "Time col width share is 5.6%");
 
   // 3. Lazy filter options on scroll grids: empty until Filters opens.
   const levelSel = doc.querySelector('[data-grid-filter="select"][data-grid-col="3"]');
@@ -250,6 +251,35 @@ const mainRun = (async function () {
 
 // Deferred race (F1): reopening a row whose fetch is pending shows
 // "Loading requests…" — never the previous row's members.
+// Phone card mode (390px): Activity switches to a stacked card row that
+// keeps Time/Model/Result/Tokens/API list/Actual cost and sheds the rest
+// into the lazy detail; the wrapper never scrolls sideways.
+const phoneRun = (async function () {
+  const { w, doc } = makeDom({ width: 390 });
+  const tbl = doc.querySelector("#grid-activity");
+  assert.ok(tbl.classList.contains("grid-card"), "390px: activity grid switches to card rows");
+  const wrap = doc.querySelector(".grid-wrap");
+  assert.ok(wrap.classList.contains("grid-wrap-card"), "390px: wrapper gets grid-wrap-card");
+  const ths = Array.prototype.slice.call(doc.querySelectorAll("#grid-activity > thead > tr > th"));
+  const visible = ths.map((th, i) => (th.hidden ? -1 : i)).filter((i) => i >= 0);
+  assert.deepEqual(visible, [0, 2, 4, 6, 7, 8],
+    "phone keeps Time/Model/Result/Tokens/API list/Actual cost, got " + visible.join(","));
+  const row = doc.querySelector("tr.act-row");
+  const tds = row.querySelectorAll(":scope > td");
+  assert.equal(tds[6].getAttribute("data-label"), "Tokens", "row cells carry header labels");
+  assert.equal(tds[1].hidden, true, "Caller column rides the detail on phones");
+  tds[0].dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+  await flush();
+  const detail = row.nextElementSibling;
+  assert.ok(detail && detail.classList.contains("act-detail"), "group detail opens on phones");
+  assert.equal(detail.querySelector(":scope > td").getAttribute("colspan"), "6",
+    "phone detail colspan matches visible columns");
+  assert.ok(/table#grid-activity\.grid-card \{ display: block !important;/.test(css),
+    "activity card CSS present");
+  assert.ok(/\.grid-wrap\[data-grid-scroll\]\.grid-wrap-card \{ overflow-x: hidden !important;/.test(css),
+    "card wrapper never scrolls sideways");
+})();
+
 const deferredRun = (async function () {
   const { w, doc, fetchCalls, fetchResolvers } = makeDom({ deferred: true });
   const rows = Array.prototype.slice.call(doc.querySelectorAll("tr.act-row"));
@@ -296,7 +326,7 @@ const failRun = (async function () {
   assert.ok(row.nextElementSibling.textContent.indexOf("member detail") >= 0, "retry renders member detail");
 })();
 
-mainRun.then(() => deferredRun).then(() => failRun).then(() => {
+mainRun.then(() => phoneRun).then(() => deferredRun).then(() => failRun).then(() => {
   assert.ok(/max-width:\s*min\(42rem,\s*92vw\)/.test(css), "detail inner blocks capped at min(42rem, 92vw)");
   console.log("activity-grid-perf.test.cjs: all assertions passed");
 }).catch((e) => { console.error(e); process.exit(1); });
@@ -310,11 +340,12 @@ assert.ok(/\.act-row:not\(tr\)/.test(css), "legacy .act-row card rule scoped awa
 // (max-width cap assertion runs in the promise chain below so async
 // failures are not masked by this synchronous throw.)
 
-// 5. hidePhoneExtraCols short-circuits for scroll grids (no O(rows*cols) no-op loop).
+// 5. hidePhoneExtraCols short-circuits for scroll grids (no O(rows*cols) no-op loop),
+// with Activity exempt (it sheds columns into its phone card / detail).
 (function () {
   const at = src.indexOf("function hidePhoneExtraCols()");
   assert.ok(at >= 0, "hidePhoneExtraCols exists");
-  const slice = src.slice(at, at + 220);
-  assert.ok(/if\s*\(isScrollGrid\)\s*return;/.test(slice),
-    "hidePhoneExtraCols returns immediately for scroll grids, got: " + slice.split("\n").slice(0, 4).join(" | "));
+  const slice = src.slice(at, at + 260);
+  assert.ok(/if\s*\(isScrollGrid && !activityGrid\)\s*return;/.test(slice),
+    "hidePhoneExtraCols skips scroll grids except Activity, got: " + slice.split("\n").slice(0, 4).join(" | "));
 })();

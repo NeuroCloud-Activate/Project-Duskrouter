@@ -123,8 +123,22 @@ pub trait GuiBackend: Send + Sync + 'static {
     /// One repair quality-test round for `model_ref`
     /// (`connection/model`) against the embedded gold set. Default:
     /// not wired.
-    fn repair_quality_test(&self, _model_ref: String) -> BoxFut<'static, Result<Value, String>> {
+    fn repair_quality_test(
+        &self,
+        _model_ref: String,
+        _store: Option<std::sync::Arc<crate::quality::QualityStore>>,
+    ) -> BoxFut<'static, Result<Value, String>> {
         Box::pin(async { Err("repair quality test not wired yet".to_string()) })
+    }
+    /// Persisted repair quality-test store, when the backend has
+    /// one (results survive restarts). Default: none.
+    fn repair_quality_store(&self) -> Option<std::sync::Arc<crate::quality::QualityStore>> {
+        None
+    }
+    /// Live proxy runtime for repair-quality fingerprint/label
+    /// computation. Default: none (labels fall back to in-memory stats).
+    fn repair_proxy_runtime(&self) -> Option<std::sync::Arc<crate::proxy::ProxyRuntime>> {
+        None
     }
     /// Live judge status for the Decision tab banner (reachable /
     /// median / p95 / last error). Default: unknown, never invented ok.
@@ -380,12 +394,18 @@ pub fn provider_display_name(id: &str, name: &str, kind: &str) -> String {
     if id.eq_ignore_ascii_case("claude-headless") || id.eq_ignore_ascii_case("claude-bridge") {
         return "Claude".to_string();
     }
+    if id.eq_ignore_ascii_case("claude-sidecar") || kind.eq_ignore_ascii_case("claude-sidecar") {
+        return "Claude (sidecar)".to_string();
+    }
     // A user-renamed connection keeps its chosen name, even when its id or
     // kind matches a known provider heuristic below.
     if !name.is_empty() && name != id {
         return name.to_string();
     }
     let hay = format!("{id} {kind} {name}").to_ascii_lowercase();
+    if hay.contains("claude-sidecar") {
+        return "Claude (sidecar)".to_string();
+    }
     if hay.contains("opencode-go") || hay.contains("/zen/go") {
         return "OpenCode Go".to_string();
     }
@@ -579,6 +599,41 @@ pub fn model_display_label(full: &str) -> String {
     } else {
         format!("{provider} \u{00b7} {model}")
     }
+}
+
+/// Human plan label for the savings tables: the generic Claude default
+/// reads "Claude plan" and built-in Claude plan ids read as product
+/// names; every other stored plan id passes through unchanged.
+pub fn savings_plan_label(plan: &str) -> String {
+    let p = plan.trim();
+    if p.is_empty() {
+        return "Pay per use".to_string();
+    }
+    if p.eq_ignore_ascii_case("claude") {
+        return "Claude plan".to_string();
+    }
+    if crate::pricing::is_claude_plan(p) {
+        return claude_plan_label(p);
+    }
+    p.to_string()
+}
+
+/// Display labels for Claude model rows in the savings by-model table,
+/// keyed by bare model (the table's rollup key): provider/plan family +
+/// model id as written, never an invented version.
+pub fn claude_model_label_map(summary: &Value) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(rows) = summary.get("by_model").and_then(Value::as_array) else { return out };
+    for r in rows {
+        let key = vstr(r, "key");
+        let Some((conn, _)) = key.split_once('/') else { continue };
+        let conn_l = conn.to_ascii_lowercase();
+        if matches!(conn_l.as_str(), "claude-sidecar" | "claude-bridge" | "claude-headless" | "claude-token" | "claude-max") {
+            let bare = key.split_once('/').map(|(_, m)| m).unwrap_or(&key).to_string();
+            out.insert(bare, model_display_label(&key));
+        }
+    }
+    out
 }
 
 /// UI-only label: config value `enforce` is labelled `Live`.
@@ -1825,6 +1880,7 @@ pub fn catalog_row_view(row: &crate::store::CatalogRow) -> Value {
         "shareWeight": caps.get("shareWeight").cloned().unwrap_or(Value::Null),
         "contextAssumed": caps.get("contextAssumed").and_then(Value::as_bool).unwrap_or(false),
         "zdrPrivate": caps.get("zdrPrivate").and_then(Value::as_bool).unwrap_or(false),
+        "thinkingOnly": caps.get("thinkingOnly").and_then(Value::as_bool).unwrap_or(false),
         "effortVariants": crate::catalog::caps_effort_variants(&caps),
         "zenRestricted": crate::catalog::zen_row_restricted(&caps),
         "pricingLabel": crate::catalog::pricing_label_for_caps(&caps),
@@ -2146,13 +2202,23 @@ impl GuiBackend for AppStateBackend {
             .and_then(|s| s.provider_key(id))
             .filter(|k| !k.trim().is_empty())
     }
-    fn repair_quality_test(&self, model_ref: String) -> BoxFut<'static, Result<Value, String>> {
+    fn repair_quality_test(
+        &self,
+        model_ref: String,
+        store: Option<std::sync::Arc<crate::quality::QualityStore>>,
+    ) -> BoxFut<'static, Result<Value, String>> {
         let state = self.state.clone();
         Box::pin(async move {
             let config = state.config_value();
             let runtime = state.proxy_runtime();
-            crate::repair::run_quality_test(&config, &runtime, &model_ref).await
+            crate::repair::run_quality_test(&config, &runtime, &model_ref, store).await
         })
+    }
+    fn repair_quality_store(&self) -> Option<std::sync::Arc<crate::quality::QualityStore>> {
+        self.state.quality_store()
+    }
+    fn repair_proxy_runtime(&self) -> Option<std::sync::Arc<crate::proxy::ProxyRuntime>> {
+        Some(self.state.proxy_runtime())
     }
     fn jev_status(&self) -> BoxFut<'static, Value> {
         let state = self.state.clone();
@@ -3450,8 +3516,10 @@ pub fn acp_harness_for(acp: Option<&Value>, kind: &str) -> Option<Value> {
 pub fn provider_is_claude_sub(kind: &str, id: &str) -> bool {
     kind.eq_ignore_ascii_case("claude-bridge")
         || kind.eq_ignore_ascii_case("claude-token")
+        || kind.eq_ignore_ascii_case("claude-sidecar")
         || id.eq_ignore_ascii_case("claude-bridge")
         || id.eq_ignore_ascii_case("claude-max")
+        || id.eq_ignore_ascii_case("claude-sidecar")
 }
 
 /// Plan options for any subscription kind, keyed by connection type
@@ -5570,6 +5638,11 @@ pub struct JudgeFallbackRowView {
     pub unavailable: bool,
     pub up_disabled: bool,
     pub down_disabled: bool,
+    /// Resting on the 60 s judge rest: ice-crystal icon in the row.
+    pub resting: bool,
+    /// "", "in use", "available", or "resting — <reason> · ~Ns left".
+    /// Empty only for unavailable rows (their muted note explains).
+    pub status_text: String,
 }
 
 #[derive(Template)]
@@ -5682,9 +5755,17 @@ pub struct JudgePickOptionView {
 pub struct AudioChainRowView {
     pub ref_str: String,
     pub label: String,
+    /// JSON array of the underlying saved refs this (possibly grouped)
+    /// row stands for, so JS move/remove maps the row back to its full
+    /// member group while the hidden chain keeps the curated refs.
+    pub group_json: String,
     pub unavailable: bool,
     pub up_disabled: bool,
     pub down_disabled: bool,
+    /// Speech rows on an ElevenLabs connection get a voice-id input.
+    pub voice_supported: bool,
+    /// Saved default voice id for this ref (`speechVoices`), prefilled.
+    pub voice_value: String,
 }
 
 /// One mode card on the Transcription & speech tab (Task 9).
@@ -5701,6 +5782,9 @@ pub struct AudioChainCardView {
     pub status_id: String,
     pub options: Vec<JudgePickOptionView>,
     pub rows: Vec<AudioChainRowView>,
+    /// Comma-separated ElevenLabs connection ids (speech cards only),
+    /// read by app.js to create voice inputs for newly added rows.
+    pub voice_conns: String,
     pub chain_json: String,
     pub empty: bool,
     pub config_revision: String,
@@ -5754,6 +5838,9 @@ pub struct RouterNewView {
 pub struct RepairModelRowView {
     pub ref_str: String,
     pub label: String,
+    /// JSON array of underlying saved refs for this grouped row (see
+    /// `AudioChainRowView::group_json`).
+    pub group_json: String,
     pub unavailable: bool,
     pub up_disabled: bool,
     pub down_disabled: bool,
@@ -7193,9 +7280,10 @@ pub fn build_provider_cards_with_extras(
             // Claude subscription: a stored plan or a typed monthlyPrice
             // is the only price Savings can count. No price known ->
             // the Settings select + one-line hint below.
-            let is_claude_sub = provider_is_claude_sub(&kind, &id);
+            let is_claude_sub = provider_is_claude_sub(&kind, &id)
+                || p.get("claudeSidecar").and_then(Value::as_bool) == Some(true);
             let claude_plan_options = if is_claude_sub { claude_plan_options(&plan) } else { Vec::new() };
-            let plan_options = plan_options_for_kind(&kind, &id, &plan);
+            let plan_options = if is_claude_sub { claude_plan_options.clone() } else { plan_options_for_kind(&kind, &id, &plan) };
             let plan_label = if is_claude_sub { "Claude plan".to_string() } else { "Plan".to_string() };
             // A typed monthlyPrice is the price already in use: show it
             // and never prompt for a plan. Only when neither a typed
@@ -9608,6 +9696,17 @@ pub fn savings_calc_from_summary(summary: &Value, range: &str, basis: &str, conf
         }
         for (canon, e) in roll.iter() {
             if covered.contains(&canon.to_ascii_lowercase()) { continue; }
+            // Local/self-hosted connections have no API billing: label
+            // them as local and keep them out of the pay-per-use totals
+            // instead of marking them as unknown pay-as-you-go spend.
+            let local = crate::analytics::is_local_self_hosted_conn(
+                canon,
+                gui_savings_conn_cfg(Some(config), canon),
+            );
+            if local {
+                sub_by_conn.push((canon.clone(), "Local / self-hosted (no API cost)".to_string(), e.list, e.billed, e.reqs, e.last));
+                continue;
+            }
             // #15 pay-per-use: API list and actually paid are both counted, even
             // when list coverage is partial (+ marks it); unknown stays `—`, never $0.
             match (e.list, e.billed) {
@@ -9978,6 +10077,11 @@ fn simple_shell(
 
 // --------------------------- login / bootstrap / logout ----------------
 
+/// Shown instead of the setup wizard when no auth service exists
+/// (server started without a data dir): bootstrap can only fail
+/// auth_not_configured there, so guiding beats looping.
+pub(crate) const NO_AUTH_GUIDANCE: &str = "Auth is not configured on this server. Start DuskRouter with DUSKROUTER_DATA_DIR set (e.g. DUSKROUTER_DATA_DIR=/data in compose) and restart, then complete first-run setup.";
+
 async fn login_page(
     backend: State<Shared>,
     req: Request<Body>,
@@ -10002,6 +10106,16 @@ async fn render_login(
     let config = backend.config().await;
     let lan_url = backend.lan_url().await;
     let needs_setup = backend.needs_setup().await;
+    // No auth service: show guidance instead of a bootstrap form that
+    // can only fail (auth_not_configured). The template likewise hides
+    // the sign-in form + wizard link on shell.auth_enabled == false.
+    let error_owned;
+    let error = if error.is_empty() && !auth.auth_enabled {
+        error_owned = NO_AUTH_GUIDANCE.to_string();
+        error_owned.as_str()
+    } else {
+        error
+    };
     let err_status = if error.is_empty() { StatusCode::OK } else { StatusCode::UNAUTHORIZED };
     let mut shell = simple_shell("login", "Sign in", &auth, &config, &lan_url, frame390, &flash, false, json!({}));
     shell.show_nav = false;
@@ -10841,6 +10955,12 @@ async fn wizard_get(backend: State<Shared>, req: Request<Body>) -> Response {
     let auth = auth_info(&backend, req.headers()).await;
     if let Some(r) = guard_page(auth.auth_enabled, auth.authed, req.uri()) {
         return r;
+    }
+    // No auth service: the wizard cannot bootstrap (auth_not_configured
+    // loop) — send the user to the login page's DUSKROUTER_DATA_DIR
+    // guidance instead of rendering the wizard.
+    if !auth.auth_enabled {
+        return Redirect::to("/gui/login").into_response();
     }
     let q = parse_query_pairs(req.uri().query());
     let step = query_get(&q, "step").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
@@ -12624,6 +12744,60 @@ pub fn picker_rows_by_conn(rows: &[Value]) -> BTreeMap<String, Vec<String>> {
             let entry = out.entry(conn).or_default();
             if !entry.contains(&model) {
                 entry.push(model);
+            }
+        }
+    }
+    out
+}
+
+/// Catalog rows eligible for repair picking: text-chat rows (not
+/// audio-kind, not audio-capable, not embeddings; `systemone` is
+/// dropped downstream by `picker_rows_by_conn`) filtered only by
+/// reasoning-"none" support — thinking-only rows are dropped unless
+/// `allow_thinking_only`, mirroring repair dispatch screening
+/// (`repair::catalog_row_is_thinking_only`).
+pub fn repair_chat_rows(rows: &[Value], allow_thinking_only: bool) -> Vec<Value> {
+    rows.iter()
+        .filter(|r| {
+            if vstr(r, "conn").is_empty() || vstr(r, "model").is_empty() {
+                return false;
+            }
+            if !vstr(r, "audioKind").is_empty() {
+                return false;
+            }
+            if r.get("supportsAudio").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            if vstr(r, "api").to_ascii_lowercase().contains("embedding") {
+                return false;
+            }
+            allow_thinking_only || !crate::repair::catalog_row_is_thinking_only(r)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Repair picker rows: the same grouped-plus-ungrouped source the
+/// Agents/Decisions pickers use (`picker_rows_grouped_plus_ungrouped`
+/// over `repair_chat_rows`), so repair offers one bare grouped key
+/// per grouped model and `conn/model` only for ungrouped providers.
+pub fn repair_picker_rows(doc: &Value, rows: &[Value], allow_thinking_only: bool) -> Vec<Value> {
+    picker_rows_grouped_plus_ungrouped(doc, &repair_chat_rows(rows, allow_thinking_only))
+}
+
+/// `conn/model` -> bare grouped key for every member of a grouped
+/// picker row, so a saved per-provider ref renders in the same
+/// grouped form the Agents tier cells use.
+pub fn grouped_member_key_map(picker_rows: &[Value]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for r in picker_rows {
+        let key = vstr(r, "ref");
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(members) = r.get("groupMembers").and_then(Value::as_array) {
+            for m in members.iter().filter_map(Value::as_str) {
+                out.entry(m.to_string()).or_insert_with(|| key.clone());
             }
         }
     }
@@ -14519,21 +14693,55 @@ fn judge_fallback_callable_providers(
 pub fn judge_fallback_rows(
     saved: &[crate::config_store::JevFallback],
     callable: &[&str],
+    status: &Value,
 ) -> Vec<JudgeFallbackRowView> {
     let n = saved.len();
+    // Currently-serving fallback (mirrors `last_serving()` in the
+    // jev_status JSON): only meaningful on a failed-over status.
+    let serving: Option<(String, String)> = {
+        let failed_over = status.get("failedOver").and_then(Value::as_bool).unwrap_or(false);
+        let sp = status.get("servingProvider").and_then(Value::as_str).unwrap_or("").trim();
+        let sm = status.get("servingModel").and_then(Value::as_str).unwrap_or("").trim();
+        if failed_over && !sp.is_empty() && !sm.is_empty() {
+            Some((sp.to_string(), sm.to_string()))
+        } else {
+            None
+        }
+    };
     saved
         .iter()
         .enumerate()
         .map(|(i, fb)| {
             let label = if fb.name.trim().is_empty() { fb.model.clone() } else { fb.name.clone() };
+            let unavailable = !callable.iter().any(|c| *c == fb.provider.as_str());
+            let is_serving = serving
+                .as_ref()
+                .map_or(false, |(p, m)| *p == fb.provider && *m == fb.model);
+            let (resting, status_text) = if unavailable {
+                (false, String::new())
+            } else if is_serving {
+                (false, "in use".to_string())
+            } else if let Some((reason, left)) = crate::rest::JEV_REST.snapshot_for_model(&fb.model) {
+                let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+                let mut text = "resting".to_string();
+                if !reason.trim().is_empty() {
+                    text.push_str(&format!(" \u{2014} {}", reason.trim()));
+                }
+                text.push_str(&format!(" \u{00b7} ~{secs}s left"));
+                (true, text)
+            } else {
+                (false, "available".to_string())
+            };
             JudgeFallbackRowView {
                 provider: fb.provider.clone(),
                 model: fb.model.clone(),
                 name: fb.name.clone(),
                 label,
-                unavailable: !callable.iter().any(|c| *c == fb.provider.as_str()),
+                unavailable,
                 up_disabled: i == 0,
                 down_disabled: i + 1 >= n,
+                resting,
+                status_text,
             }
         })
         .collect()
@@ -15323,6 +15531,11 @@ async fn routers_audio_chains_post(backend: State<Shared>, req: Request<Body>) -
         }
         normalized.push(json!(format!("{conn}/{model}")));
     }
+    let speech_refs: Vec<String> = normalized
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     // Optional named scope (`audio_router`): save into the named
     // router's chain instead of the legacy `duskrouter.audio` chain.
     let named_key = pc.field("audio_router").trim().to_string();
@@ -15364,6 +15577,78 @@ async fn routers_audio_chains_post(backend: State<Shared>, req: Request<Body>) -
                 );
             } else {
                 doc["duskrouter"]["audio"]["transcriptionName"] = json!(name);
+            }
+        }
+    }
+    // Speech per-ref default voices: `speech_voice:<ref>` inputs map to
+    // `duskrouter.audio.speechVoices` (`ref -> voiceId`). Only refs in
+    // the saved chain are touched; blank clears the ref's entry; other
+    // refs' saved voices stay untouched.
+    if mode == "speech" {
+        let refs = &speech_refs;
+        let mut updates: Vec<(String, Option<String>)> = Vec::new();
+        for r in refs {
+            let field = format!("speech_voice:{r}");
+            let Some((_, raw)) = pc.pairs.iter().find(|(k, _)| k == &field) else {
+                continue;
+            };
+            let v = raw.trim();
+            if v.is_empty() {
+                updates.push((r.clone(), None));
+            } else if !crate::audio::voice_ok(v) {
+                return audio_chains_reject(
+                    &pc,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!(
+                        "Voice for {r} must be letters, digits, '-' or '_' (up to {} chars) — nothing was saved.",
+                        crate::audio::MAX_VOICE_ID_LEN
+                    ),
+                );
+            } else {
+                updates.push((r.clone(), Some(v.to_string())));
+            }
+        }
+        if !updates.is_empty() {
+            if doc.get("duskrouter").and_then(Value::as_object).is_none() {
+                doc["duskrouter"] = json!({});
+            }
+            if doc["duskrouter"].get("audio").and_then(Value::as_object).is_none() {
+                doc["duskrouter"]["audio"] = json!({});
+            }
+            let bad_shape = doc["duskrouter"]["audio"]
+                .get("speechVoices")
+                .map(|v| !v.is_object() && !v.is_null())
+                .unwrap_or(false);
+            if bad_shape {
+                return audio_chains_reject(
+                    &pc,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "duskrouter.audio.speechVoices is not an object — nothing was saved.",
+                );
+            }
+            if doc["duskrouter"]["audio"].get("speechVoices").and_then(Value::as_object).is_none() {
+                doc["duskrouter"]["audio"]["speechVoices"] = json!({});
+            }
+            for (r, voice) in &updates {
+                match voice {
+                    Some(v) => {
+                        doc["duskrouter"]["audio"]["speechVoices"][r] = json!(v);
+                    }
+                    None => {
+                        if let Some(m) = doc["duskrouter"]["audio"]["speechVoices"].as_object_mut() {
+                            m.remove(r);
+                        }
+                    }
+                }
+            }
+            let empty = doc["duskrouter"]["audio"]["speechVoices"]
+                .as_object()
+                .map(|m| m.is_empty())
+                .unwrap_or(false);
+            if empty {
+                if let Some(audio) = doc["duskrouter"]["audio"].as_object_mut() {
+                    audio.remove("speechVoices");
+                }
             }
         }
     }
@@ -15554,7 +15839,10 @@ async fn routers_repair_quality_test_post(backend: State<Shared>, req: Request<B
     if model_ref.is_empty() {
         return gui_error(StatusCode::UNPROCESSABLE_ENTITY, "Choose a repair model to test.");
     }
-    let msg = match backend.repair_quality_test(model_ref.clone()).await {
+    let msg = match backend
+        .repair_quality_test(model_ref.clone(), backend.repair_quality_store())
+        .await
+    {
         Ok(v) => {
             let score = v.get("score").and_then(Value::as_u64).unwrap_or(0);
             let band = v.get("band").and_then(Value::as_str).unwrap_or("");
@@ -16398,6 +16686,29 @@ async fn build_routers_audio(
         .and_then(Value::as_object)
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
+    // Speech voice support: rows on ElevenLabs connections get a voice-id
+    // input prefilled from `duskrouter.audio.speechVoices`.
+    let mut eleven_conns: Vec<String> = config
+        .pointer("/duskrouter/connections")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| {
+                    v.get("type")
+                        .and_then(Value::as_str)
+                        .map(|t| t.eq_ignore_ascii_case("elevenlabs"))
+                        .unwrap_or(false)
+                })
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    eleven_conns.sort();
+    let saved_voices: serde_json::Map<String, Value> = config
+        .pointer("/duskrouter/audio/speechVoices")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let chain_refs = |key: &str| -> Vec<String> {
         config
             .pointer(&format!("/duskrouter/audio/{key}"))
@@ -16439,33 +16750,22 @@ async fn build_routers_audio(
         for r in own_refs { push(r.clone(), &mut out); }
         out
     };
-    // Repair pickers offer text chat models: catalog rows that are
-    // not audio-kind and not embeddings, plus configured tier refs.
-    // Bare grouped keys with >=2 live members (same chat-row filters)
-    // are also offered, so a grouped model can be picked without
-    // choosing a provider.
-    let grouped_bare_keys: Vec<String> = {
-        let mut by_conn: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for row in &raw_cat {
-            let conn = vstr(row, "conn");
-            let model = vstr(row, "model");
-            if conn.is_empty() || model.is_empty() { continue; }
-            if !vstr(row, "audioKind").is_empty() { continue; }
-            if row.get("supportsAudio").and_then(Value::as_bool) == Some(true) { continue; }
-            let api = vstr(row, "api");
-            if api.to_ascii_lowercase().contains("embedding") { continue; }
-            if api.eq_ignore_ascii_case("systemone") { continue; }
-            by_conn.entry(conn).or_default().push(model);
-        }
-        crate::grouping::grouped_catalog_rows(config, &by_conn)
-            .into_iter()
-            .filter(|r| {
-                r.get("groupMembers").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0) >= 2
-            })
-            .map(|r| vstr(&r, "model"))
-            .filter(|m| !m.is_empty())
-            .collect()
+    // Repair pickers use the same grouped-plus-ungrouped catalog
+    // source as the Agents/Decisions pickers, over text-chat rows
+    // filtered only by reasoning-"none" support (overridden by the
+    // profile's allowThinkingOnly). Saved per-provider refs render
+    // as their bare grouped key (unfiltered map, so a saved
+    // thinking-only row still displays grouped; dispatch gates it).
+    let repair_allow_thinking_only = crate::repair::parse_profile(config).allow_thinking_only;
+    let repair_picker_refs: Vec<String> = repair_picker_rows(config, &raw_cat, repair_allow_thinking_only)
+        .iter()
+        .map(|r| vstr(r, "ref"))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let grouped_key_by_member = grouped_member_key_map(&repair_picker_rows(config, &raw_cat, true));
+    let grouped_repair_ref = |r: &str| -> String {
+        let base = r.trim().split('#').next().unwrap_or(r.trim());
+        grouped_key_by_member.get(base).cloned().unwrap_or_else(|| r.trim().to_string())
     };
     let repair_options = |own_refs: &[String]| -> Vec<JudgePickOptionView> {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -16475,33 +16775,68 @@ async fn build_routers_audio(
             if r.is_empty() || !seen.insert(r.clone()) { return; }
             out.push(JudgePickOptionView { value: r.clone(), label: r, selected: false, provider: String::new(), zdr_private: false });
         };
-        for row in &raw_cat {
-            let conn = vstr(row, "conn");
-            let model = vstr(row, "model");
-            if conn.is_empty() || model.is_empty() { continue; }
-            if !vstr(row, "audioKind").is_empty() { continue; }
-            if row.get("supportsAudio").and_then(Value::as_bool) == Some(true) { continue; }
-            if vstr(row, "api").to_ascii_lowercase().contains("embedding") { continue; }
-            push(format!("{conn}/{model}"), &mut out);
-        }
-        for k in &grouped_bare_keys { push(k.clone(), &mut out); }
-        for r in own_refs { push(r.clone(), &mut out); }
+        for k in &repair_picker_refs { push(k.clone(), &mut out); }
+        for r in own_refs { push(grouped_repair_ref(r), &mut out); }
         out
     };
-    let make_card = |prefix: &str, mode: &str, title: &str, refs: &[String], options: Vec<JudgePickOptionView>| -> AudioChainCardView {
-        let n = refs.len();
-        let rows: Vec<AudioChainRowView> = refs
+    // Display groups over the saved refs: one (label, members) per row.
+    // Repair groups saved per-provider refs under their bare grouped
+    // key; other modes keep one row per ref. The hidden chain always
+    // carries the ORIGINAL refs (C1: grouped rows are display labels
+    // only — an untouched save must not collapse curated order or
+    // re-include deliberately excluded members).
+    let singleton_groups = |refs: &[String]| -> Vec<(String, Vec<String>)> {
+        refs.iter().map(|r| (r.clone(), vec![r.clone()])).collect()
+    };
+    let grouped_groups = |refs: &[String]| -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for r in refs {
+            let g = grouped_repair_ref(r);
+            if g.is_empty() {
+                continue;
+            }
+            if let Some(existing) = out.iter_mut().find(|(label, _)| label == &g) {
+                existing.1.push(r.clone());
+            } else {
+                out.push((g, vec![r.clone()]));
+            }
+        }
+        out
+    };
+    let group_json_of = |members: &[String]| -> String {
+        serde_json::to_string(&Value::Array(
+            members.iter().map(|r| Value::String(r.clone())).collect(),
+        ))
+        .unwrap_or_else(|_| "[]".to_string())
+    };
+    let make_card = |prefix: &str, mode: &str, title: &str, refs: &[String], groups: &[(String, Vec<String>)], options: Vec<JudgePickOptionView>| -> AudioChainCardView {
+        let n = groups.len();
+        let rows: Vec<AudioChainRowView> = groups
             .iter()
             .enumerate()
-            .map(|(i, r)| {
-                let conn = r.split_once('/').map(|(c, _)| c).unwrap_or("");
+            .map(|(i, (label, members))| {
+                let conn = label.split_once('/').map(|(c, _)| c).unwrap_or("");
+                // shortcut: plain voice-id text input (no /v1/voices fetch); upgrade to a cached dropdown if voice listing is added.
+                let voice_supported =
+                    mode == "speech" && !conn.is_empty() && eleven_conns.iter().any(|c| c == conn);
                 AudioChainRowView {
-                    ref_str: r.clone(),
-                    label: r.clone(),
+                    ref_str: label.clone(),
+                    label: label.clone(),
+                    group_json: group_json_of(members),
                     // Bare grouped keys have no single connection to miss.
                     unavailable: !conn.is_empty() && !conns.contains(conn),
                     up_disabled: i == 0,
                     down_disabled: i + 1 >= n,
+                    voice_supported,
+                    voice_value: if voice_supported {
+                        saved_voices
+                            .get(label)
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                 }
             })
             .collect();
@@ -16521,6 +16856,11 @@ async fn build_routers_audio(
             status_id: format!("{prefix}-status"),
             options,
             rows,
+            voice_conns: if mode == "speech" {
+                eleven_conns.join(",")
+            } else {
+                String::new()
+            },
             chain_json,
             empty: refs.is_empty(),
             config_revision: gui_config_revision(config),
@@ -16540,12 +16880,19 @@ async fn build_routers_audio(
     };
     let make_named_card = |key: &str, mode: &str, refs: &[String]| -> AudioChainCardView {
         let prefix = format!("{}-{}-audio", mode, key.replace('-', "_"));
+        // Named repair chains render saved refs grouped, like tiers;
+        // the hidden chain keeps the original refs (C1).
+        let groups = if mode == "repair" {
+            grouped_groups(refs)
+        } else {
+            singleton_groups(refs)
+        };
         let options = if mode == "repair" {
             repair_options(refs)
         } else {
             audio_kind_options(mode, refs)
         };
-        let mut card = make_card(&prefix, mode, key, refs, options);
+        let mut card = make_card(&prefix, mode, key, refs, &groups, options);
         card.router_key = key.to_string();
         card
     };
@@ -16579,9 +16926,11 @@ async fn build_routers_audio(
         }
         out
     };
-    let transcription_card = make_card("transcription-audio", "transcription", "Transcription", &transcription_refs, audio_kind_options("transcription", &transcription_refs));
-    let speech_card = make_card("speech-audio", "speech", "Speech", &speech_refs, audio_kind_options("speech", &speech_refs));
+    let transcription_card = make_card("transcription-audio", "transcription", "Transcription", &transcription_refs, &singleton_groups(&transcription_refs), audio_kind_options("transcription", &transcription_refs));
+    let speech_card = make_card("speech-audio", "speech", "Speech", &speech_refs, &singleton_groups(&speech_refs), audio_kind_options("speech", &speech_refs));
     // Transcription-repair tiers (profile-derived view).
+    let quality_store = backend.repair_quality_store();
+    let quality_runtime = backend.repair_proxy_runtime();
     let repair_profile = crate::repair::parse_profile(config);
     let repair_tiers: Vec<RepairTierView> = repair_profile
         .tiers
@@ -16595,21 +16944,32 @@ async fn build_routers_audio(
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                 .collect::<String>();
             let prefix = format!("repair-tier-{slug}-{idx}");
-            let n = tier.models.len();
-            let rows: Vec<RepairModelRowView> = tier
-                .models
+            // Saved refs render grouped (same form as Agents tier
+            // cells); two members of one group collapse to one
+            // display row. The hidden chain keeps the ORIGINAL
+            // curated refs (C1) — dispatch expands bare keys, and
+            // saved per-provider refs dispatch as saved.
+            let groups = grouped_groups(&tier.models);
+            let n = groups.len();
+            let rows: Vec<RepairModelRowView> = groups
                 .iter()
                 .enumerate()
-                .map(|(i, r)| {
-                    let conn = r.split_once('/').map(|(c, _)| c).unwrap_or("");
+                .map(|(i, (label, members))| {
+                    let conn = label.split_once('/').map(|(c, _)| c).unwrap_or("");
                     RepairModelRowView {
-                        ref_str: r.clone(),
-                        label: r.clone(),
+                        ref_str: label.clone(),
+                        label: label.clone(),
+                        group_json: group_json_of(members),
                         // Bare grouped keys have no single connection to miss.
                         unavailable: !conn.is_empty() && !conns.contains(conn),
                         up_disabled: i == 0,
                         down_disabled: i + 1 >= n,
-                        quality_label: crate::repair::stats_label(r),
+                        quality_label: match (&quality_store, &quality_runtime) {
+                            (Some(store), Some(rt)) => crate::repair::repair_quality_label(
+                                config, rt, Some(store), label,
+                            ),
+                            _ => crate::repair::stats_label(label),
+                        },
                     }
                 })
                 .collect();
@@ -16646,14 +17006,14 @@ async fn build_routers_audio(
         router_new_transcription: RouterNewView {
             action: "/gui/routers/router-new".to_string(),
             kind: "transcription".to_string(),
-            label: "Add transcription router".to_string(),
+            label: "Transcription".to_string(),
             placeholder: "Name for new transcription router".to_string(),
             config_revision: rev.clone(),
         },
         router_new_speech: RouterNewView {
             action: "/gui/routers/router-new".to_string(),
             kind: "speech".to_string(),
-            label: "Add speech router".to_string(),
+            label: "Speech".to_string(),
             placeholder: "Name for new speech router".to_string(),
             config_revision: rev.clone(),
         },
@@ -16668,7 +17028,7 @@ async fn build_routers_audio(
         router_new_repair: RouterNewView {
             action: "/gui/routers/router-new".to_string(),
             kind: "repair".to_string(),
-            label: "Add repair router".to_string(),
+            label: "Repair".to_string(),
             placeholder: "Name for new repair router".to_string(),
             config_revision: rev.clone(),
         },
@@ -16966,6 +17326,7 @@ async fn build_routers_decisions(
                         }),
                         providers.iter().any(|p| vstr(p, "type") == "opencode-zen" || vstr(p, "id") == "opencode-zen"),
                     ),
+                    &status,
                 ),
                 judge_fallback_add_options(
                     &data.rows,
@@ -17061,9 +17422,13 @@ async fn build_routers_decisions(
                     AudioChainRowView {
                         ref_str: r.clone(),
                         label: r.clone(),
+                        group_json: serde_json::to_string(&Value::Array(vec![Value::String(r.clone())]))
+                            .unwrap_or_else(|_| "[]".to_string()),
                         unavailable: !conn.is_empty() && !conn_names.contains_key(conn),
                         up_disabled: i == 0,
                         down_disabled: i + 1 >= n,
+                        voice_supported: false,
+                        voice_value: String::new(),
                     }
                 })
                 .collect();
@@ -19144,6 +19509,58 @@ mod lane_us_tests {
         assert!(tpl.contains("p.plan_window") && tpl.contains("p.plan_used"), "by-provider row renders plan window + used");
         assert!(tpl.contains("s.plan_window"), "subscriptions row renders plan window");
     }
+
+    #[test]
+    fn savings_sidecar_local_classification_and_claude_labels() {
+        // Issues 5-7: Claude sidecar rows are subscription-backed (not
+        // pay-per-use), local/self-hosted rows are labelled as local
+        // (no API cost), and Claude model labels carry the provider
+        // family + model id without inventing a version.
+        let config = json!({"duskrouter": {"connections": {
+            "claude-sidecar": {"type": "anthropic", "name": "Claude (sidecar)", "baseUrl": "http://claude-sidecar:4142", "claudeSidecar": true},
+            "swift-(local)": {"type": "custom", "name": "Swift (local)", "baseUrl": "http://192.168.1.10:8090/v1"}
+        }}});
+        let summary = json!({
+            "by_provider": [
+                {"key": "claude-sidecar", "requests": 4, "list_usd": null, "list_known": 0, "actual_usd": null, "actual_known": 0},
+                {"key": "swift-(local)", "requests": 9, "list_usd": null, "list_known": 0, "actual_usd": null, "actual_known": 0}
+            ],
+            "subscriptions": [
+                {"conn": "claude-sidecar", "conns": ["claude-sidecar"], "plan": "claude", "monthly_price_usd": null, "period_usd": null, "estimated": true, "utilization": null}
+            ],
+            "by_model": [
+                {"key": "claude-sidecar/sonnet", "requests": 4, "tokens_in": 10, "tokens_out": 5, "list_usd": null, "baseline_usd": null},
+                {"key": "claude-bridge/claude-haiku-5-5", "requests": 1, "tokens_in": 10, "tokens_out": 5, "list_usd": null, "baseline_usd": null}
+            ]
+        });
+        let calc = savings_calc_from_summary(&summary, "7d", "api", &config);
+        let sidecar = calc.sub_by_conn.iter().find(|r| r.0 == "claude-sidecar").expect("sidecar row");
+        assert_ne!(sidecar.1, "Pay per use", "Claude sidecar is subscription-backed, not pay-per-use: {:?}", sidecar);
+        let swift = calc.sub_by_conn.iter().find(|r| r.0 == "swift-(local)").expect("local row");
+        assert_eq!(swift.1, "Local / self-hosted (no API cost)", "local is local/self-hosted, not pay-as-you-go");
+        assert!(!calc.sub_excluded_conns.iter().any(|c| c == "swift-(local)"), "local row is classified, not unknown-excluded");
+        assert!(calc.sub_excluded_conns.iter().any(|c| c == "claude-sidecar"), "unknown-price sidecar is named excluded: {:?}", calc.sub_excluded_conns);
+        // Model labels: Claude family + model id; version only when the
+        // id carries one (sidecar aliases sonnet/opus/haiku do not).
+        assert_eq!(provider_display_name("claude-sidecar", "", "anthropic"), "Claude (sidecar)");
+        assert_eq!(model_display_label("claude-sidecar/sonnet"), "Claude (sidecar) \u{00b7} sonnet");
+        assert_eq!(model_display_label("claude-sidecar/opus"), "Claude (sidecar) \u{00b7} opus");
+        assert!(!model_display_label("claude-sidecar/sonnet").contains("4.5"), "no invented version");
+        assert_eq!(model_display_label("claude-bridge/claude-haiku-5-5"), "Claude \u{00b7} claude-haiku-5-5");
+        let labels = claude_model_label_map(&summary);
+        assert_eq!(labels.get("sonnet").map(String::as_str), Some("Claude (sidecar) \u{00b7} sonnet"));
+        assert_eq!(labels.get("claude-haiku-5-5").map(String::as_str), Some("Claude \u{00b7} claude-haiku-5-5"));
+        assert_eq!(savings_plan_label("claude"), "Claude plan");
+        // Provider card/plan wiring: the sidecar offers the Claude plan select.
+        assert!(provider_is_claude_sub("anthropic", "claude-sidecar"), "sidecar is a Claude subscription");
+        assert!(plan_options_for_kind("anthropic", "claude-sidecar", "").iter().any(|o| o.value == "claude-pro"), "Claude plan options offered");
+        let cards = build_provider_cards(
+            &[json!({"id": "claude-sidecar", "name": "Claude (sidecar)", "type": "anthropic", "claudeSidecar": true})],
+            &BTreeMap::new(),
+            None,
+        );
+        assert!(cards[0].is_claude_sub, "sidecar card exposes Claude plan wiring");
+    }
 }
 
 async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
@@ -19256,10 +19673,11 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
     };
     let actual_map: std::collections::HashMap<String, (Option<f64>, Option<f64>, Option<f64>, bool, bool)> =
         calc.actual_by_model.iter().map(|(m, a, b, s, e, p)| (m.clone(), (*a, *b, *s, *e, *p))).collect();
+    let claude_model_labels = claude_model_label_map(&summary);
     let by_model = calc.by_model.iter().map(|(m, n, ti, tout, c, b, s, list_partial)| {
         let (ac, bac, sac, a_est, actual_partial) = actual_map.get(m).copied().unwrap_or((None, None, None, false, false));
         SavingsModelView {
-        model: model_display_label(m),
+        model: claude_model_labels.get(m).cloned().unwrap_or_else(|| model_display_label(m)),
         requests: n.to_string(),
         tokens_in: ti.to_string(),
         tokens_out: tout.to_string(),
@@ -19404,7 +19822,7 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
             actual_est_mark: est_mark,
             last_used_label: est_label_ms(*last_ms),
             last_used_sort: last_ms.map(|v| v.to_string()).unwrap_or_default(),
-            plan: if plan.trim().is_empty() { "Pay per use".to_string() } else { plan.clone() },
+            plan: savings_plan_label(plan),
             value: value.map(|v| format!("{v:.1}x")).unwrap_or_else(|| "—".to_string()),
             est_mark,
             not_counted,
@@ -19478,7 +19896,7 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
                     let meter = meter_view_for(&conn0, derived);
                     SubscriptionView {
                     provider: conn_names_sub.get(&vstr(r, "conn")).cloned().unwrap_or_else(|| provider_display_name(&vstr(r, "conn"), "", &vstr(r, "conn"))),
-                    plan: vstr(r, "plan"),
+                    plan: savings_plan_label(&vstr(r, "plan")),
                     monthly_price: money2_opt(r.get("monthly_price_usd").and_then(Value::as_f64).filter(|x| x.is_finite())),
                     period_cost: money2_opt(r.get("period_usd").and_then(Value::as_f64).filter(|x| x.is_finite())),
                     est_mark: r.get("estimated").and_then(Value::as_bool).unwrap_or(false)
@@ -19502,8 +19920,9 @@ async fn savings_get(backend: State<Shared>, req: Request<Body>) -> Response {
         .iter()
         .map(|q| {
             let quality_label = quality_scored_label(q, true);
+            let q_model_raw = q.model.as_deref().unwrap_or("");
             SavingsModelView {
-                model: model_display_label(q.model.as_deref().unwrap_or("")),
+                model: claude_model_labels.get(q_model_raw).cloned().unwrap_or_else(|| model_display_label(q_model_raw)),
                 requests: q.n_requests.to_string(),
                 tokens_in: q.n_tasks.to_string(),
                 tokens_out: quality_label,
@@ -23417,13 +23836,14 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert_eq!(named_seg.matches("<details").count(), 3, "three add-router disclosures");
         assert_eq!(named_seg.matches("name=\"name\"").count(), 3, "three name fields, all inside disclosures");
         for (label, placeholder) in [
-            ("Add transcription router", "Name for new transcription router"),
-            ("Add speech router", "Name for new speech router"),
-            ("Add repair router", "Name for new repair router"),
+            ("Transcription", "Name for new transcription router"),
+            ("Speech", "Name for new speech router"),
+            ("Repair", "Name for new repair router"),
         ] {
             assert!(named_seg.contains(&format!("<summary class=\"btn-secondary\">{label}</summary>")), "summary button for {label}");
             assert!(named_seg.contains(&format!("placeholder=\"{placeholder}\"")), "placeholder for {label}");
         }
+        assert!(named_seg.contains("<h2>Add a new router</h2>"), "section renamed to Add a new router");
         assert_eq!(named_seg.matches(">Add router</button>").count(), 3, "three confirm buttons");
         for id in ["router-new-audio-transcription-form", "router-new-audio-speech-form", "router-new-audio-repair-form"] {
             assert!(named_seg.contains(&format!("id=\"{id}\"")), "form id kept: {id}");
@@ -23480,6 +23900,149 @@ async fn decision_tab_renders_active_judge_and_questions() {
         let body = resp.text().await.unwrap();
         assert!(body.contains("name=\"transcription_name\" type=\"text\" value=\"\" placeholder=\"whisper\""), "input blank with default as placeholder: {}", body.get(body.find("transcription_name").unwrap_or(0)..).map(|s| &s[..s.len().min(200)]).unwrap_or(""));
         assert!(body.contains("Call this chain <code>whisper</code>"), "effective callable name still shown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_picker_uses_grouped_models_filtered_by_reasoning_none() {
+        // Repair tier picker/rows must be the grouped models the other
+        // routers use (grouped catalog + ungrouped providers), filtered
+        // only by reasoning-"none" support unless allowThinkingOnly.
+        let mut fake = audio_fake_with_chains();
+        {
+            let arc = std::sync::Arc::get_mut(&mut fake).expect("fresh fake");
+            arc.catalog_rows.extend([
+                json!({"conn": "goa1", "model": "thinker-1", "eligible": true, "supportsAudio": false, "api": "chat-completions", "supportsReasoning": true, "effortVariants": ["low", "high"]}),
+                json!({"conn": "goa2", "model": "thinker-1", "eligible": true, "supportsAudio": false, "api": "chat-completions", "supportsReasoning": true, "effortVariants": ["low", "high"]}),
+                json!({"conn": "goa1", "model": "none-model", "eligible": true, "supportsAudio": false, "api": "chat-completions", "supportsReasoning": true, "effortVariants": ["none", "low"]}),
+                json!({"conn": "goa2", "model": "none-model", "eligible": true, "supportsAudio": false, "api": "chat-completions", "supportsReasoning": true, "effortVariants": ["none", "low"]}),
+            ]);
+        }
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["repair"] = json!({
+                "tiers": [
+                    {"name": "simple", "models": ["goa1/glm-5.3-flash"]},
+                    {"name": "complex", "models": []}
+                ],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            });
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+        // Grouped, not per-provider individuals.
+        assert!(body.contains("value=\"glm-5.3-flash\""), "bare grouped glm offered");
+        assert!(!body.contains("value=\"goa1/glm-5.3-flash\""), "individual grouped member goa1 not offered");
+        assert!(!body.contains("value=\"goa2/glm-5.3-flash\""), "individual grouped member goa2 not offered");
+        // Reasoning-"none" is the only filter.
+        assert!(body.contains("value=\"none-model\""), "none-capable grouped offered");
+        assert!(!body.contains("value=\"thinker-1\""), "thinking-only grouped filtered out");
+        assert!(!body.contains("value=\"goa1/thinker-1\""), "thinking-only individual filtered out");
+        // Ungrouped provider keeps its conn/model form.
+        assert!(body.contains("value=\"openrouter/openai/plain-chat\""), "ungrouped plain-chat offered");
+        // Saved conn/model tier row renders as its grouped key; the
+        // per-row quality-test form follows the listed row.
+        assert!(body.contains("data-audio-ref=\"glm-5.3-flash\""), "saved row renders as grouped key");
+        assert!(!body.contains("data-audio-ref=\"goa1/glm-5.3-flash\""), "row is not per-provider");
+        assert_eq!(body.matches("class=\"repair-quality-form\"").count(), 1, "one quality form for the one listed row");
+        // allowThinkingOnly=true overrides the reasoning-"none" filter.
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["repair"]["allowThinkingOnly"] = json!(true);
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let resp2 = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp2.status().as_u16(), 200, "audio tab renders (thinking allowed)");
+        let body2 = resp2.text().await.unwrap();
+        assert!(body2.contains("value=\"thinker-1\""), "thinking-only grouped offered when allowed");
+        assert!(!body2.contains("value=\"goa1/thinker-1\""), "thinking-only still grouped, not individual");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_tier_untouched_save_roundtrips_curated_refs() {
+        // C1: a saved tier's per-provider refs are curated (order +
+        // deliberate exclusions). The grouped row is a display label
+        // only; the hidden chain must carry the ORIGINAL refs so an
+        // untouched save posts them back verbatim.
+        let mut fake = audio_fake_with_chains();
+        {
+            let arc = std::sync::Arc::get_mut(&mut fake).expect("fresh fake");
+            arc.catalog_rows.push(
+                json!({"conn": "goa3", "model": "glm-5.3-flash", "eligible": true, "supportsAudio": false, "api": "chat-completions"}),
+            );
+        }
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["connections"]["goa1"] = json!({"type": "custom"});
+            cfg["duskrouter"]["connections"]["goa2"] = json!({"type": "custom"});
+            cfg["duskrouter"]["connections"]["goa3"] = json!({"type": "custom"});
+            cfg["duskrouter"]["repair"] = json!({
+                "tiers": [
+                    {"name": "simple", "models": ["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"]},
+                    {"name": "complex", "models": []}
+                ],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            });
+            cfg["duskrouter"]["routers"] = json!({
+                "fixup": {"kind": "repair", "chain": ["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"]}
+            });
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+        // Display: ONE grouped row for the two curated members...
+        assert_eq!(body.matches("data-audio-ref=\"glm-5.3-flash\"").count(), 2, "tier + named repair each render one grouped row: {}", body.matches("data-audio-ref=").count());
+        // ...carrying its full member group for JS move/remove mapping.
+        // (Tera escapes `"` as `&#34;` in attributes; browsers decode
+        // the entity, so JS reads the JSON back verbatim.)
+        assert!(body.contains("data-audio-group='[&#34;goa2/glm-5.3-flash&#34;,&#34;goa1/glm-5.3-flash&#34;]'"), "row carries curated member group in saved order");
+        // Hidden chain state: ORIGINAL refs, order and exclusion intact
+        // (goa3 not re-included, members not collapsed to the bare key).
+        assert!(body.contains("value='[&#34;goa2/glm-5.3-flash&#34;,&#34;goa1/glm-5.3-flash&#34;]'"), "hidden chain keeps curated refs verbatim");
+        // Untouched save round-trip: posting the hidden chain back
+        // persists the identical curated list.
+        let chain = url_encode(r#"["goa2/glm-5.3-flash","goa1/glm-5.3-flash"]"#);
+        let r = client
+            .post(format!("{base}/gui/routers/repair"))
+            .header("x-autosave", "1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("_csrf=&repair_action=save_tier&repair_tier_name=simple&audio_mode=repair&audio_chain={chain}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "tier save succeeds: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("tier save persisted");
+        assert_eq!(
+            saved.pointer("/duskrouter/repair/tiers/0/models"),
+            Some(&json!(["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"])),
+            "untouched save preserves curated order/exclusions: {saved}"
+        );
+    }
+
+    #[test]
+    fn catalog_row_view_carries_caps_thinking_only() {
+        // I4: caps thinkingOnly=true (with a "none" effort variant) must
+        // reach the GUI row, or the picker offers a model dispatch gates.
+        let row = crate::store::CatalogRow {
+            conn: "cloud".to_string(),
+            model: "caps-thinker".to_string(),
+            supports_reasoning: Some(true),
+            caps_extra_json: Some(r#"{"api":"chat-completions","thinkingOnly":true,"effortVariants":["none","low"]}"#.to_string()),
+            ..Default::default()
+        };
+        let v = catalog_row_view(&row);
+        assert_eq!(v.get("thinkingOnly"), Some(&Value::Bool(true)), "caps thinkingOnly carried into GUI row: {v}");
+        assert!(crate::repair::catalog_row_is_thinking_only(&v), "row reads thinking-only");
+        assert!(repair_chat_rows(&[v], false).is_empty(), "picker drops caps-thinkingOnly row");
+        assert_eq!(repair_chat_rows(&[catalog_row_view(&row)], true).len(), 1, "allowThinkingOnly overrides");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -23779,6 +24342,131 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert!(fake.saved.lock().unwrap().is_none(), "nothing written on stale revision");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speech_card_voice_input_renders_prefills_and_saves_default_voice() {
+        let fake = audio_fake_with_chains();
+        {
+            let mut cfg = fake.config.lock().unwrap().clone();
+            cfg["duskrouter"]["connections"]["openai"] = json!({"type": "openai", "name": "openai"});
+            cfg["duskrouter"]["audio"]["speech"] =
+                json!(["elevenlabs/eleven_v4_turbo", "openai/tts-1"]);
+            cfg["duskrouter"]["audio"]["speechVoices"] = json!({
+                "elevenlabs/eleven_v4_turbo": "savedVoice01",
+                "elevenlabs/other-model": "keepVoice02"
+            });
+            cfg["duskrouter"]["routers"] = json!({
+                "voice-clone": {"kind": "speech", "chain": ["elevenlabs/eleven_v4_turbo"]}
+            });
+            *fake.config.lock().unwrap() = cfg;
+        }
+        let base = spawn_decision_fake(fake.clone()).await;
+        let client = test_client();
+        let resp = client.get(format!("{base}/gui/routers?tab=audio")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "audio tab renders");
+        let body = resp.text().await.unwrap();
+        let t_start = body.find("id=\"transcription-audio-card\"").expect("transcription card");
+        let s_start = body.find("id=\"speech-audio-card\"").expect("speech card");
+        let r_start = body.find("id=\"repair-audio-card\"").expect("repair card");
+        let transcription_seg = &body[t_start..s_start];
+        let speech_seg = &body[s_start..r_start];
+        assert!(!transcription_seg.contains("speech_voice:"), "transcription rows never render voice inputs");
+        assert!(speech_seg.contains("data-voice-conns=\"elevenlabs\""), "speech form lists elevenlabs voice connections");
+        assert!(
+            speech_seg.contains("name=\"speech_voice:elevenlabs/eleven_v4_turbo\""),
+            "elevenlabs speech row renders a voice input"
+        );
+        assert!(speech_seg.contains("value=\"savedVoice01\""), "saved default voice prefilled");
+        assert!(
+            !speech_seg.contains("name=\"speech_voice:openai/tts-1\""),
+            "non-elevenlabs speech row gets no voice input"
+        );
+        let named_start = body.find("id=\"speech-voice_clone-audio-card\"").expect("named speech card");
+        let named_seg = &body[named_start..];
+        assert!(
+            named_seg.contains("name=\"speech_voice:elevenlabs/eleven_v4_turbo\""),
+            "named speech card reuses the voice input"
+        );
+
+        let sync_config = |fake: &std::sync::Arc<DecisionFakeBackend>| {
+            if let Some(saved) = fake.saved.lock().unwrap().clone() {
+                *fake.config.lock().unwrap() = saved;
+            }
+        };
+        let post = |body: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .post(format!("{base}/gui/routers/audio-chains"))
+                    .header("x-autosave", "1")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let chain = url_encode("[\"elevenlabs/eleven_v4_turbo\",\"openai/tts-1\"]");
+        let voice_field = url_encode("speech_voice:elevenlabs/eleven_v4_turbo");
+        let r = post(format!(
+            "_csrf=&audio_mode=speech&audio_chain={chain}&{voice_field}=newVoice-2"
+        ))
+        .await;
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        assert_eq!(status, 200, "voice save ok: {text}");
+        let saved = fake.saved.lock().unwrap().clone().expect("saved speech voice");
+        let voices = &saved["duskrouter"]["audio"]["speechVoices"];
+        assert_eq!(voices["elevenlabs/eleven_v4_turbo"], json!("newVoice-2"), "edited voice saved");
+        assert_eq!(voices["elevenlabs/other-model"], json!("keepVoice02"), "other ref voices untouched");
+        sync_config(&fake);
+        // Blank voice input clears that ref's saved default.
+        let r = post(format!(
+            "_csrf=&audio_mode=speech&audio_chain={chain}&{voice_field}="
+        ))
+        .await;
+        assert_eq!(r.status().as_u16(), 200, "voice clear: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved cleared voice");
+        let voices = &saved["duskrouter"]["audio"]["speechVoices"];
+        assert!(voices.get("elevenlabs/eleven_v4_turbo").is_none(), "cleared voice removed: {voices}");
+        assert_eq!(voices["elevenlabs/other-model"], json!("keepVoice02"), "other ref voices still untouched");
+        sync_config(&fake);
+        // Invalid voice id rejected, nothing written.
+        *fake.saved.lock().unwrap() = None;
+        let r = post(format!(
+            "_csrf=&audio_mode=speech&audio_chain={chain}&{voice_field}=bad/voice"
+        ))
+        .await;
+        assert_eq!(r.status().as_u16(), 422, "invalid voice rejected: {}", r.text().await.unwrap_or_default());
+        assert!(fake.saved.lock().unwrap().is_none(), "nothing written on invalid voice");
+        // Named speech card saves its chain and the row's voice.
+        let router = fake.config.lock().unwrap().clone();
+        {
+            let mut c = router;
+            c["duskrouter"]["audio"]["speechVoices"] = json!({
+                "elevenlabs/other-model": "keepVoice02"
+            });
+            *fake.config.lock().unwrap() = c;
+        }
+        let named_chain = url_encode("[\"elevenlabs/eleven_v4_turbo\"]");
+        let r = post(format!(
+            "_csrf=&audio_mode=speech&audio_router=voice-clone&audio_chain={named_chain}&{voice_field}=cloneVoice-3"
+        ))
+        .await;
+        assert_eq!(r.status().as_u16(), 200, "named speech voice save: {}", r.text().await.unwrap_or_default());
+        let saved = fake.saved.lock().unwrap().clone().expect("saved named speech voice");
+        assert_eq!(
+            saved.pointer("/duskrouter/routers/voice-clone/chain").cloned(),
+            Some(json!(["elevenlabs/eleven_v4_turbo"])),
+            "named chain saved"
+        );
+        assert_eq!(
+            saved["duskrouter"]["audio"]["speechVoices"]["elevenlabs/eleven_v4_turbo"],
+            json!("cloneVoice-3"),
+            "named speech row voice saved"
+        );
+    }
+
     // --- Slice N2: named decision/audio routers GUI ---
     #[tokio::test]
     async fn named_router_new_and_set_judge_flow() {
@@ -23940,8 +24628,8 @@ async fn decision_tab_renders_active_judge_and_questions() {
         assert!(body.contains("id=\"router-new-audio-speech-form\""), "speech add-router form id present (distinct)");
         assert!(body.contains("name=\"kind\" value=\"transcription\""), "transcription kind field present");
         assert!(body.contains("name=\"kind\" value=\"speech\""), "speech kind field present");
-        assert!(body.contains("Add transcription router"), "transcription label present");
-        assert!(body.contains("Add speech router"), "speech label present");
+        assert!(body.contains("<summary class=\"btn-secondary\">Transcription</summary>"), "transcription label present");
+        assert!(body.contains("<summary class=\"btn-secondary\">Speech</summary>"), "speech label present");
         let r = client
             .post(format!("{base}/gui/routers/router-new"))
             .header("x-autosave", "1")
@@ -24287,6 +24975,36 @@ async fn decision_tab_renders_active_judge_and_questions() {
             assert!(t.contains("nothing was saved"), "case {i} message says nothing saved: {t}");
             assert!(fake.saved.lock().unwrap().is_none(), "case {i}: config unchanged (no save)");
         }
+    }
+
+    #[test]
+    fn judge_fallback_row_status_resting_in_use() {
+        use crate::config_store::JevFallback;
+        let rest_key = crate::rest::target_rest_key("http://127.0.0.1:9/fb-row-test", "org/rested-test");
+        crate::rest::JEV_REST.clear(&rest_key);
+        crate::rest::JEV_REST.mark_reason(&rest_key, "server");
+        let saved = vec![
+            JevFallback { provider: "openrouter".into(), model: "org/inuse-model".into(), name: String::new(), reasoning: String::new() },
+            JevFallback { provider: "openrouter".into(), model: "org/rested-test".into(), name: String::new(), reasoning: String::new() },
+            JevFallback { provider: "opencode-zen".into(), model: "zen/free-model:free".into(), name: String::new(), reasoning: String::new() },
+            JevFallback { provider: "openrouter".into(), model: "org/zero-priced".into(), name: String::new(), reasoning: String::new() },
+            JevFallback { provider: "local-judge".into(), model: "local-1".into(), name: String::new(), reasoning: String::new() },
+        ];
+        let status = json!({
+            "failedOver": true,
+            "servingProvider": "openrouter",
+            "servingModel": "org/inuse-model",
+        });
+        let rows = judge_fallback_rows(&saved, &["openrouter", "opencode-zen"], &status);
+        crate::rest::JEV_REST.clear(&rest_key);
+        assert_eq!(rows[0].status_text, "in use", "serving row reads in use");
+        assert!(!rows[0].resting);
+        assert!(rows[1].resting, "rested row flagged resting: {:#?}", rows[1].status_text);
+        assert!(rows[1].status_text.starts_with("resting \u{2014} server \u{00b7} ~"), "resting text carries reason+secs: {}", rows[1].status_text);
+        assert!(rows[1].status_text.ends_with("s left"), "resting text ends with countdown: {}", rows[1].status_text);
+        assert_eq!(rows[2].status_text, "available");
+        assert_eq!(rows[3].status_text, "available");
+        assert!(rows[4].unavailable && rows[4].status_text.is_empty(), "unavailable row keeps empty status");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -25380,6 +26098,30 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
             .await
             .unwrap();
         assert!(!resp.headers().contains_key("strict-transport-security"), "plain LAN HTTP must not carry HSTS");
+    }
+
+    #[test]
+    fn login_template_hides_dead_form_when_auth_disabled() {
+        // R7: with no auth service the guidance page must not offer the
+        // dead sign-in form or the setup-wizard link (both can only
+        // fail auth_not_configured); Models stays reachable.
+        let render = |auth_enabled: bool| {
+            LoginTemplate {
+                shell: build_shell("login", "Sign in", "", &json!({}), "http://127.0.0.1:4141", auth_enabled, false, "", false, json!({})),
+                error: NO_AUTH_GUIDANCE.to_string(),
+                next: "/gui/home".to_string(),
+                show_bootstrap: false,
+            }
+            .render()
+            .unwrap()
+        };
+        let off = render(false);
+        assert!(!off.contains("id=\"login-form\""), "dead sign-in form hidden when !auth_enabled: {off}");
+        assert!(!off.contains("Open the setup wizard"), "wizard link hidden when !auth_enabled: {off}");
+        assert!(off.contains("/gui/models"), "Models link kept when !auth_enabled: {off}");
+        let on = render(true);
+        assert!(on.contains("id=\"login-form\""), "sign-in form shown when auth_enabled: {on}");
+        assert!(on.contains("Open the setup wizard"), "wizard link shown when auth_enabled: {on}");
     }
 
     // FIX-B4 follow-up: GUI secrets export must send confirmPassword
@@ -34668,13 +35410,64 @@ fn unclaimed_state() -> (tempfile::TempDir, crate::AppState) {
         assert!(notes[0].contains("http 429"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activity_group_row_totals_sum_all_members() {
+        let (_dir, state) = authed_state();
+        let store = state.auth_service().unwrap().store().clone();
+        let base_ts = (crate::keys::now_ms() / 900_000) * 900_000 - 3_600_000;
+        let members = [
+            (1000i64, 100i64, 0.01f64, 0.001f64),
+            (2000, 200, 0.02, 0.002),
+            (3000, 300, 0.03, 0.003),
+        ];
+        for (i, (prompt, completion, est, actual)) in members.iter().enumerate() {
+            store.record_decision(crate::store::DecisionRow {
+                ts_ms: base_ts + i as i64 * 10_000,
+                request_id: format!("totals-{i}"),
+                router_key: "auto".to_string(),
+                conn: Some("opencode-go".to_string()),
+                model: Some("totals-model".to_string()),
+                tier: Some("SIMPLE".to_string()),
+                cause: Some("route".to_string()),
+                status: "ok".to_string(),
+                key_id: Some("key-g1".to_string()),
+                prompt_tokens: Some(*prompt),
+                completion_tokens: Some(*completion),
+                est_cost: Some(*est),
+                actual_cost: Some(*actual),
+                actual_basis: Some("api".to_string()),
+                attempts_json: "[]".to_string(),
+                ..Default::default()
+            }).unwrap();
+        }
+        store.flush().unwrap();
+        let base = spawn_gui(state).await;
+        let client = test_client();
+        let (sid, _csrf) = login_form(&client, &base).await;
+        let cookie = session_header(&sid, "");
+        let html = client.get(format!("{base}/gui/activity?range=all"))
+            .header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+        assert_eq!(html.matches("<tr class=\"act-row\"").count(), 1, "3 same-bucket members collapse to one group row");
+        assert!(html.contains("\u{d7}3"), "group row carries x3 badge");
+        // Totals over all 3 members: 6600 tokens, list 0.06, actual 0.006, saved 0.054.
+        assert!(html.contains("6.6k tok"), "tokens total is summed across members, not one member's 1.1k");
+        assert!(!html.contains("1.1k tok"), "group row is not a single member's token count");
+        assert!(html.contains(&money_opt(Some(0.06))), "API list total is summed to $0.06");
+        assert!(html.contains(&money_opt(Some(0.006))), "actual cost total is summed to $0.006");
+        assert!(html.contains(&money_opt(Some(0.054))), "saved total is summed to $0.054");
+    }
+
     #[test]
     fn mobile_models_and_dynamic_weighting_layouts_scroll_or_stack() {
         let css = include_str!("../assets/enhance.css");
-        assert!(css.contains(".grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: auto !important"),
-            "models table scrolls inside its wrapper on phones");
-        assert!(css.contains("#grid-models td:first-child code { white-space: nowrap;"),
-            "model names never break mid-word");
+        assert!(css.contains(".grid-wrap[data-grid-scroll].grid-wrap-card { overflow-x: hidden !important;"),
+            "models/activity card wrappers never scroll sideways on phones");
+        assert!(css.contains("table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) { display: flex;"),
+            "models phone rows wrap as labelled cards");
+        assert!(css.contains("table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td.grid-name-cell code { display: inline !important;"),
+            "model names wrap inside the phone card instead of clipping");
+        assert!(css.contains("table#grid-activity.grid-card { display: block !important;"),
+            "activity phone rows wrap as cards");
         assert!(css.contains(".dw-providers { display: flex; flex-direction: column;"),
             "dynamic weighting uses a single-column provider list");
         let dw = include_str!("../templates/dynamic_weighting.html");

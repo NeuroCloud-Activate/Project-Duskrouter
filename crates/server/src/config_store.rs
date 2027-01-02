@@ -3220,6 +3220,33 @@ fn validate_duskrouter_inner(
                     }
                 }
             }
+            // Per-ref default speech voice ids:
+            // `duskrouter.audio.speechVoices` maps a canonical
+            // "<connection>/<model>" ref to an ElevenLabs voice id.
+            if let Some(voices) = audio.get("speechVoices") {
+                if !voices.is_null() {
+                    let Some(map) = voices.as_object() else {
+                        return Err(format!(
+                            "duskrouter.audio.speechVoices: must be object, got {voices}"
+                        ));
+                    };
+                    for (k, v) in map {
+                        if !crate::audio::AudioRef::parse(k)
+                            .is_some_and(|r| r.display() == k.as_str())
+                        {
+                            return Err(format!(
+                                "duskrouter.audio.speechVoices: key {k:?} must be a canonical \"<connection>/<model>\" ref"
+                            ));
+                        }
+                        if !v.as_str().is_some_and(crate::audio::voice_ok) {
+                            return Err(format!(
+                                "duskrouter.audio.speechVoices[{k:?}]: must be a voice id of letters, digits, '-' or '_' (up to {} chars), got {v}",
+                                crate::audio::MAX_VOICE_ID_LEN
+                            ));
+                        }
+                    }
+                }
+            }
             // Optional custom callable names: absent/null is fine;
             // present (even empty) must be valid, so the GUI clears
             // by removing the key. Repair name first so a
@@ -6536,6 +6563,53 @@ mod tests {
         assert!(!valid_repair_callable_name(&cross, "dictation-local"));
         assert!(!valid_repair_callable_name(&base, "x/y"));
         assert!(!valid_repair_callable_name(&base, "auto"));
+    }
+
+    #[test]
+    fn audio_speech_voices_validation() {
+        fn check(voices: Value) -> Result<(), String> {
+            let d = json!({
+                "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                    "audio": {"speech": ["custom-gw/eleven-turbo"],
+                              "speechVoices": voices}}
+            });
+            validate_duskrouter(&build_runtime(&d.to_string()).unwrap())
+        }
+        // Absent/null/empty map and valid ids (letters, digits, '-' and '_') accepted.
+        let absent = json!({
+            "duskrouter": {"jevProvider": "shim", "jevModel": "legacy-judge",
+                "audio": {"speech": ["custom-gw/eleven-turbo"]}}
+        });
+        assert!(validate_duskrouter(&build_runtime(&absent.to_string()).unwrap()).is_ok());
+        assert!(check(Value::Null).is_ok());
+        assert!(check(json!({})).is_ok());
+        let ok_id = "voice_42-Ab";
+        assert!(check(json!({"custom-gw/eleven-turbo": ok_id})).is_ok(), "{:?}", check(json!({"custom-gw/eleven-turbo": ok_id})));
+        let max_id = "a".repeat(64);
+        assert!(check(json!({"custom-gw/eleven-turbo": max_id})).is_ok());
+        // Wrong container shape rejected.
+        for bad in [json!(["voice42"]), json!("voice42"), json!(7)] {
+            let err = check(bad.clone()).expect_err("speechVoices container rejected");
+            assert!(err.contains("speechVoices"), "container field: {err} (bad={bad})");
+        }
+        // Bad key (not a canonical connection/model ref) rejected.
+        for bad_key in ["no-ref", "/model", "conn/", " conn/model", "conn/model "] {
+            let err = check(json!({bad_key: "voice42"})).expect_err("bad speechVoices key rejected");
+            assert!(err.contains("speechVoices"), "key field: {err} (bad={bad_key:?})");
+        }
+        // Bad voice id (non-string, empty/blank, bad chars, over-long) rejected.
+        let too_long = "a".repeat(65);
+        for bad in [
+            json!(7),
+            json!(""),
+            json!("   "),
+            json!("bad/voice"),
+            json!("has space"),
+            json!(too_long),
+        ] {
+            let err = check(json!({"custom-gw/eleven-turbo": bad.clone()})).expect_err("bad voice id rejected");
+            assert!(err.contains("speechVoices"), "value field: {err} (bad={bad})");
+        }
     }
 
     #[test]

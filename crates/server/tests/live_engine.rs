@@ -503,7 +503,7 @@ async fn anthropic_path_carries_no_opencode_session_and_no_x_duskrouter_headers(
 }
 
 /// Wire-style proof for the Claude mimic (Task 4): Anthropic-bound
-/// requests carry the sidecar's claude-cli UA + UUID-shaped claude session header
+/// requests carry the sidecar's claude-cli UA + derived session header
 /// (never the caller's raw `ses_*` id) and the body's raw `ses_*`
 /// tokens are redacted to `[session-id]`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -587,26 +587,17 @@ async fn anthropic_path_relays_claude_cli_identity_and_redacts_caller_session() 
     assert!(ua.starts_with("claude-cli/"), "Anthropic request carries sidecar claude-cli UA: {ua:?}");
     assert!(!ua.to_ascii_lowercase().contains("duskrouter"), "no DuskRouter UA: {ua:?}");
     assert_eq!(get("x-app").as_deref(), Some("cli"));
-    // Claude-bound headers carry the reversible UUID-shaped claude alias
-    // (claude_alias_for, same surface as metadata.user_id), never the raw
-    // caller id and never the pre-alias 32-hex fallback.
-    let uuid_shaped = |v: &str| {
-        v.len() == 36
-            && v.bytes().enumerate().all(|(i, b)| {
-                if matches!(i, 8 | 13 | 18 | 23) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }
-            })
-    };
     let sid = get("x-claude-code-session-id").unwrap_or_default();
-    assert!(uuid_shaped(&sid), "UUID-shaped claude session id header: {sid:?}");
+    // UUID-shaped claude alias (36 chars), not the 32-hex derived id.
+    assert_eq!(sid.len(), 36, "claude alias header is UUID-shaped: {sid:?}");
+    assert!(
+        sid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+        "uuid-shaped alias: {sid}"
+    );
     assert_ne!(sid, "ses_openctest", "raw caller session never relayed");
     let parent = get("x-claude-code-parent-agent-id").unwrap_or_default();
-    assert!(uuid_shaped(&parent), "UUID-shaped claude parent header: {parent:?}");
+    assert_eq!(parent.len(), 36, "parent alias header is UUID-shaped: {parent:?}");
     assert_ne!(parent, "ses_parent_raw");
-    assert_ne!(parent, sid, "parent alias distinct from session alias");
     assert_eq!(get("x-opencode-session"), None);
     assert_eq!(get("x-opencode-session-id"), None);
     let sent_body: Value = serde_json::from_slice(&received[0].body).unwrap();

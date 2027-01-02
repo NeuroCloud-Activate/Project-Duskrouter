@@ -1209,6 +1209,22 @@ pub struct QualityRow {
     pub scorer_version: i64,
 }
 
+/// One persisted repair quality-test result (per ref + config
+/// fingerprint; see `repair::repair_quality_fingerprint`).
+#[derive(Debug, Clone)]
+pub struct RepairQualityRow {
+    pub ref_str: String,
+    pub resolved_ref: String,
+    pub score: i64,
+    pub band: String,
+    pub cases: i64,
+    pub ttft_ms: i64,
+    pub ttlt_ms: i64,
+    pub tested_at_ms: i64,
+    pub fingerprint: String,
+    pub scorer_version: i64,
+}
+
 const QUALITY_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS quality_scores (
   request_id TEXT PRIMARY KEY,
@@ -1226,6 +1242,20 @@ CREATE TABLE IF NOT EXISTS quality_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_quality_session ON quality_scores(session_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_quality_model ON quality_scores(model, tier, ts_ms);
+CREATE TABLE IF NOT EXISTS repair_quality_tests (
+  ref_str TEXT NOT NULL,
+  resolved_ref TEXT NOT NULL,
+  score INTEGER NOT NULL,
+  band TEXT NOT NULL,
+  cases INTEGER NOT NULL,
+  ttft_ms INTEGER NOT NULL,
+  ttlt_ms INTEGER NOT NULL,
+  tested_at_ms INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  scorer_version INTEGER NOT NULL,
+  PRIMARY KEY (ref_str, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_repair_quality_ref ON repair_quality_tests(ref_str, tested_at_ms);
 ";
 
 pub struct QualityStore {
@@ -1365,6 +1395,49 @@ impl QualityStore {
                 out.push(row.map_err(StoreError::from)?);
             }
             Ok(out)
+        })
+    }
+
+    /// Persist one repair quality-test result, replacing any prior
+    /// row for the same `(ref_str, fingerprint)`.
+    pub fn upsert_repair_quality(&self, row: &RepairQualityRow) -> Result<(), StoreError> {
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO repair_quality_tests (ref_str, resolved_ref, score, band, cases, ttft_ms, ttlt_ms, tested_at_ms, fingerprint, scorer_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![row.ref_str, row.resolved_ref, row.score, row.band, row.cases, row.ttft_ms, row.ttlt_ms, row.tested_at_ms, row.fingerprint, row.scorer_version],
+            ).map_err(StoreError::from)?;
+            Ok(())
+        })
+    }
+
+    /// Latest persisted repair quality-test row for `ref_str`
+    /// (by `tested_at_ms`), if any.
+    pub fn latest_repair_quality(
+        &self,
+        ref_str: &str,
+    ) -> Result<Option<RepairQualityRow>, StoreError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ref_str, resolved_ref, score, band, cases, ttft_ms, ttlt_ms, tested_at_ms, fingerprint, scorer_version FROM repair_quality_tests WHERE ref_str=?1 ORDER BY tested_at_ms DESC LIMIT 1",
+            ).map_err(StoreError::from)?;
+            let mut rows = stmt.query_map([ref_str], |r| {
+                Ok(RepairQualityRow {
+                    ref_str: r.get(0)?,
+                    resolved_ref: r.get(1)?,
+                    score: r.get(2)?,
+                    band: r.get(3)?,
+                    cases: r.get(4)?,
+                    ttft_ms: r.get(5)?,
+                    ttlt_ms: r.get(6)?,
+                    tested_at_ms: r.get(7)?,
+                    fingerprint: r.get(8)?,
+                    scorer_version: r.get(9)?,
+                })
+            }).map_err(StoreError::from)?;
+            match rows.next() {
+                Some(r) => Ok(Some(r.map_err(StoreError::from)?)),
+                None => Ok(None),
+            }
         })
     }
 

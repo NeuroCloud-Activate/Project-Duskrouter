@@ -1175,6 +1175,18 @@ impl CatalogService {
             .await
             .map_err(CatalogError::Fetch)?;
         let client = self.pinned_client(&host, &addrs)?;
+        // Sidecar /healthz is unauthenticated: never send saved
+        // credentials (or anthropic-version) to it — a manual refresh
+        // against a sidecar models_url must not leak the provider key.
+        // R6: normalize query/fragment and trailing slash before the
+        // guard — "/healthz?x=1" and "/healthz/" are still the probe.
+        let is_healthz = {
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            path.trim_end_matches('/').ends_with("/healthz")
+        };
+        if is_healthz {
+            candidates.clear();
+        }
         if candidates.is_empty() {
             candidates.push(String::new());
         }
@@ -1190,7 +1202,7 @@ impl CatalogService {
                     _ => req.bearer_auth(key.as_str()),
                 };
             }
-            if matches!(conn.kind, ConnectionKind::ClaudeToken | ConnectionKind::Anthropic) {
+            if !is_healthz && matches!(conn.kind, ConnectionKind::ClaudeToken | ConnectionKind::Anthropic) {
 req = req.header("anthropic-version", "2023-06-01");
 }
 let resp = req.send().await.map_err(|e| CatalogError::Fetch(e.to_string()))?;
@@ -3447,8 +3459,14 @@ fn parse_models_payload_entries(
     for entry in data {
         // ElevenLabs array entries carry `model_id` (OpenAPI
         // ModelResponseModel); listed first so `name` never shadows it.
-        let Some(model) = field(entry, &["model_id", "id", "model", "model_name", "name"])
-            .and_then(Value::as_str)
+        // Flat string entries (claudeSidecar /healthz `models`) are the
+        // model id itself.
+        let Some(model) = entry
+            .as_str()
+            .or_else(|| {
+                field(entry, &["model_id", "id", "model", "model_name", "name"])
+                    .and_then(Value::as_str)
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
@@ -7060,6 +7078,78 @@ reqs[0].headers.get("anthropic-beta").is_none(),
 "non-Anthropic catalog fetch must not send anthropic-beta"
 );
 store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn healthz_refresh_sends_no_auth_or_anthropic_version() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/healthz"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"models":[{"id":"sidecar-model"}]}"#,
+            "application/json",
+        ))
+        .mount(&mock)
+        .await;
+    let mut conn = connection_defaults("anthropic-direct", &ConnectionKind::Anthropic);
+    conn.base_url = mock.uri();
+    conn.models_url = format!("{}/healthz", mock.uri());
+    let keys: HashMap<String, String> =
+        HashMap::from([("anthropic-direct".to_string(), "api-secret-key".to_string())]);
+    let svc = service_with(store.clone(), vec![conn])
+        .with_key_resolver(Arc::new(move |id: &str| keys.get(id).cloned()));
+    let _ = svc.refresh_connection_models("anthropic-direct").await;
+    let reqs = mock.received_requests().await.unwrap();
+    assert!(!reqs.is_empty(), "sidecar refresh must probe /healthz");
+    for r in &reqs {
+        assert!(r.headers.get("authorization").is_none(), "no Authorization to /healthz: {:?}", r.headers);
+        assert!(r.headers.get("x-api-key").is_none(), "no x-api-key to /healthz: {:?}", r.headers);
+        assert!(r.headers.get("anthropic-version").is_none(), "no anthropic-version to /healthz: {:?}", r.headers);
+    }
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn healthz_query_and_trailing_slash_send_no_auth() {
+    // R6: /healthz?x=1 and /healthz/ are still the unauthenticated
+    // sidecar probe — saved credentials must never ride either variant.
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let mock = MockServer::start().await;
+    for p in ["/healthz", "/healthz/"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"models":[{"id":"sidecar-model"}]}"#,
+                "application/json",
+            ))
+            .mount(&mock)
+            .await;
+    }
+    let mut conn_q = connection_defaults("anthropic-direct", &ConnectionKind::Anthropic);
+    conn_q.base_url = mock.uri();
+    conn_q.models_url = format!("{}/healthz?x=1", mock.uri());
+    let mut conn_slash = connection_defaults("anthropic-slash", &ConnectionKind::Anthropic);
+    conn_slash.base_url = mock.uri();
+    conn_slash.models_url = format!("{}/healthz/", mock.uri());
+    let keys: HashMap<String, String> = HashMap::from([
+        ("anthropic-direct".to_string(), "api-secret-key".to_string()),
+        ("anthropic-slash".to_string(), "api-secret-key".to_string()),
+    ]);
+    let svc = service_with(store.clone(), vec![conn_q, conn_slash])
+        .with_key_resolver(Arc::new(move |id: &str| keys.get(id).cloned()));
+    let _ = svc.refresh_connection_models("anthropic-direct").await;
+    let _ = svc.refresh_connection_models("anthropic-slash").await;
+    let reqs = mock.received_requests().await.unwrap();
+    assert!(!reqs.is_empty(), "sidecar refresh must probe /healthz variants");
+    for r in &reqs {
+        assert!(r.headers.get("authorization").is_none(), "no Authorization to /healthz variant: {:?}", r.headers);
+        assert!(r.headers.get("x-api-key").is_none(), "no x-api-key to /healthz variant: {:?}", r.headers);
+        assert!(r.headers.get("anthropic-version").is_none(), "no anthropic-version to /healthz variant: {:?}", r.headers);
+    }
+    store.shutdown().unwrap();
 }
 
 #[tokio::test]

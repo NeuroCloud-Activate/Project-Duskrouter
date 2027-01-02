@@ -2124,11 +2124,15 @@ impl ReqwestUpstreamClient {
             };
             let apply_key = |headers: &mut reqwest::header::HeaderMap, key: &Option<String>| {
                 if conn_cfg.get("claudeSidecar").and_then(Value::as_bool) == Some(true) {
-                    // Claude sidecar 2.1.354 reads x-darkrouter-bridge-secret;
-                    // send both names, never x-api-key or Bearer.
+                    // #18: claude sidecar accepts x-duskrouter-bridge-secret
+                    // only; never send x-api-key or Bearer.
                     headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
                     if let Some(k) = key {
                         if let Ok(v) = HeaderValue::from_str(k) {
+                            // Send both names: sidecar images built before the
+                            // darkrouter->duskrouter rename read x-darkrouter-;
+                            // rebuilt ones read x-duskrouter-. Internal wire
+                            // header, never exposed upstream.
                             headers.insert("x-duskrouter-bridge-secret", v.clone());
                             headers.insert("x-darkrouter-bridge-secret", v);
                         }
@@ -2257,7 +2261,6 @@ impl ReqwestUpstreamClient {
                             retry_headers.remove("x-api-key");
                             retry_headers.remove("x-goog-api-key");
                             retry_headers.remove("x-duskrouter-bridge-secret");
-                            retry_headers.remove("x-darkrouter-bridge-secret");
                             apply_key(&mut retry_headers, &key_candidates[key_idx]);
                             headers = retry_headers;
                             continue;
@@ -2624,7 +2627,6 @@ mod lane_pdw_cache_tests {
     fn retry_scrubs_bridge_secret_header() {
         let src = include_str!("upstream.rs");
         assert!(src.contains("retry_headers.remove(\"x-duskrouter-bridge-secret\")"), "retry clears bridge secret before re-applying key");
-        assert!(src.contains("retry_headers.remove(\"x-darkrouter-bridge-secret\")"), "retry clears legacy bridge secret too");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2659,7 +2661,7 @@ mod lane_pdw_cache_tests {
         let h = received[0].headers.clone();
         let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
         assert_eq!(get("x-duskrouter-bridge-secret").as_deref(), Some("sk-sidecar-key"), "sidecar gets bridge secret header");
-        assert_eq!(get("x-darkrouter-bridge-secret").as_deref(), Some("sk-sidecar-key"), "sidecar also gets x-darkrouter-bridge-secret (2.1.354 reads it)");
+        assert_eq!(get("x-darkrouter-bridge-secret").as_deref(), Some("sk-sidecar-key"), "sidecar gets pre-rename bridge secret header too");
         assert_eq!(get("anthropic-version").as_deref(), Some("2023-06-01"));
         assert_eq!(get("x-api-key"), None, "sidecar must not receive x-api-key");
         assert_eq!(get("authorization"), None, "sidecar must not receive authorization");

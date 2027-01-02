@@ -83,6 +83,30 @@ impl RestTracker {
         }
     }
 
+    /// Snapshot for any resting target serving `model` (the key's
+    /// model part after the last `|`): `(reason, remaining)` for the
+    /// longest-lived live entry, pruning expired ones. Lets the GUI
+    /// show why a judge row is resting without knowing its URL.
+    pub fn snapshot_for_model(&self, model: &str) -> Option<(String, Duration)> {
+        let want = model.trim();
+        let now = Instant::now();
+        let mut guard = self.lock();
+        guard.retain(|_, (until, _)| *until > now);
+        let mut best: Option<(String, Duration)> = None;
+        for (key, (until, reason)) in guard.iter() {
+            if key.rsplit('|').next().unwrap_or("") == want {
+                let remaining = until.duration_since(now);
+                if best.as_ref().map_or(true, |(_, b)| remaining > *b) {
+                    best = Some((
+                        reason.clone().unwrap_or_default(),
+                        remaining,
+                    ));
+                }
+            }
+        }
+        best
+    }
+
     pub fn clear_all(&self) {
         self.lock().clear();
     }
@@ -200,5 +224,13 @@ mod tests {
         // distinct inputs stay distinct
         assert_ne!(target_rest_key("http://x", "m1"), target_rest_key("http://x", "m2"));
         assert_ne!(target_rest_key("http://x", "m"), target_rest_key("http://y", "m"));
+        // snapshot_for_model matches the key's model part, prunes expired
+        tracker.mark_reason("http://a/v1|snap-model", "server");
+        let (reason, left) = tracker.snapshot_for_model("snap-model").expect("live snapshot");
+        assert_eq!(reason, "server");
+        assert!(left <= Duration::from_secs(60) && left > Duration::from_secs(50));
+        assert!(tracker.snapshot_for_model("other-model").is_none());
+        tracker.mark_at("http://a/v1|snap-model", t0 - Duration::from_secs(5), Duration::from_secs(1));
+        assert!(tracker.snapshot_for_model("snap-model").is_none(), "expired snapshot dropped");
     }
 }

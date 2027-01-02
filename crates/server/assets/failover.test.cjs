@@ -117,9 +117,12 @@ assert.ok(!/location\.reload\s*\(/.test(refreshSrc), "no location.reload in refr
 assert.ok(!/location\.reload\s*\(/.test(fbSrc), "no location.reload in wireJudgeFallbacks");
 assert.ok(fbSrc.indexOf("data-judge-fallbacks-rows") >= 0 && fbSrc.indexOf("rowClickWired") < 0, "delegation guarded on form, no stale closure boolean");
 assert.ok(fbSrc.indexOf("#judge-fallback-list") >= 0 && fbSrc.indexOf("lstEl.contains(btn)") >= 0, "click scoped to fallback list");
+assert.ok(fbSrc.indexOf("judge-fallback-actions") >= 0, "JS rebuild wraps buttons in judge-fallback-actions");
+assert.ok(fbSrc.indexOf("judge-fallback-status") >= 0, "JS rebuild preserves server-rendered status span");
+assert.ok(fbSrc.indexOf("cloneNode") >= 0, "JS status preservation clones the server markup");
 
 // --- Pure audio-chain helpers (Task 9) ---
-for (const name of ["audioChainAdd", "audioChainMove", "audioChainRemove", "audioChainValidCustom"]) {
+for (const name of ["audioChainAdd", "audioChainMove", "audioChainRemove", "audioChainValidCustom", "audioChainGroupMove", "audioChainGroupRemove", "audioChainGroupFlatten"]) {
   assert.equal(typeof core[name], "function", name + " exported");
 }
 assert.deepEqual(core.audioChainAdd([], "openrouter/microsoft/mai-transcribe-2.5"), ["openrouter/microsoft/mai-transcribe-2.5"], "add to empty");
@@ -138,6 +141,14 @@ assert.deepEqual(core.audioChainRemove(achain, 1), ["conn/one", "conn/three"], "
 assert.deepEqual(core.audioChainRemove(achain, 0), ["conn/two", "conn/three"], "audio remove first");
 assert.deepEqual(core.audioChainRemove(achain, 9), achain, "audio remove out of range no-op");
 assert.deepEqual(core.audioChainRemove(null, 0), [], "audio remove null -> empty");
+// C1: grouped-label rows map back to their full underlying ref group.
+const achains = [["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"], ["openrouter/openai/plain-chat"]];
+assert.deepEqual(core.audioChainGroupFlatten(achains), ["goa2/glm-5.3-flash", "goa1/glm-5.3-flash", "openrouter/openai/plain-chat"], "group flatten keeps curated member order");
+assert.deepEqual(core.audioChainGroupMove(achains, 0, "down"), [["openrouter/openai/plain-chat"], ["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"]], "group move down moves the whole member group");
+assert.deepEqual(core.audioChainGroupMove(achains, 1, "up"), [["openrouter/openai/plain-chat"], ["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"]], "group move up moves the whole member group");
+assert.deepEqual(core.audioChainGroupMove(achains, 0, "up"), achains, "group move first up no-op");
+assert.deepEqual(core.audioChainGroupRemove(achains, 0), [["openrouter/openai/plain-chat"]], "group remove drops all members of the label row");
+assert.deepEqual(core.audioChainGroupRemove(achains, 9), achains, "group remove out of range no-op");
 assert.equal(core.audioChainValidCustom("openrouter/microsoft/mai-transcribe-2.5"), true, "valid full ref");
 assert.equal(core.audioChainValidCustom(" a/b "), true, "valid trimmed ref");
 assert.equal(core.audioChainValidCustom("noconn"), false, "no slash invalid");
@@ -363,6 +374,77 @@ assert.equal(typeof core.wireJudgeFallbacks, "function", "wireJudgeFallbacks exp
   delete global.Event;
 }
 
+// --- Fake-DOM: JS rebuild preserves server-rendered status markup ---
+{
+  const fx = wireFakeFallbacks();
+  global.document = fx.doc;
+  global.Event = function (type, opts) { return { type: type, bubbles: !!(opts && opts.bubbles) }; };
+  core.wireJudgeFallbacks(fx.doc);
+  const statusSpan = mkEl("span", "judge-fallback-status");
+  statusSpan.textContent = "resting \u2014 server";
+  fx.rows[1].appendChild(statusSpan);
+  const inUseSpan = mkEl("span", "judge-fallback-status");
+  inUseSpan.textContent = "in use";
+  fx.rows[2].appendChild(inUseSpan);
+  fx.rows[1]._up.bubbleClick();
+  const rebuilt = fx.list.querySelectorAll(".judge-fallback-row");
+  assert.equal(rebuilt.length, 3, "rows rebuilt after move (status fixture)");
+  const movedFirst = rebuilt[0];
+  assert.equal(movedFirst.attrs["data-fallback-model"], "local-1", "status fixture row moved up");
+  const st = movedFirst.querySelector(".judge-fallback-status");
+  assert.ok(st, "rebuilt local-1 row kept its status span");
+  assert.equal(st.textContent, "resting \u2014 server", "resting status text preserved across JS rebuild");
+  assert.ok(movedFirst.querySelector(".judge-fallback-actions"), "rebuilt row buttons wrapped in judge-fallback-actions");
+  const orgRow = rebuilt[1];
+  assert.ok(!orgRow.querySelector(".judge-fallback-free"), "no free marker in rebuilt row");
+  const zenRow = rebuilt[2];
+  const st3 = zenRow.querySelector(".judge-fallback-status");
+  assert.ok(st3 && st3.textContent === "in use", "in-use status preserved across JS rebuild");
+  delete global.document;
+  delete global.Event;
+}
+
+// --- Fake-DOM: JS rebuild recreates Test button + result in both builders ---
+{
+  const fx = wireFakeFallbacks();
+  global.document = fx.doc;
+  global.Event = function (type, opts) { return { type: type, bubbles: !!(opts && opts.bubbles) }; };
+  core.wireJudgeFallbacks(fx.doc);
+  const assertTestControls = function (when) {
+    const rows = fx.list.querySelectorAll(".judge-fallback-row");
+    assert.ok(rows.length >= 2, when + ": rows rebuilt");
+    rows.forEach(function (row) {
+      const btn = row.querySelector(".judge-test-btn");
+      assert.ok(btn, when + ": rebuilt row has judge-test-btn");
+      assert.ok(btn.hasAttribute("data-judge-test"), when + ": test button has data-judge-test");
+      assert.equal(btn.getAttribute("data-provider"), row.getAttribute("data-fallback-provider"), when + ": test button provider matches row");
+      assert.equal(btn.getAttribute("data-model"), row.getAttribute("data-fallback-model"), when + ": test button model matches row");
+      assert.equal(btn.textContent, "Test", when + ": test button label");
+      const res = row.querySelector(".judge-test-result");
+      assert.ok(res, when + ": rebuilt row has judge-test-result");
+      assert.ok(res.hasAttribute("data-judge-test-result") && res.getAttribute("role") === "status", when + ": result span data/role attrs");
+      const actions = row.querySelector(".judge-fallback-actions");
+      assert.ok(actions && actions.contains(btn) && actions.contains(res), when + ": test controls inside judge-fallback-actions");
+    });
+  };
+  fx.rows[1]._up.bubbleClick(); // writeList builder
+  assertTestControls("writeList");
+  // Live-swap builder: swap in a fresh hidden input so the captured
+  // writer is stale and the delegated handler takes the duplicate path.
+  const liveHidden = mkEl("input");
+  liveHidden.attrs.id = "judge-fallbacks-json";
+  liveHidden.value = fx.hidden.value;
+  fx.form.children[fx.form.children.indexOf(fx.hidden)] = liveHidden;
+  liveHidden.parentNode = fx.form;
+  const rowsNow = fx.list.querySelectorAll(".judge-fallback-row");
+  const downBtn = collectButtons(rowsNow[0]).filter(function (c) { return c.hasAttribute && c.getAttribute("data-fallback-move") === "down"; })[0];
+  assert.ok(downBtn, "live-swap fixture: down button on first rebuilt row");
+  downBtn.bubbleClick();
+  assertTestControls("live-swap");
+  delete global.document;
+  delete global.Event;
+}
+
 // --- Fake-DOM: audio chain add/move/remove updates hidden JSON + change ---
 (function () {
   function aEl(tag, cls) {
@@ -461,9 +543,10 @@ assert.equal(typeof core.wireJudgeFallbacks, "function", "wireJudgeFallbacks exp
     };
     return el;
   }
-  function aRow(ref) {
+  function aRow(ref, groupJson) {
     const li = aEl("li", "audio-chain-row");
     li.attrs["data-audio-ref"] = ref;
+    if (groupJson) li.attrs["data-audio-group"] = groupJson;
     const lab = aEl("span", "audio-chain-label");
     lab.textContent = ref;
     li.appendChild(lab);
@@ -615,6 +698,40 @@ assert.equal(typeof core.wireJudgeFallbacks, "function", "wireJudgeFallbacks exp
   const beforeRewire = changes;
   lastDown.bubbleClick();
   assert.equal(changes, beforeRewire + 1, "second wiring does not double-fire delegation");
+
+  // C1 grouped-label row: hidden chain holds ORIGINAL per-provider refs;
+  // move/remove on the grouped row maps to its full member group.
+  {
+    const form = aEl("form");
+    form.attrs["data-audio-chain"] = "";
+    const hidden = aEl("input");
+    hidden.attrs.name = "audio_chain";
+    hidden.value = JSON.stringify(["goa2/glm-5.3-flash", "goa1/glm-5.3-flash", "openrouter/openai/plain-chat"]);
+    const list = aEl("ol", "audio-chain-list");
+    const grow = aRow("glm-5.3-flash", JSON.stringify(["goa2/glm-5.3-flash", "goa1/glm-5.3-flash"]));
+    const prow = aRow("openrouter/openai/plain-chat");
+    list.appendChild(grow);
+    list.appendChild(prow);
+    form.appendChild(hidden);
+    form.appendChild(list);
+    global.document = {
+      createElement: function (t) { return aEl(t); },
+      createTextNode: function (t) { const n = aEl("#text"); n.textContent = t; return n; },
+    };
+    core.wireAudioChains(form);
+    const downBtn = collectButtons(grow).filter(function (c) { return c.getAttribute && c.getAttribute("data-audio-move") === "down"; })[0];
+    assert.ok(downBtn, "grouped row down button present");
+    downBtn.bubbleClick();
+    assert.deepEqual(JSON.parse(hidden.value), ["openrouter/openai/plain-chat", "goa2/glm-5.3-flash", "goa1/glm-5.3-flash"], "grouped move down moves full member group in hidden JSON");
+    let rows2 = list.querySelectorAll(".audio-chain-row");
+    assert.equal(rows2.length, 2, "rows stay grouped after move (one row per label)");
+    assert.equal(rows2[1].getAttribute("data-audio-ref"), "glm-5.3-flash", "grouped label row rebuilt with its label");
+    const rmBtn = collectButtons(rows2[1]).filter(function (c) { return c.getAttribute && c.getAttribute("data-audio-remove") === "" || (c.hasAttribute && c.hasAttribute("data-audio-remove")); })[0];
+    assert.ok(rmBtn, "grouped row remove button present after rebuild");
+    rmBtn.bubbleClick();
+    assert.deepEqual(JSON.parse(hidden.value), ["openrouter/openai/plain-chat"], "grouped remove drops every member ref");
+    assert.equal(list.querySelectorAll(".audio-chain-row").length, 1, "grouped row gone after remove");
+  }
   delete global.document;
   delete global.Event;
 })();
@@ -625,14 +742,17 @@ assert.equal(typeof core.wireJudgeFallbacks, "function", "wireJudgeFallbacks exp
 {
   const audioTpl = fs.readFileSync(path.join(__dirname, "../templates/routers_audio.html"), "utf8");
   const addBtns = audioTpl.match(/<button[^>]*data-audio-(?:add|custom)-btn[^>]*>/g) || [];
-  // 2 legacy cards + 2 named-router loop cards (Slice N2); still no custom buttons.
-  assert.equal(addBtns.length, 4, "audio template has 4 add buttons (no custom buttons)");
+  // 2 legacy cards + 2 named-router loop cards (Slice N2) + repair
+  // tiers + named repair cards; still no custom buttons. (Was 4:
+  // stale against the template, which already carried 6 at HEAD.)
+  assert.equal(addBtns.length, 6, "audio template has 6 add buttons (no custom buttons)");
   for (const btn of addBtns) {
     assert.ok(btn.indexOf('type="button"') >= 0, "audio add button is type=button: " + btn);
     assert.ok(btn.indexOf('type="submit"') < 0, "audio add button is not type=submit: " + btn);
   }
   const noScriptSaves = audioTpl.match(/<noscript>.*?<\/noscript>/g) || [];
-  assert.equal(noScriptSaves.length, 4, "audio template has 4 noscript blocks");
+  // 6 chain cards above + the repair-options form's noscript Save.
+  assert.equal(noScriptSaves.length, 7, "audio template has 7 noscript blocks");
   for (const block of noScriptSaves) {
     assert.ok(block.indexOf('type="submit"') >= 0, "noscript Save remains type=submit: " + block);
   }

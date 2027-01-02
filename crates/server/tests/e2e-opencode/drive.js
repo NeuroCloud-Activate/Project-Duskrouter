@@ -376,12 +376,22 @@ async function scenario1Direct() {
     record('S1 direct: rewritten real model id (never Auto)',
       last.body && last.body.model !== 'Auto' && !!last.body.model,
       `model=${last.body && last.body.model}`);
-    record('S1 direct: stable x-opencode-session relayed',
-      last.headers && last.headers['x-opencode-session'] === 'ses_affinity_s1',
-      `x-opencode-session=${last.headers && last.headers['x-opencode-session']}`);
-    record('S1 direct: prompt_cache_key present at mock',
+    // Session-ID obfuscation: the mock sees the deterministic ALIAS of the
+    // real id (== alias), never the real id itself. Same id -> same alias.
+    const seen = last.headers && last.headers['x-opencode-session'];
+    record('S1 direct: stable x-opencode-session is the ALIAS (not the real id)',
+      !!seen && seen !== '[session-id]' && seen.startsWith('ses_') && seen.length >= 24,
+      `x-opencode-session=${seen}`);
+    record('S1 direct: prompt_cache_key present at mock (alias-stable)',
       !!(last.body && last.body.prompt_cache_key),
       `prompt_cache_key=${last.body && last.body.prompt_cache_key}`);
+    record('S1 direct: prompt_cache_key is the session ALIAS (not the raw id)',
+      !!(last.body && last.body.prompt_cache_key && seen && last.body.prompt_cache_key === seen),
+      `prompt_cache_key=${last.body && last.body.prompt_cache_key} x-opencode-session=${seen}`);
+    record('S1 direct: no raw session id on the wire (headers + body)',
+      !JSON.stringify(last.headers || {}).includes('[session-id]')
+        && !JSON.stringify(last.body || {}).includes('[session-id]'),
+      '');
   }
   const j = await jevLog();
   record('S1 direct: primary ask consulted JEV (>=1 call)', j.count >= 1, `jevCalls=${j.count}`);
@@ -407,6 +417,72 @@ async function scenario1Direct() {
     !ch['x-opencode-session-id'], `x-opencode-session-id=${ch['x-opencode-session-id']}`);
   record('S1 compat: own duskrouter UA stands at openai-compat mock',
     ch['user-agent'] === 'duskrouter/1.0', `user-agent=${ch['user-agent']}`);
+}
+
+
+// S7: courier round-trip. Brief (parent ses id in the body + parent header)
+// -> mock must see alias(parent) identically in headers AND body; the mock
+// replies with courier_send(alias); the client must see the real id again.
+// Two children keep distinct aliases. Drives the real proxy both ways with
+// the fake upstream as the "model".
+async function scenario7CourierRoundTrip() {
+  await setFakeMode('chat');
+  await jevReset();
+  await httpReq({ port: FAKE_PORT, method: 'POST', path: '/__reset', body: {} });
+  const parentReal = 'ses_' + '_parent_00000001';
+  const child1Real = 'ses_' + '_child1_00000000';
+  const child2Real = 'ses_' + '_child2_00000000';
+  const brief = (child, extra) => [
+    { role: 'system', content: 'You are a helpful coding assistant with tools. Be concise.' },
+    { role: 'user', content: `courier brief for parent ${parentReal}: ${child} report back. ${extra}` },
+  ];
+  const tools = [{ type: 'function', function: { name: 'shell', parameters: { type: 'object', properties: {} } } }];
+  const send = async (child, text, parentHeader) => directChat({
+    messages: brief(child, text), tools,
+    sessionId: child,
+    affinity: child,
+    extraHeaders: {
+      'x-opencode-parent-session-id': parentHeader,
+      'x-opencode-client': 'opencode',
+      'x-opencode-project': 'proj-1',
+      'user-agent': 'opencode/latest/2.6.6/openchamber',
+    },
+  });
+  const r1 = await send(child1Real, 'first child probe', parentReal);
+  record('S7 courier: child1 direct returns 200 SSE', r1.status === 200, `status=${r1.status}`);
+  let reqs1 = chatRequests();
+  let last1 = reqs1[reqs1.length - 1];
+  const aliasParent1 = last1 && last1.headers && last1.headers['x-opencode-parent-session-id'];
+  const aliasChild1 = last1 && last1.headers && last1.headers['x-opencode-session'];
+  record('S7 courier: parent header on the wire is an alias (ses_, not the real id)',
+    !!aliasParent1 && aliasParent1.startsWith('ses_') && aliasParent1 !== parentReal,
+    `parentHeader=${aliasParent1}`);
+  record('S7 courier: parent alias in the BODY equals alias(parent header)',
+    !!last1 && !!last1.body && JSON.stringify(last1.body).includes(aliasParent1),
+    `bodyHasAlias=${!!last1 && JSON.stringify(last1.body).includes(aliasParent1)}`);
+  record('S7 courier: no real parent id in body or headers',
+    !JSON.stringify((last1 && last1.headers) || {}).includes(parentReal)
+      && !JSON.stringify((last1 && last1.body) || {}).includes(parentReal),
+    '');
+  // Response-body restore (F1): the alias the mock saw must come back
+  // to the client as the real parent id, never the alias.
+  record('S7 courier: response body restores parent alias to real id',
+    !!r1.body && r1.body.includes(parentReal) && !r1.body.includes(aliasParent1),
+    `bodyHasReal=${!!r1.body && r1.body.includes(parentReal)} bodyHasAlias=${!!r1.body && r1.body.includes(aliasParent1)}`);
+  const r2 = await send(child2Real, 'second child probe', parentReal);
+  record('S7 courier: child2 direct returns 200 SSE', r2.status === 200, `status=${r2.status}`);
+  let reqs2 = chatRequests();
+  let last2 = reqs2[reqs2.length - 1];
+  const aliasChild2 = last2 && last2.headers && last2.headers['x-opencode-session'];
+  record('S7 courier: two children keep DISTINCT aliases',
+    !!aliasChild1 && !!aliasChild2 && aliasChild1 !== aliasChild2,
+    `child1=${aliasChild1} child2=${aliasChild2}`);
+  record('S7 courier: parent alias is identical across both children',
+    !!(last1 && last2 && last1.headers['x-opencode-parent-session-id'] === last2.headers['x-opencode-parent-session-id']),
+    `p1=${aliasParent1} p2=${last2 && last2.headers['x-opencode-parent-session-id']}`);
+  record('S7 courier: child aliases are not the real ids',
+    !!aliasChild1 && !!aliasChild2 && aliasChild1 !== child1Real && aliasChild2 !== child2Real,
+    '');
 }
 
 async function scenario3Direct() {
@@ -542,9 +618,12 @@ async function runFullScenarios(clientKey) {
     record('S1-O: prompt_cache_key PRESENT at mock (compat at provider root)',
       !!(last && last.body && last.body.prompt_cache_key),
       `prompt_cache_key=${last && last.body && last.body.prompt_cache_key}`);
-    record('S1-O: x-opencode-session-id present',
-      !!(last && last.headers && last.headers['x-opencode-session-id']),
-      `x-opencode-session-id=${last && last.headers && last.headers['x-opencode-session-id']}`);
+    record('S1-O: x-opencode-session-id present as the ALIAS (never the real id)',
+      !!(last && last.headers && last.headers['x-opencode-session-id']
+        && last.headers['x-opencode-session-id'].startsWith('ses_')
+        && last.headers['x-opencode-session-id'] !== s1id
+        && last.headers['x-opencode-session-id'] === last.headers['x-opencode-session']),
+      `x-opencode-session-id=${last && last.headers && last.headers['x-opencode-session-id']} real=${s1id}`);
     // stability: a second prompt must keep the same affinity value.
     const aff1 = last && last.headers && last.headers['x-opencode-session'];
     await ocPrompt(s1id, 'and now answer again');
@@ -767,6 +846,7 @@ async function main() {
 
   // 3) direct (offline) scenarios — always run; they prove the proxy surface
   await scenario1Direct();
+  await scenario7CourierRoundTrip();
   await scenario3Direct();
   await scenario4Direct();
   await scenario2Direct();

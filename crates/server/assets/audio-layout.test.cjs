@@ -76,6 +76,8 @@ assert.equal(detailsBlocks.length, 3, "template has 3 add-router <details> discl
 for (const labelVar of ["router_new_transcription.label", "router_new_speech.label", "router_new_repair.label"]) {
   assert.ok(tpl.indexOf('<summary class="btn-secondary">{{ ' + labelVar + " }}</summary>") >= 0, "summary button for " + labelVar);
 }
+assert.ok(tpl.indexOf("#router-new-audio-card summary.btn-secondary") >= 0, "scoped full-width rule for add-router summaries");
+assert.ok(tpl.indexOf("width: 100%") >= 0 || tpl.indexOf("width:100%") >= 0, "add-router summaries are full width");
 for (const block of detailsBlocks) {
   assert.ok(block.indexOf('name="name"') >= 0, "name field inside details disclosure");
   assert.ok(block.indexOf(">Add router</button>") >= 0, "confirm button inside details disclosure");

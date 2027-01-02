@@ -1117,11 +1117,277 @@ async fn quality_test_with_bare_grouped_key_and_no_catalog_errors_clearly() {
     let cfg = grouped_repair_config("http://127.0.0.1:9", "http://127.0.0.1:9", "glm-5.3-flash");
     let state = live_state(cfg.clone());
     let rt = state.proxy_runtime();
-    let err = duskrouter_server::repair::run_quality_test(&cfg, &rt, "glm-5.3-flash")
+    let err = duskrouter_server::repair::run_quality_test(&cfg, &rt, "glm-5.3-flash", None)
         .await
         .expect_err("bare grouped key with no catalog must error, not panic");
     assert!(err.contains("glm-5.3-flash"), "error names the key: {err}");
     assert!(err.contains("grouped"), "error explains grouped resolution: {err}");
+}
+
+/// S012/glm-5.3-flash live failure shape: the endpoint rejects
+/// `reasoning_effort: "none"` with 400 (model offers low/high only).
+/// The quality test must omit the parameter (not send an unsupported
+/// effort value) and score the gold set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quality_test_endpoint_rejecting_none_effort_still_scores() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    async fn glm_style(axum::Json(body): axum::Json<Value>) -> axum::response::Response {
+        if body.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": {"message": "invalid reasoning_effort"}})),
+            )
+                .into_response();
+        }
+        let heard = body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let reference = duskrouter_server::repair::gold_cases()
+            .into_iter()
+            .find(|c| c.heard == heard)
+            .map(|c| c.reference)
+            .unwrap_or_else(|| heard.clone());
+        axum::Json(chat_json(&reference)).into_response()
+    }
+    let app = Router::new().route("/v1/chat/completions", post(glm_style));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let up_base = format!("http://{addr}");
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"cloud": {"type": "custom", "baseUrl": up_base}},
+            "repair": {
+                "tiers": [{"name": "complex", "models": ["cloud/glm-5.3-flash"]}],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            }
+        }
+    });
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(duskrouter_server::store::Store::open(dir.path()).unwrap());
+    store
+        .upsert_catalog_row(duskrouter_server::store::CatalogRow {
+            conn: "cloud".to_string(),
+            model: "glm-5.3-flash".to_string(),
+            supports_reasoning: Some(true),
+            caps_extra_json: Some(
+                json!({"api": "chat-completions", "effortVariants": ["low", "high"]}).to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    let state = live_state_rt(cfg.clone(), Some(store));
+    let rt = state.proxy_runtime();
+    let result =
+        duskrouter_server::repair::run_quality_test(&cfg, &rt, "cloud/glm-5.3-flash", None).await;
+    up_handle.abort();
+    let v = result.unwrap_or_else(|e| panic!("glm-style endpoint must score, got error: {e}"));
+    assert_eq!(v["score"], json!(100), "gold upstream answers references: {v}");
+    assert_eq!(v["model"], json!("cloud/glm-5.3-flash"));
+}
+
+/// I1/I2/I3: with NO catalog row (unknown caps), the gate cannot omit
+/// `reasoning_effort: "none"` up front, so the endpoint 400s attempt 1
+/// and 200s the parameter-less retry. The retry must be remembered
+/// per-candidate (later cases/runs send no doomed first attempt), and
+/// the stored fingerprint must reflect the EFFECTIVE omitted effort
+/// (so it is not instantly stale against the intent-based recompute).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quality_test_unknown_caps_retry_remembers_omit_and_fingerprints_effective() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    static NONE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    static FLAGS: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+    async fn rejecting(axum::Json(body): axum::Json<Value>) -> axum::response::Response {
+        let has_none = body.get("reasoning_effort").and_then(Value::as_str) == Some("none");
+        REQUESTS.fetch_add(1, Ordering::SeqCst);
+        if has_none {
+            NONE_REQUESTS.fetch_add(1, Ordering::SeqCst);
+        }
+        FLAGS.lock().unwrap().push(has_none);
+        if has_none {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": {"message": "invalid reasoning_effort"}})),
+            )
+                .into_response();
+        }
+        let heard = body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let reference = duskrouter_server::repair::gold_cases()
+            .into_iter()
+            .find(|c| c.heard == heard)
+            .map(|c| c.reference)
+            .unwrap_or_else(|| heard.clone());
+        axum::Json(chat_json(&reference)).into_response()
+    }
+    let app = Router::new().route("/v1/chat/completions", post(rejecting));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let up_base = format!("http://{addr}");
+    let model_ref = "cloud/unknown-caps-omit-1";
+    let cfg = json!({
+        "version": 1,
+        "duskrouter": {
+            "connections": {"cloud": {"type": "custom", "baseUrl": up_base}},
+            "repair": {
+                "tiers": [{"name": "complex", "models": [model_ref]}],
+                "allowThinkingOnly": false,
+                "screening": {"tieMarginP90": 5, "simpleMaxWords": 12}
+            }
+        }
+    });
+    // No catalog row for this model: caps unknown, gate sends "none".
+    let state = live_state(cfg.clone());
+    let rt = state.proxy_runtime();
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(duskrouter_server::quality::QualityStore::open(
+        dir.path().join("q.sqlite"),
+    ).unwrap());
+    let cases = duskrouter_server::repair::gold_cases().len();
+    let fp_before = duskrouter_server::repair::repair_quality_fingerprint(&cfg, &rt, model_ref)
+        .expect("fingerprint computable before run");
+    let v = duskrouter_server::repair::run_quality_test(&cfg, &rt, model_ref, Some(store.clone()))
+        .await
+        .unwrap_or_else(|e| panic!("unknown-caps 400-then-200 endpoint must score via retry, got error: {e}"));
+    assert_eq!(v["score"], json!(100), "retry path scores the gold set: {v}");
+    let flags = FLAGS.lock().unwrap().clone();
+    assert!(flags.len() >= 2 && flags[0] && !flags[1], "attempt 2 lacks reasoning_effort=none: {flags:?}");
+    assert_eq!(
+        NONE_REQUESTS.load(Ordering::SeqCst),
+        1,
+        "omit-none remembered after first retry: only the first attempt carried the parameter (requests={})",
+        REQUESTS.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        REQUESTS.load(Ordering::SeqCst),
+        cases + 1,
+        "one 400+retry pair, then one request per remaining case"
+    );
+    // I2: fingerprint after the run reflects the effective (omitted)
+    // effort, so it differs from the pre-run intent fingerprint and
+    // the stored row matches the recomputed one (not stale).
+    let fp_after = duskrouter_server::repair::repair_quality_fingerprint(&cfg, &rt, model_ref)
+        .expect("fingerprint computable after run");
+    assert_ne!(fp_before, fp_after, "fingerprint must change once omit-none is effective");
+    let row = store.latest_repair_quality(model_ref).ok().flatten().expect("stored quality row");
+    assert_eq!(row.fingerprint, fp_after, "stored row fingerprints the effective effort");
+    assert!(
+        duskrouter_server::repair::recorded_ttft_ms(model_ref).is_some(),
+        "recorded TTFT from the successful attempt"
+    );
+    // I3 across runs: a second quality test pays no 400 retry at all.
+    REQUESTS.store(0, Ordering::SeqCst);
+    NONE_REQUESTS.store(0, Ordering::SeqCst);
+    FLAGS.lock().unwrap().clear();
+    let v2 = duskrouter_server::repair::run_quality_test(&cfg, &rt, model_ref, None)
+        .await
+        .expect("second run succeeds");
+    assert_eq!(v2["score"], json!(100), "second run scores: {v2}");
+    assert_eq!(NONE_REQUESTS.load(Ordering::SeqCst), 0, "remembered omit: no doomed none attempt on rerun");
+    assert_eq!(REQUESTS.load(Ordering::SeqCst), cases, "rerun sends exactly one request per case");
+    up_handle.abort();
+}
+
+/// Persisted repair quality rows survive a fresh store open, the
+/// label prefers the stored row over in-memory stats, and a config
+/// change (different base URL -> different fingerprint) marks stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quality_test_row_survives_reopen_and_label_prefers_stored_and_marks_stale() {
+    let (up_base, up_handle) = spawn_gold_upstream().await;
+    let cfg = repair_config(&up_base, "http://127.0.0.1:9");
+    let state = live_state(cfg.clone());
+    let rt = state.proxy_runtime();
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("quality.sqlite");
+    let store = Arc::new(duskrouter_server::quality::QualityStore::open(db_path.clone()).unwrap());
+    let v = duskrouter_server::repair::run_quality_test(
+        &cfg,
+        &rt,
+        "local/fast-repair",
+        Some(store.clone()),
+    )
+    .await
+    .expect("quality test against gold upstream succeeds");
+    assert_eq!(v["score"], json!(100), "perfect mocked output: {v}");
+    drop(store);
+
+    let reopened = duskrouter_server::quality::QualityStore::open(db_path).unwrap();
+    let row = reopened
+        .latest_repair_quality("local/fast-repair")
+        .unwrap()
+        .expect("stored row survives reopen");
+    assert_eq!(row.score, 100, "stored score: {row:?}");
+    assert_eq!(row.band, "correct", "stored band: {row:?}");
+    assert_eq!(row.resolved_ref, "local/fast-repair");
+    assert!(!row.fingerprint.is_empty(), "fingerprint stored: {row:?}");
+
+    // Stored row wins over the in-memory stat (also 100 from the run
+    // above): overwrite with 73 under the current fingerprint.
+    let fp = duskrouter_server::repair::repair_quality_fingerprint(&cfg, &rt, "local/fast-repair")
+        .expect("fingerprint computable");
+    assert_eq!(row.fingerprint, fp, "stored fingerprint matches recomputed");
+    reopened
+        .upsert_repair_quality(&duskrouter_server::quality::RepairQualityRow {
+            ref_str: "local/fast-repair".to_string(),
+            resolved_ref: "local/fast-repair".to_string(),
+            score: 73,
+            band: "acceptable".to_string(),
+            cases: row.cases,
+            ttft_ms: 11,
+            ttlt_ms: 22,
+            tested_at_ms: row.tested_at_ms,
+            fingerprint: fp,
+            scorer_version: duskrouter_server::repair::REPAIR_SCORER_VERSION,
+        })
+        .unwrap();
+    let label = duskrouter_server::repair::repair_quality_label(
+        &cfg,
+        &rt,
+        Some(&reopened),
+        "local/fast-repair",
+    );
+    assert!(label.contains("73/100"), "label prefers stored row: {label}");
+    assert!(label.contains("acceptable"), "label shows stored band: {label}");
+
+    // Config change (base URL) changes the fingerprint -> stale.
+    let mut cfg2 = cfg.clone();
+    cfg2["duskrouter"]["connections"]["local"]["baseUrl"] = json!("http://127.0.0.1:9");
+    let stale = duskrouter_server::repair::repair_quality_label(
+        &cfg2,
+        &rt,
+        Some(&reopened),
+        "local/fast-repair",
+    );
+    assert!(stale.contains("stale"), "fingerprint mismatch marks stale: {stale}");
+    assert!(stale.contains("config changed"), "stale reason named: {stale}");
+    up_handle.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -67,7 +67,7 @@ test("clearGridFilters empties filters and keeps sort state", () => {
   assert.equal(st.sortDir, -1, "sort dir kept");
 });
 
-function modelsDom() {
+function modelsDom(width) {
   const html = '<!DOCTYPE html><html><head><meta name="csrf-token" content="t"></head><body><div id="live-region"></div><section>'
     + '<div class="grid-wrap" data-grid-scroll tabindex="0">'
     + '<table class="grid" id="grid-models" data-grid><thead><tr>'
@@ -76,13 +76,14 @@ function modelsDom() {
     + '<th data-detail data-type="tags" data-filter="tags">Providers</th>'
     + '<th data-detail>Details</th>'
     + '</tr></thead><tbody>'
-    + '<tr><td data-sort="deepseek-v4.1-flash" title="deepseek-v4.1-flash"><code>deepseek-v4.1-flash</code> <span class="tag-free">Free first</span><button type="button" class="row-menu-btn" aria-label="Show model details" aria-expanded="false">\u22ee</button></td>'
+    + '<tr><td class="grid-name-cell" data-sort="deepseek-v4.1-flash" title="deepseek-v4.1-flash"><code>deepseek-v4.1-flash</code> <span class="tag-free">Free first</span><button type="button" class="row-menu-btn" aria-label="Show model details" aria-expanded="false">\u22ee</button></td>'
     + '<td>40</td><td>100MillionSeek, OpenCode Go</td>'
     + '<td><details class="model-usage-details"><summary>Usage</summary><p>plan</p></details><details class="model-advertise"><summary>Advertise</summary><form method="post" action="/gui/models/advertise"><label><input type="checkbox" name="advertise" value="1"> Advertise in model list</label></form></details></td></tr>'
-    + '<tr><td data-sort="other-model" title="other-model"><code>other-model</code> <button type="button" class="row-menu-btn" aria-expanded="false">\u22ee</button></td>'
+    + '<tr><td class="grid-name-cell" data-sort="other-model" title="other-model"><code>other-model</code> <button type="button" class="row-menu-btn" aria-expanded="false">\u22ee</button></td>'
     + '<td>20</td><td>OpenRouter</td><td>\u2014</td></tr>'
     + '</tbody></table></div></section></body></html>';
   const dom = new JSDOM(html, { url: "http://localhost/", runScripts: "outside-only" });
+  if (width) Object.defineProperty(dom.window, "innerWidth", { value: width, configurable: true });
   dom.window.eval(SRC);
   dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
   return { w: dom.window, doc: dom.window.document };
@@ -140,6 +141,31 @@ test("active-filter bar above the table: chips, count, clear, no menu text in mo
   const visibleRows = Array.prototype.slice.call(doc.querySelectorAll("#grid-models > tbody > tr"))
     .filter((tr) => !tr.classList.contains("grid-detail-row")).length;
   assert.equal(visibleRows, 2, "all rows back after clear");
+});
+
+test("phone (390px) Models row is a card: all non-detail columns stay visible and labelled, detail columns ride the expansion", () => {
+  const { w, doc } = modelsDom(390);
+  const tbl = doc.querySelector("#grid-models");
+  assert.equal(tbl.classList.contains("grid-card"), true, "models grid switches to card rows on phones");
+  const wrap = doc.querySelector(".grid-wrap");
+  assert.equal(wrap.classList.contains("grid-wrap-card"), true, "wrapper gets grid-wrap-card (no sideways scroll)");
+  const ths = doc.querySelectorAll("#grid-models > thead > tr > th");
+  assert.equal(ths[0].hidden, false, "Model column stays in the row");
+  assert.equal(ths[1].hidden, false, "AA column stays in the row on phones");
+  assert.equal(ths[2].hidden, true, "Providers (data-detail) stays in the expansion");
+  assert.equal(ths[3].hidden, true, "Details (data-detail) stays in the expansion");
+  const row = doc.querySelector("#grid-models > tbody > tr");
+  const tds = row.querySelectorAll(":scope > td");
+  assert.equal(tds[0].hidden, false, "model cell visible");
+  assert.equal(tds[1].hidden, false, "metric cell visible (not shed into detail on phones)");
+  assert.equal(tds[0].getAttribute("data-label"), "Model", "cells labelled from header");
+  assert.equal(tds[1].getAttribute("data-label"), "AA", "metric cell labelled");
+  row.querySelector(".row-menu-btn").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+  const detail = doc.querySelector("#grid-models > tbody > tr.grid-detail-row");
+  assert.equal(detail.hidden, false, "tapped row opens the detail expansion on phones");
+  assert.ok(detail.textContent.indexOf("Providers") >= 0, "hidden detail column labelled in expansion: " + detail.textContent);
+  const src = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.ok(src.indexOf("if (id === \"grid-models\") return cols.map") >= 0, "models phone keep-list covers every non-detail column");
 });
 
 console.log("models-grid.test.cjs: all assertions passed");

@@ -136,6 +136,49 @@ function fire(w, el, type, props) {
     console.log("T5 ok (quality-test status reveals on click, button disables on submit)");
   }
 
+  // T6: speech chain rows rendered with data-voice-conns get a per-row
+  // voice input for elevenlabs refs, and row rebuilds preserve values.
+  {
+    const formHtml =
+      '<form method="post" action="/gui/routers/audio-chains" id="speech-audio-form" data-autosave data-audio-chain data-voice-conns="elevenlabs" data-config-revision="r1">' +
+      '<input type="hidden" name="config_revision" value="r1">' +
+      '<input type="hidden" name="_csrf" value="t">' +
+      '<input type="hidden" name="audio_mode" value="speech">' +
+      '<input type="hidden" name="audio_chain" value=\'["elevenlabs/tts-1","openai/tts-1"]\'>' +
+      '<p><span data-autosave-status>All saved</span></p>' +
+      '<ol class="audio-chain-list">' +
+      '<li class="audio-chain-row" data-audio-ref="elevenlabs/tts-1" data-audio-group=\'["elevenlabs/tts-1"]\'><span class="audio-chain-num">1.</span> <span class="audio-chain-label">elevenlabs/tts-1</span><label class="audio-chain-voice">Voice <input type="text" name="speech_voice:elevenlabs/tts-1" value="savedVoice"></label><span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up" disabled>↑</button> <button type="button" class="btn-icon" data-audio-move="down">↓</button> <button type="button" class="btn-icon" data-audio-remove>×</button></span></li>' +
+      '<li class="audio-chain-row" data-audio-ref="openai/tts-1" data-audio-group=\'["openai/tts-1"]\'><span class="audio-chain-num">2.</span> <span class="audio-chain-label">openai/tts-1</span><span class="audio-chain-actions"><button type="button" class="btn-icon" data-audio-move="up">↑</button> <button type="button" class="btn-icon" data-audio-move="down" disabled>↓</button> <button type="button" class="btn-icon" data-audio-remove>×</button></span></li>' +
+      '</ol>' +
+      '<select class="model-select" data-audio-add><option value="">Add model</option><option value="elevenlabs/new-tts">E</option><option value="openai/new-tts">O</option></select>' +
+      '<button type="button" data-audio-add-btn>Add model</button></form>';
+    const dom = new JSDOM(
+      '<!DOCTYPE html><html><head><meta name="csrf-token" content="t"></head><body><div id="live-region"></div>' + formHtml + "</body></html>",
+      { url: "http://127.0.0.1/gui/routers?tab=audio", runScripts: "outside-only" }
+    );
+    const w = dom.window;
+    w.fetch = mkFetch({ posts: 0 });
+    w.eval(SRC);
+    w.document.dispatchEvent(new w.Event("DOMContentLoaded", { bubbles: true }));
+    const doc = w.document;
+    const form = doc.querySelector("#speech-audio-form");
+    const sel = form.querySelector("select[data-audio-add]");
+    const addBtn = form.querySelector("[data-audio-add-btn]");
+    sel.value = "elevenlabs/new-tts";
+    fire(w, addBtn, "click");
+    await sleep(20);
+    assert.ok(form.querySelector('input[name="speech_voice:elevenlabs/new-tts"]'), "T6: new elevenlabs row gets a voice input");
+    assert.equal(form.querySelector('input[name="speech_voice:elevenlabs/tts-1"]').value, "savedVoice", "T6: existing voice value survives row rebuild");
+    sel.value = "openai/new-tts";
+    fire(w, addBtn, "click");
+    await sleep(20);
+    assert.equal(form.querySelector('input[name="speech_voice:openai/new-tts"]'), null, "T6: non-elevenlabs row gets no voice input");
+    assert.equal(form.querySelector('input[name="speech_voice:elevenlabs/tts-1"]').value, "savedVoice", "T6: voice value preserved after second add");
+    assert.ok(form.querySelector('input[name="speech_voice:elevenlabs/new-tts"]'), "T6: first added row keeps its voice input");
+    await sleep(700);
+    console.log("T6 ok (voice inputs created/preserved on rebuild)");
+  }
+
   console.log("audio-wiring.test.cjs: all checks passed");
 })().catch(function (e) {
   console.error(e && e.stack ? e.stack : e);

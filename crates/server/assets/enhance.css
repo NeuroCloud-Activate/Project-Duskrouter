@@ -937,6 +937,16 @@ details.row-card > summary:has(.tier-model-list) { flex-direction: column; align
 .audio-chain-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .audio-chain-actions { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 
+/* Judge fallbacks: same idiom as audio chains — num/label/model (+
+   status markers) on the first line(s), buttons on their own line below. */
+.judge-fallback-list { list-style: none; padding-left: 0; }
+.judge-fallback-row { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-2); row-gap: var(--space-1); }
+.judge-fallback-num { flex: 0 0 auto; }
+.judge-fallback-label { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.judge-fallback-model { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.judge-fallback-status { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: var(--space-1); }
+.judge-fallback-actions { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
 /* --- Issue 13: cooldown ice-crystal icon + detail (Activity, Models) --- */
 .cool-mark { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; vertical-align: middle; }
 .cool-mark-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; padding: 0; border: 0; background: transparent; color: #2f9bd6; cursor: pointer; list-style: none; }
@@ -950,24 +960,8 @@ details.row-card > summary:has(.tier-model-list) { flex-direction: column; align
 .usage-preview-tier-block:last-child { margin-bottom: 0; }
 .usage-preview-tier-head { margin: 0 0 var(--space-1); }
 
-/* --- Issue 8: Models table on phones scrolls inside its wrapper; model
-   names never break mid-word (whole table min-widths, nowrap cells). --- */
-@media (max-width: 759px) {
-  .grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: auto !important; overflow-y: auto; -webkit-overflow-scrolling: touch; }
-  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid { table-layout: auto !important; width: max-content !important; min-width: 100% !important; max-width: none !important; }
-  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid th,
-  .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid td { overflow: visible; white-space: nowrap; overflow-wrap: normal; word-break: normal; max-width: none; }
-  #grid-models th, #grid-models td { min-width: 4.5rem; }
-  #grid-models td:first-child, #grid-models th:first-child { min-width: 12rem; max-width: none; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
-  #grid-models td:first-child code { white-space: nowrap; overflow-wrap: normal; }
-}
-.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible { overflow-x: auto !important; overflow-y: auto; -webkit-overflow-scrolling: touch; }
-.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid { table-layout: auto !important; width: max-content !important; min-width: 100% !important; max-width: none !important; }
-.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid th,
-.app-shell.frame-390 .grid-wrap[data-grid-scroll].grid-wrap-collapsible table.grid td { overflow: visible; white-space: nowrap; overflow-wrap: normal; word-break: normal; max-width: none; }
-.app-shell.frame-390 #grid-models th, .app-shell.frame-390 #grid-models td { min-width: 4.5rem; }
-.app-shell.frame-390 #grid-models td:first-child, .app-shell.frame-390 #grid-models th:first-child { min-width: 12rem; max-width: none; white-space: nowrap; overflow-wrap: normal; word-break: normal; }
-.app-shell.frame-390 #grid-models td:first-child code { white-space: nowrap; overflow-wrap: normal; }
+/* --- Phone card rows for Activity + Models replace the old phone
+   sideways-scrolling table rules (the card CSS lives at end of file). --- */
 
 /* --- Issue 15: Dynamic Weighting provider sections (single column) --- */
 .dw-providers { display: flex; flex-direction: column; gap: var(--space-2); }
@@ -1005,15 +999,16 @@ details.row-card > summary:has(.tier-model-list) { flex-direction: column; align
 /* Activity whole-range grid: resolve the auto/fixed cascade for this
    table only (generic grids keep auto above). ID specificity +
    !important + end-of-file order beats the phone/scroll !important
-   blocks earlier in this file. The app.css copy matches this block
-   except the ellipsis overflow on th,td, which lives only in app.css;
-   this file must not carry that declaration.
+   blocks earlier in this file; the app.css copy is identical.
    Column widths come from the template colgroup (sizeCols mirrors
    them): fixed layout never measures all rows, so toggles/scrolls
-   stay cheap and header/cell widths cannot drift apart. */
-table#grid-activity { table-layout: fixed !important; width: 100% !important; min-width: 125rem !important; max-width: none !important; }
+   stay cheap and header/cell widths cannot drift apart. On phones
+   .grid-card (set by app.js when phoneNarrow()) switches Activity and
+   Models to stacked card rows: key columns wrap with labels, the rest
+   ride the expanded detail, and the wrapper never scrolls sideways. */
+table#grid-activity { table-layout: fixed !important; width: 100% !important; min-width: 140rem !important; max-width: none !important; }
 table#grid-activity th, table#grid-activity td { overflow: hidden; white-space: nowrap; }
-table#grid-activity tr.act-detail > td { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; cursor: default; }
+table#grid-activity tr.act-detail > td { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .act-row[data-group-href] { cursor: pointer; }
 .act-group-count { display: inline-block; padding: 0 0.35rem; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 0.8em; font-weight: 600; white-space: nowrap; }
 table#grid-activity tr.act-detail > td.act-detail-cell { position: static; left: auto; max-width: none; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
@@ -1022,3 +1017,34 @@ table#grid-activity .act-member { padding: 0.35rem 0; border-bottom: 1px solid v
 table#grid-activity .act-member:last-child { border-bottom: 0; }
 table#grid-activity .act-group-head, table#grid-activity .act-member { max-width: min(42rem, 92vw); }
 table#grid-activity tr.act-row-open > td { background: var(--surface-2); }
+
+/* --- Phone card rows for Activity and Models (app.js toggles .grid-card
+   on the table and .grid-wrap-card on its wrapper when phoneNarrow()).
+   Every visible cell wraps; no horizontal scroll/clipping. --- */
+.grid-wrap.grid-wrap-card { overflow-x: hidden !important; }
+table#grid-activity.grid-card { display: block !important; table-layout: auto !important; width: 100% !important; min-width: 0 !important; max-width: none !important; }
+table#grid-activity.grid-card > colgroup, table#grid-activity.grid-card > thead { display: none !important; }
+table#grid-activity.grid-card > tbody { display: block !important; width: 100%; }
+table#grid-activity.grid-card > tbody > tr.act-row { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; row-gap: 1px; padding: 5px 4px; border-bottom: 1px solid var(--border-subtle); cursor: pointer; }
+table#grid-activity.grid-card > tbody > tr.act-row > td { display: block; width: auto !important; min-width: 0 !important; max-width: 100% !important; padding: 0 !important; border: 0 !important; position: static !important; left: auto !important; box-shadow: none !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; overflow-wrap: anywhere; font-size: var(--text-xs); line-height: 1.35; flex: 0 1 auto; }
+table#grid-activity.grid-card > tbody > tr.act-row > td[hidden] { display: none !important; }
+table#grid-activity.grid-card > tbody > tr.act-row > td:nth-child(1) { font-weight: 600; }
+table#grid-activity.grid-card > tbody > tr.act-row > td:nth-child(3) { font-size: var(--text-sm); font-weight: 600; }
+table#grid-activity.grid-card > tbody > tr.act-row > td[data-label="Tokens"]::before,
+table#grid-activity.grid-card > tbody > tr.act-row > td[data-label="API list"]::before,
+table#grid-activity.grid-card > tbody > tr.act-row > td[data-label="Actual cost"]::before { content: attr(data-label) " "; color: var(--text-muted); font-weight: 400; }
+table#grid-activity.grid-card > tbody > tr.act-detail { display: block !important; white-space: normal; }
+table#grid-activity.grid-card > tbody > tr.act-detail > td { display: block !important; width: 100% !important; max-width: none !important; padding: 6px 4px !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; overflow-wrap: anywhere; }
+.grid-wrap[data-grid-scroll].grid-wrap-card { overflow-x: hidden !important; }
+table#grid-models.grid-card { display: block !important; table-layout: auto !important; width: 100% !important; min-width: 0 !important; max-width: none !important; }
+table#grid-models.grid-card > colgroup, table#grid-models.grid-card > thead { display: none !important; }
+table#grid-models.grid-card > tbody { display: block !important; width: 100%; }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 1px; padding: 5px 4px; border-bottom: 1px solid var(--border-subtle); cursor: pointer; }
+table#grid-models.grid-card > tbody > tr.grid-detail-row { display: block !important; }
+table#grid-models.grid-card > tbody > tr.grid-detail-row > td { display: block !important; width: 100% !important; min-width: 0 !important; max-width: none !important; padding: 6px 8px !important; border: 0 !important; text-align: left !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; overflow-wrap: anywhere; background: var(--surface-2); }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td { display: block; width: auto !important; min-width: 0 !important; max-width: 100% !important; padding: 0 !important; border: 0 !important; position: static !important; left: auto !important; box-shadow: none !important; text-align: left !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; overflow-wrap: anywhere; font-size: var(--text-xs); line-height: 1.35; flex: 0 1 auto; }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td[hidden] { display: none !important; }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td:first-child { flex: 0 0 32px; min-width: 32px !important; max-width: 32px !important; align-self: center; }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td.grid-name-cell { flex: 1 1 calc(100% - 42px); min-width: 0 !important; max-width: calc(100% - 42px) !important; font-size: var(--text-sm); font-weight: 600; }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td.grid-name-cell code { display: inline !important; max-width: none !important; overflow: visible !important; text-overflow: clip !important; white-space: normal !important; overflow-wrap: anywhere; }
+table#grid-models.grid-card > tbody > tr:not(.grid-detail-row) > td[data-label]:not(.grid-name-cell)::before { content: attr(data-label) " "; color: var(--text-muted); font-weight: 400; }
