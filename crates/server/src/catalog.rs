@@ -4125,7 +4125,16 @@ pub fn direct_row_ok(row: &CatalogRow) -> bool {
     if zen_row_restricted(caps) {
         return false;
     }
-    if caps.get("contextAssumed").and_then(Value::as_bool).unwrap_or(false) {
+    // Connection-declared Anthropic-dialect models (apiSource="connection",
+    // api="messages", e.g. the Claude sidecar aliases) are explicitly listed
+    // on the connection and really served; an assumed context window must not
+    // disqualify them from a direct pick. Other declared rows (chat-completions
+    // gateways) and catalog-ingested assumed rows stay rejected.
+    let api_source = caps.get("apiSource").and_then(Value::as_str).unwrap_or("");
+    let api = caps.get("api").and_then(Value::as_str).unwrap_or("");
+    if caps.get("contextAssumed").and_then(Value::as_bool).unwrap_or(false)
+        && !(api_source == "connection" && api.eq_ignore_ascii_case("messages"))
+    {
         return false;
     }
     if caps.get("eligible").and_then(Value::as_bool) == Some(false)
@@ -4456,6 +4465,37 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn direct_row_ok_connection_declared_assumed_context_eligible() {
+        // A connection-declared Anthropic-dialect model (apiSource="connection",
+        // api="messages", e.g. a Claude sidecar alias) with an assumed context
+        // window is explicitly listed on the connection and really served, so it
+        // stays direct-pick eligible; other declared rows and catalog-ingested
+        // assumed-context rows remain rejected.
+        let row = |caps: Value| CatalogRow {
+            conn: "claude-sidecar".to_string(),
+            model: "sonnet".to_string(),
+            caps_extra_json: Some(caps.to_string()),
+            context_window: Some(200_000),
+            ..Default::default()
+        };
+        let declared = row(json!({
+            "api": "messages", "apiSource": "connection",
+            "apiUnknown": false, "eligible": true, "contextAssumed": true
+        }));
+        let declared_chat = row(json!({
+            "api": "chat-completions", "apiSource": "connection",
+            "apiUnknown": false, "eligible": true, "contextAssumed": true
+        }));
+        let ingested = row(json!({
+            "api": "chat-completions", "apiSource": "catalog",
+            "apiUnknown": false, "eligible": true, "contextAssumed": true
+        }));
+        assert!(direct_row_ok(&declared), "connection-declared messages assumed-context row must be direct-pick eligible");
+        assert!(!direct_row_ok(&declared_chat), "declared chat-completions assumed-context row stays rejected");
+        assert!(!direct_row_ok(&ingested), "catalog-ingested assumed-context row stays rejected");
+    }
 
     #[test]
     fn pricing_label_for_caps_shows_numeric_image_and_audio_unit_rates() {

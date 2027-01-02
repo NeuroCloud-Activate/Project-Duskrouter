@@ -203,7 +203,14 @@ impl SidecarClient {
             .request(method, format!("{}{path}", self.base_url))
             .header("Accept", "application/json");
         if with_secret {
-            req = req.header("x-darkrouter-bridge-secret", self.secret()?);
+            // Send both names: sidecar images built before the
+            // darkrouter->duskrouter rename read x-darkrouter-; rebuilt
+            // ones read x-duskrouter-. Internal wire header, never exposed
+            // upstream, so the brand rename does not apply here.
+            let secret = self.secret()?;
+            req = req
+                .header("x-duskrouter-bridge-secret", secret.clone())
+                .header("x-darkrouter-bridge-secret", secret);
         }
         if let Some(b) = body {
             req = req.json(&b);
@@ -684,7 +691,7 @@ mod tests {
 
     fn record(st: &Shared, method: &str, path: &str, headers: &HeaderMap) {
         let got = headers
-            .get("x-darkrouter-bridge-secret")
+            .get("x-duskrouter-bridge-secret")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         st.lock().unwrap().records.push((method.to_string(), path.to_string(), got));
@@ -692,7 +699,7 @@ mod tests {
 
     fn secret_ok(st: &Shared, headers: &HeaderMap) -> bool {
         let want = st.lock().unwrap().secret.clone();
-        headers.get("x-darkrouter-bridge-secret").and_then(|v| v.to_str().ok()) == Some(want.as_str())
+        headers.get("x-duskrouter-bridge-secret").and_then(|v| v.to_str().ok()) == Some(want.as_str())
     }
 
     async fn mock_healthz(State(st): State<Shared>, headers: HeaderMap) -> Response {
