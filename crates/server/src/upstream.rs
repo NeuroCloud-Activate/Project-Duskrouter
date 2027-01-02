@@ -3671,7 +3671,7 @@ pub async fn buffer_and_commit(
         pre_commit_buffer(stream.body, opts.clone()),
     )
     .await;
-    let (buffered_chunks, remaining, line_carry, acc) = match pre {
+    let (buffered_chunks, remaining, _line_carry, acc) = match pre {
         Err(_) => {
             return Err(UpstreamError {
                 status: None,
@@ -3726,10 +3726,11 @@ pub async fn buffer_and_commit(
     // priming event flush well inside Cloudflare's 125 s budget.
     // Honours keepalive_interval_ms=0 (no seed when disabled) so
     // byte-identity fixtures stay exact.
+    // buffered_chunks already contain the partial tail bytes; feed() rebuilds carry in order.
     let mut tap = PostCommitStream::new(
         buffered_chunks,
         remaining,
-        line_carry,
+        Vec::new(),
         acc,
         opts.clone(),
         report_ctx,
@@ -4611,6 +4612,49 @@ mod lane_rs_upstream_tests {
         assert!(qualify_chunk(Dialect::OpenAiChat, &delta(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "bash", "arguments": ""}}))));
         // Content still qualifies as before.
         assert!(qualify_chunk(Dialect::OpenAiChat, &json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]})));
+    }
+
+    #[tokio::test]
+    async fn pre_commit_partial_line_tail_not_prepended_to_buffered_stream() {
+        // Pre-commit returns while chunk 2 ends mid-line (partial frame 3
+        // tail), so the returned carry is already a suffix of buffered[1].
+        // It must not be glued onto buffered[0] by PostCommitStream.
+        let c1 = "data: {\"created\":1798864371,\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[]}\n\ndata: {\"created\":1798864371";
+        let c2 = ",\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"En\"},\"finish_reason\":null}]}\n\ndata: {\"created\":1798864371";
+        let c3 = ",\"object\":\"chat.completion.chunk\",\"usage\":null,\"id\":\"chatcmpl-od-test\",\"model\":\"hy4-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":null}]}\n\n";
+        let c4 = "data: [DONE]\n\n";
+        let mut options = CommitOptions {
+            dialect: Dialect::OpenAiChat,
+            stream: true,
+            keepalive_interval_ms: 0,
+            client_include_usage: true,
+            ..CommitOptions::default()
+        };
+        options.target = ModelRef { provider: "prov".into(), model: "m".into(), variant: None, cost_per_1k: None };
+        let mut committed = buffer_and_commit(
+            test_upstream_stream(vec![c1, c2, c3, c4]),
+            options,
+            Arc::new(PriceBook::default()),
+            Arc::new(NoopObserver),
+        )
+        .await
+        .expect("content delta in chunk 2 commits");
+        let mut bytes = Vec::new();
+        while let Some(item) = committed.body.next().await {
+            bytes.extend_from_slice(&item.unwrap());
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let expected = format!("{c1}{c2}{c3}{c4}");
+        assert_eq!(text, expected, "buffered stream must pass through byte-identically");
+        let json_frames = text.lines().filter(|l| l.starts_with("data: ") && *l != "data: [DONE]").count();
+        assert_eq!(json_frames, 3, "three JSON data frames: {text}");
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload != "[DONE]" {
+                    serde_json::from_str::<Value>(payload).expect("data payload must be valid JSON");
+                }
+            }
+        }
     }
 
     fn test_upstream_stream(chunks: Vec<&'static str>) -> UpstreamStream {
